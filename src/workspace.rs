@@ -1,6 +1,8 @@
 use crate::{
     draft::{self, Draft, Template},
     editor::Editor,
+    insert::{self, Kind, Target},
+    preferences::{Preferences, Settings},
     writing::{self, Format},
 };
 use anyhow::{Context, Result, ensure};
@@ -9,7 +11,7 @@ use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
-    Write,
+    Source,
     Split,
     Proof,
 }
@@ -17,6 +19,7 @@ pub enum View {
 enum Next {
     New(Template),
     Open(PathBuf),
+    Folder(PathBuf),
     Import(PathBuf),
     Close,
 }
@@ -26,6 +29,26 @@ enum Command {
     New,
     Gallery,
     Open,
+    OpenFolder,
+    Clone,
+    Find,
+    Insert(Kind),
+    Settings,
+    Sidebar,
+    FileNew,
+    FolderNew,
+    ImportFile,
+    CopyProject,
+    Archive,
+    Convert,
+    History,
+    Review,
+    Count,
+    Shortcuts,
+    Guide,
+    FindFile,
+    Text(Key),
+    Forward,
     Save,
     SaveAs,
     Export,
@@ -42,9 +65,24 @@ const FILE: &[Item] = &[
     Item("新建", Command::New, Some((CTRL, Key::N))),
     Item("从模板新建…", Command::Gallery, Some((SHIFT, Key::N))),
     Item("打开…", Command::Open, Some((CTRL, Key::O))),
+    Item(
+        "打开工程文件夹…",
+        Command::OpenFolder,
+        Some((SHIFT, Key::O)),
+    ),
+    Item("从 Git 克隆…", Command::Clone, None),
+    Item("新建工程文件…", Command::FileNew, None),
+    Item("新建文件夹…", Command::FolderNew, None),
+    Item("导入工程文件…", Command::ImportFile, None),
     Item("保存", Command::Save, Some((CTRL, Key::S))),
     Item("另存为…", Command::SaveAs, Some((SHIFT, Key::S))),
+    Item("创建工程副本…", Command::CopyProject, None),
+    Item("导出源码 ZIP…", Command::Archive, None),
     Item("导出 PDF…", Command::Export, None),
+    Item("导出 Word、Markdown、HTML…", Command::Convert, None),
+    Item("版本历史", Command::History, None),
+    Item("字数统计…", Command::Count, None),
+    Item("设置…", Command::Settings, Some((CTRL, Key::Comma))),
     Item("关闭", Command::Close, Some((CTRL, Key::W))),
 ];
 const FORMAT: &[Item] = &[
@@ -54,6 +92,12 @@ const FORMAT: &[Item] = &[
         Command::Format(Format::Italic),
         Some((CTRL, Key::I)),
     ),
+    Item(
+        "下划线",
+        Command::Format(Format::Underline),
+        Some((CTRL, Key::U)),
+    ),
+    Item("等宽文字", Command::Format(Format::Monospace), None),
     Item(
         "一级标题",
         Command::Format(Format::Section),
@@ -74,32 +118,93 @@ const FORMAT: &[Item] = &[
         Command::Format(Format::Body),
         Some((SHIFT, Key::Num0)),
     ),
+    Item("段标题", Command::Format(Format::ParaTitle), None),
+    Item("子段标题", Command::Format(Format::SubparaTitle), None),
     Item("另起一段", Command::Format(Format::Paragraph), None),
     Item("换行", Command::Format(Format::LineBreak), None),
     Item("插入一行留白", Command::Format(Format::Space), None),
     Item("项目列表", Command::Format(Format::List), None),
+    Item("编号列表", Command::Format(Format::Numbered), None),
+    Item("增加源码缩进", Command::Format(Format::Indent), None),
+    Item("减少源码缩进", Command::Format(Format::Outdent), None),
+    Item("居中段落", Command::Format(Format::Center), None),
+    Item("引用段落", Command::Format(Format::Quote), None),
+];
+const EDIT: &[Item] = &[
+    Item("撤销", Command::Text(Key::Z), None),
+    Item("重做", Command::Text(Key::Y), None),
+    Item("剪切", Command::Text(Key::X), None),
+    Item("复制", Command::Text(Key::C), None),
+    Item("粘贴", Command::Text(Key::V), None),
+    Item("全选", Command::Text(Key::A), None),
+    Item("在当前文件中查找", Command::FindFile, Some((CTRL, Key::F))),
+    Item("在工程中查找", Command::Find, Some((SHIFT, Key::F))),
+];
+const INSERT: &[Item] = &[
     Item(
-        "行内公式",
-        Command::Format(Format::Math),
+        "行内公式…",
+        Command::Insert(Kind::Math),
         Some((SHIFT, Key::M)),
     ),
-    Item("独立公式", Command::Format(Format::Equation), None),
+    Item("独立公式…", Command::Insert(Kind::Display), None),
+    Item("数学符号…", Command::Insert(Kind::Symbol), None),
+    Item("图片…", Command::Insert(Kind::Figure), None),
+    Item("表格…", Command::Insert(Kind::Table), None),
+    Item(
+        "文献引用…",
+        Command::Insert(Kind::Citation),
+        Some((SHIFT, Key::J)),
+    ),
+    Item("标签…", Command::Insert(Kind::Label), None),
+    Item("交叉引用…", Command::Insert(Kind::Reference), None),
+    Item("超链接…", Command::Insert(Kind::Link), Some((CTRL, Key::K))),
+    Item("批注", Command::Review, None),
+];
+const HELP: &[Item] = &[
+    Item(
+        "键盘快捷键",
+        Command::Shortcuts,
+        Some((Modifiers::NONE, Key::F1)),
+    ),
+    Item("LaTeX 使用指南 ↗", Command::Guide, None),
 ];
 const VIEW: &[Item] = &[
-    Item("写作", Command::View(View::Write), Some((CTRL, Key::Num1))),
+    Item(
+        "仅源码",
+        Command::View(View::Source),
+        Some((CTRL, Key::Num1)),
+    ),
     Item(
         "源码与排版",
         Command::View(View::Split),
         Some((CTRL, Key::Num2)),
     ),
     Item(
-        "排版页",
+        "仅排版",
         Command::View(View::Proof),
         Some((CTRL, Key::Num3)),
     ),
+    Item(
+        "显示侧栏",
+        Command::Sidebar,
+        Some((Modifiers::NONE, Key::F9)),
+    ),
+    Item("定位到排版页", Command::Forward, Some((CTRL, Key::J))),
     Item("重新排版", Command::Compile, Some((CTRL, Key::Enter))),
 ];
 
+const MENUS: &[(&str, &[Item])] = &[
+    ("文件", FILE),
+    ("编辑", EDIT),
+    ("插入", INSERT),
+    ("视图", VIEW),
+    ("格式", FORMAT),
+    ("帮助", HELP),
+];
+enum Info {
+    Shortcuts,
+    Count(usize, usize, usize),
+}
 pub struct App {
     pub editor: Option<Editor>,
     pub view: View,
@@ -108,6 +213,16 @@ pub struct App {
     pub zoom: f32,
     pub details: bool,
     pub message: Option<String>,
+    pub nav: crate::navigator::Navigator,
+    pub versions: crate::versions::Versions,
+    pub blank_start: bool,
+    pub prefs: Preferences,
+    form: Option<insert::Form>,
+    settings: Option<Settings>,
+    convert: Option<crate::convert::Convert>,
+    info: Option<Info>,
+    edit_key: Option<(egui::Id, Key)>,
+    proof_history: Option<(PathBuf, String)>,
     next: Option<Next>,
     gallery: bool,
     closing: bool,
@@ -119,12 +234,22 @@ impl App {
     pub fn start(ctx: &Gui, entry: Option<PathBuf>) -> Self {
         let mut app = Self {
             editor: None,
-            view: View::Write,
+            view: View::Source,
             focus: true,
             format: None,
             zoom: 1.,
             details: false,
             message: None,
+            nav: Default::default(),
+            versions: Default::default(),
+            blank_start: false,
+            prefs: Preferences::load(),
+            form: None,
+            settings: None,
+            convert: None,
+            info: None,
+            edit_key: None,
+            proof_history: None,
             next: None,
             gallery: false,
             closing: false,
@@ -141,6 +266,9 @@ impl App {
         app
     }
     fn open_action(path: PathBuf) -> Next {
+        if path.is_dir() {
+            return Next::Folder(path);
+        }
         if path
             .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
@@ -151,18 +279,40 @@ impl App {
         }
     }
     fn install(&mut self, e: Editor, view: View) {
+        self.blank_start = view == View::Proof && e.untitled.as_ref().is_some_and(|d| d.blank);
+        self.nav = Default::default();
+        self.versions = Default::default();
+        self.form = None;
+        self.settings = None;
+        self.convert = None;
+        self.info = None;
+        self.proof_history = None;
+        self.edit_key = None;
         self.editor = Some(e);
         self.view = view;
         self.focus = true;
-        self.zoom = 1.;
+        self.zoom = self.prefs.zoom;
         self.details = false;
         self.format = None;
         self.message = None;
     }
     fn perform(&mut self, action: Next, ctx: &Gui) -> Result<()> {
         match action {
-            Next::New(t) => self.install(Editor::from_draft(Draft::new(t)?, ctx)?, View::Write),
-            Next::Open(path) => self.install(Editor::open(&path, ctx)?, View::Write),
+            Next::New(t) => self.install(
+                Editor::from_draft(Draft::new(t)?, ctx)?,
+                if t == Template::Blank {
+                    View::Proof
+                } else {
+                    View::Split
+                },
+            ),
+            Next::Open(path) => self.install(Editor::open(&path, ctx)?, View::Split),
+            Next::Folder(root) => {
+                let root = root.canonicalize()?;
+                if let Some(p) = draft::choose_main(&root)? {
+                    self.install(Editor::open_in(&p, Some(&root), ctx)?, View::Split);
+                }
+            }
             Next::Import(path) => {
                 if let Some(draft) = Draft::from_archive(&path)? {
                     self.install(Editor::from_draft(draft, ctx)?, View::Split);
@@ -215,16 +365,34 @@ impl App {
                 picker
             };
             picker
-                .set_title("保存 LaTeX 源文件")
+                .set_title("保存源文件")
                 .set_file_name(name.as_ref())
-                .add_filter("LaTeX", &["tex", "ltx"])
+                .add_filter(
+                    "源文件",
+                    &[e.file
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .unwrap_or("tex")],
+                )
                 .save_file()
         };
         let Some(mut target) = target else {
             self.focus = true;
             return Ok(false);
         };
-        let cursor = egui::TextEdit::load_state(ctx, editing_id(e, self.view));
+        let resume_blank = self.view == View::Proof
+            && e.untitled.as_ref().is_some_and(|d| d.blank)
+            && (self.blank_start || e.block.is_some());
+        let id = if resume_blank {
+            if let Some(b) = &e.block {
+                egui::Id::new(("proof-block", &e.root, &e.file, b.range.start))
+            } else {
+                egui::Id::new(("writing", &e.root, &e.file))
+            }
+        } else {
+            editing_id(e, self.view)
+        };
+        let cursor = egui::TextEdit::load_state(ctx, id);
         let mut next = if let Some(d) = &e.untitled
             && d.project_name.is_some()
         {
@@ -235,7 +403,11 @@ impl App {
             saved
         } else {
             if target.extension().is_none() {
-                target.set_extension("tex");
+                target.set_extension(
+                    e.file
+                        .extension()
+                        .unwrap_or_else(|| std::ffi::OsStr::new("tex")),
+                );
             }
             if target.canonicalize().ok().as_ref() == Some(&e.root.join(&e.file)) {
                 e.flush()?;
@@ -253,13 +425,25 @@ impl App {
                 .as_ref()
                 .map_or_else(|| e.draft.clone(), |edit| edit.draft_source());
             draft::write_source(&target, &text)?;
+            if e.untitled.is_none() && e.file != e.main {
+                e.status = format!("已另存为 {}", target.display());
+                return Ok(true);
+            }
             Editor::open(&target, ctx)?
         };
         next.status = "已保存".into();
         let view = self.view;
         self.install(next, view);
+        self.blank_start = resume_blank;
         if let (Some(state), Some(e)) = (cursor, &self.editor) {
-            state.store(ctx, editing_id(e, view));
+            state.store(
+                ctx,
+                if resume_blank {
+                    egui::Id::new(("writing", &e.root, &e.file))
+                } else {
+                    editing_id(e, view)
+                },
+            );
         }
         Ok(true)
     }
@@ -267,15 +451,58 @@ impl App {
         let Some(e) = &self.editor else {
             return matches!(
                 cmd,
-                Command::New | Command::Gallery | Command::Open | Command::Close
+                Command::New
+                    | Command::Gallery
+                    | Command::Open
+                    | Command::OpenFolder
+                    | Command::Close
             );
         };
         match cmd {
-            Command::Format(Format::Body) if self.view == View::Split && e.block.is_none() => false,
-            Command::Format(_) => {
-                (self.view != View::Proof || e.block.is_some()) && e.inline.is_none() && !e.conflict
+            Command::Format(Format::Indent | Format::Outdent)
+                if self.view == View::Proof || e.paper_cursor =>
+            {
+                false
             }
-            Command::View(View::Write) => writing::body(&e.draft, e.file != e.main).is_some(),
+            Command::Format(_) => {
+                crate::project::is_tex(&e.file)
+                    && !e.conflict
+                    && !e.composing
+                    && (self.blank_start
+                        || e.block.is_some()
+                        || e.inline.is_some()
+                        || self.view != View::Proof && !e.paper_cursor)
+            }
+            Command::Forward => {
+                self.view != View::Proof
+                    && crate::project::is_tex(&e.file)
+                    && e.edition.is_some()
+                    && !e.pending
+                    && !e.dirty()
+                    && e.error.is_none()
+                    && !e.conflict
+            }
+            Command::Insert(_) | Command::Review => {
+                crate::project::is_tex(&e.file)
+                    && !e.conflict
+                    && !e.composing
+                    && (self.blank_start
+                        || e.block.is_some()
+                        || e.inline.is_some()
+                        || self.view != View::Proof && !e.paper_cursor)
+            }
+            Command::Text(key) => {
+                (self.view != View::Proof && !e.paper_cursor)
+                    || self.blank_start
+                    || e.block.is_some()
+                    || e.inline.is_some()
+                    || matches!(key, Key::Y | Key::Z)
+                        && self
+                            .proof_history
+                            .as_ref()
+                            .is_some_and(|(f, s)| f == &e.file && s == &e.draft)
+            }
+            Command::Count => e.edition.is_some() && !e.pending && !e.dirty() && e.error.is_none(),
             Command::Export => {
                 e.edition.is_some()
                     && !e.pending
@@ -294,6 +521,184 @@ impl App {
         match cmd {
             Command::New => self.request(Next::New(Template::Blank), ctx)?,
             Command::Gallery => self.gallery = true,
+            Command::OpenFolder => {
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_title("打开 LaTeX 工程")
+                    .pick_folder()
+                {
+                    self.request(Next::Folder(p), ctx)?;
+                }
+            }
+            Command::Clone => self.versions.clone_form(),
+            Command::Find | Command::FindFile => {
+                self.prefs.sidebar = true;
+                self.nav.search(if matches!(cmd, Command::FindFile) {
+                    Some(self.editor.as_ref().unwrap().file.clone())
+                } else {
+                    None
+                });
+            }
+            Command::Sidebar => {
+                self.prefs.sidebar = !self.prefs.sidebar;
+                self.prefs.save()?;
+            }
+            Command::FileNew | Command::FolderNew | Command::ImportFile => {
+                self.prefs.sidebar = true;
+                self.nav.files();
+                match cmd {
+                    Command::FileNew => self.nav.new_file(),
+                    Command::FolderNew => self.nav.new_folder(),
+                    _ => self.nav.import_file(),
+                }
+            }
+            Command::History => {
+                self.prefs.sidebar = true;
+                self.nav.history();
+            }
+            Command::Review => {
+                let e = self.editor.as_mut().unwrap();
+                let t = Target::capture(ctx, e, self.view, self.blank_start)?;
+                e.flush()?;
+                e.block = None;
+                e.paper_cursor = false;
+                e.jump = Some(t.range);
+                if self.view == View::Proof {
+                    self.view = View::Split;
+                }
+                self.blank_start = false;
+                self.prefs.sidebar = true;
+                self.nav.review();
+            }
+            Command::Settings => {
+                let e = self.editor.as_mut().unwrap();
+                e.flush()?;
+                self.settings = Some(Settings::new(&self.prefs, e)?);
+            }
+            Command::Insert(kind) => {
+                let e = self.editor.as_ref().unwrap();
+                let target = Target::capture(ctx, e, self.view, self.blank_start)?;
+                let refs = if kind == Kind::Citation {
+                    self.nav.citations(e)
+                } else {
+                    Vec::new()
+                };
+                self.form = Some(insert::Form::new(kind, target, e, refs));
+            }
+            Command::Convert => self.convert = Some(Default::default()),
+            Command::CopyProject | Command::Archive => {
+                let archive = matches!(cmd, Command::Archive);
+                let e = self.editor.as_mut().unwrap();
+                let picker = rfd::FileDialog::new().set_title("保存文件树中的源码、资源与工程批注");
+                let picker = if archive {
+                    picker
+                        .set_file_name("manuscript.zip")
+                        .add_filter("ZIP", &["zip"])
+                } else {
+                    picker.set_file_name("manuscript-copy")
+                };
+                if let Some(p) = picker.save_file() {
+                    e.flush()?;
+                    draft::export_project(&e.root, &e.main, &p, archive)?;
+                    e.status = format!("已保存到 {}", p.display());
+                }
+            }
+            Command::Count => {
+                let doc = self.editor.as_ref().unwrap().edition.as_ref().unwrap();
+                let mut han = 0;
+                let mut words = 0;
+                for w in doc.pages.iter().flat_map(|p| &p.words) {
+                    let mut word = false;
+                    for c in w.text.chars() {
+                        if matches!(c,'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}'|'\u{20000}'..='\u{323af}')
+                        {
+                            han += 1;
+                            word = false;
+                        } else if c.is_alphanumeric() {
+                            if !word {
+                                words += 1;
+                            }
+                            word = true;
+                        } else if c != '\'' && c != '-' {
+                            word = false;
+                        }
+                    }
+                }
+                self.info = Some(Info::Count(doc.pages.len(), words, han));
+            }
+            Command::Shortcuts => self.info = Some(Info::Shortcuts),
+            Command::Guide => ctx.open_url(egui::OpenUrl::new_tab(
+                "https://www.overleaf.com/learn/latex",
+            )),
+            Command::Text(key) => {
+                let e = self.editor.as_mut().unwrap();
+                if (self.view == View::Proof || e.paper_cursor)
+                    && !self.blank_start
+                    && e.block.is_none()
+                    && e.inline.is_none()
+                {
+                    let id = editing_id(e, self.view);
+                    let mut state =
+                        egui::TextEdit::load_state(ctx, id).context("没有可撤销的编辑")?;
+                    let mut undo = state.undoer();
+                    let current = (
+                        state.cursor.char_range().unwrap_or_default(),
+                        e.draft.replace("\r\n", "\n"),
+                    );
+                    if let Some((sel, txt)) = if key == Key::Z {
+                        undo.undo(&current)
+                    } else {
+                        undo.redo(&current)
+                    }
+                    .cloned()
+                    {
+                        ensure!(
+                            !e.conflict
+                                && std::fs::read(e.root.join(&e.file))? == e.base.as_bytes(),
+                            "文件已在外部更新"
+                        );
+                        e.draft = if e.base.contains("\r\n") {
+                            txt.replace('\n', "\r\n")
+                        } else {
+                            txt
+                        };
+                        state.cursor.set_char_range(Some(sel));
+                        state.set_undoer(undo);
+                        state.store(ctx, id);
+                        e.edited(true);
+                        self.proof_history = Some((e.file.clone(), e.draft.clone()));
+                    }
+                } else {
+                    self.edit_key = Some((insert::widget_id(e, self.blank_start), key));
+                }
+            }
+            Command::Forward => {
+                let e = self.editor.as_mut().unwrap();
+                let pos = egui::TextEdit::load_state(ctx, editing_id(e, View::Source))
+                    .and_then(|s| s.cursor.char_range())
+                    .map_or(0, |c| c.primary.index);
+                let displayed = e.draft.replace("\r\n", "\n");
+                let line = displayed[..writing::byte_index(&displayed, pos)]
+                    .bytes()
+                    .filter(|b| *b == b'\n')
+                    .count()
+                    + 1;
+                let doc = e.edition.as_ref().context("正在等待排版")?;
+                ensure!(
+                    crate::project::Inputs::read(&e.root, &e.main)? == *doc.inputs
+                        && doc.inputs.texts.get(&e.file) == Some(&e.draft),
+                    "工程已更新，请等待当前排版"
+                );
+                let (page, bounds) = doc.forward(&e.file, line)?;
+                if page != e.page {
+                    e.page = page;
+                    e.texture = None;
+                    e.echo = None;
+                    e.live_image = None;
+                    e.load_page(ctx);
+                }
+                e.highlight = Some((page, bounds, std::time::Instant::now()));
+                self.view = View::Split;
+            }
             Command::Open => {
                 self.focus = true;
                 if let Some(p) = rfd::FileDialog::new()
@@ -327,20 +732,49 @@ impl App {
             Command::View(view) => {
                 self.editor.as_mut().unwrap().apply()?;
                 self.editor.as_mut().unwrap().block = None;
+                if self.view != view {
+                    self.blank_start = false;
+                }
+                self.editor.as_mut().unwrap().paper_cursor = view == View::Proof;
                 self.view = view;
                 self.focus = true;
             }
             Command::Compile => self.editor.as_mut().unwrap().refresh()?,
             Command::Format(f) => {
-                self.format = Some(f);
-                self.focus = true;
+                let e = self.editor.as_mut().unwrap();
+                let block = self.blank_start || e.block.is_some();
+                if block
+                    && matches!(
+                        f,
+                        Format::Section
+                            | Format::Subsection
+                            | Format::Subsubsection
+                            | Format::Body
+                            | Format::Paragraph
+                            | Format::Space
+                            | Format::LineBreak
+                    )
+                {
+                    self.format = Some(f);
+                    self.focus = true;
+                } else {
+                    Target::capture(ctx, e, self.view, self.blank_start)?.format(ctx, e, f)?;
+                    self.proof_history = e.paper_cursor.then(|| (e.file.clone(), e.draft.clone()));
+                    self.focus = !e.paper_cursor;
+                    self.blank_start = false;
+                }
             }
         }
         Ok(())
     }
     pub fn begin(&mut self, ctx: &Gui) {
+        if let Some(path) = self.editor.as_mut().and_then(|e| self.versions.poll(e)) {
+            let r = self.request(Next::Folder(path), ctx);
+            self.record(r);
+        }
+
         if !self.queued_keys.is_empty()
-            || self.view == View::Write
+            || self.blank_start
             || self.editor.as_ref().is_some_and(|e| e.block.is_some())
         {
             ctx.input_mut(|i| {
@@ -391,7 +825,16 @@ impl App {
             let r = self.request(Next::Close, ctx);
             self.record(r);
         }
-        if self.next.is_some() || self.gallery || self.closing {
+        if self.next.is_some()
+            || self.gallery
+            || self.closing
+            || self.nav.modal_open()
+            || self.versions.modal_open()
+            || self.form.is_some()
+            || self.settings.is_some()
+            || self.convert.is_some()
+            || self.info.is_some()
+        {
             return;
         }
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
@@ -400,7 +843,51 @@ impl App {
             return;
         }
         // Exact modifier matching keeps Save As distinct from Save.
-        for item in FILE.iter().chain(FORMAT).chain(VIEW) {
+        if let Some((id, key)) = self.edit_key.take() {
+            ctx.memory_mut(|m| m.request_focus(id));
+            match key {
+                Key::C => ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy),
+                Key::X => ctx.send_viewport_cmd(egui::ViewportCommand::RequestCut),
+                Key::V => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+                _ => ctx.input_mut(|i| {
+                    i.events.push(egui::Event::Key {
+                        key: if key == Key::Y { Key::Z } else { key },
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: if key == Key::Y { SHIFT } else { CTRL },
+                    })
+                }),
+            }
+        }
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.paper_cursor || self.view == View::Proof)
+            && !ctx.wants_keyboard_input()
+            && self.editor.as_ref().is_some_and(|e| {
+                self.proof_history
+                    .as_ref()
+                    .is_some_and(|(f, s)| f == &e.file && s == &e.draft)
+                    && e.block.is_none()
+                    && e.inline.is_none()
+            })
+        {
+            let key = ctx.input_mut(|i| {
+                if i.consume_key(SHIFT, Key::Z) || i.consume_key(CTRL, Key::Y) {
+                    Some(Key::Y)
+                } else if i.consume_key(CTRL, Key::Z) {
+                    Some(Key::Z)
+                } else {
+                    None
+                }
+            });
+            if let Some(k) = key {
+                let r = self.run(Command::Text(k), ctx);
+                self.record(r);
+            }
+        }
+        for item in MENUS.iter().flat_map(|(_, items)| *items) {
             if let Some((mods, key)) = item.2
                 && ctx.input_mut(|i| i.events.iter().any(|v|matches!(v,egui::Event::Key{key:k,pressed:true,modifiers,..} if *k==key && modifiers.matches_exact(mods))) && i.consume_key(mods, key))
             {
@@ -409,6 +896,85 @@ impl App {
                 break;
             }
         }
+    }
+    pub fn locate(&mut self, ctx: &Gui) {
+        let r = self.run(Command::Forward, ctx);
+        self.record(r);
+    }
+    pub fn export_pdf(&mut self, ctx: &Gui) {
+        let r = self.run(Command::Export, ctx);
+        self.record(r);
+    }
+    pub fn inserting(&self) -> bool {
+        self.form.is_some()
+    }
+    fn menu_items(&self, ui: &mut egui::Ui, name: &str, items: &[Item]) -> Option<Command> {
+        if name == "插入"
+            && let Some(e) = &self.editor
+        {
+            let target = if self.blank_start || e.block.is_some() || e.inline.is_some() {
+                "插入到排版正文"
+            } else if self.view == View::Proof || e.paper_cursor {
+                "请点选可编辑的排版正文"
+            } else {
+                "插入到源码光标处"
+            };
+            ui.small(target);
+            ui.separator();
+        }
+        for item in items {
+            if matches!(
+                item.1,
+                Command::FileNew
+                    | Command::History
+                    | Command::Settings
+                    | Command::Insert(Kind::Figure | Kind::Citation)
+                    | Command::Text(Key::A)
+                    | Command::Format(Format::List)
+                    | Command::Sidebar
+                    | Command::Save
+                    | Command::Close
+                    | Command::Compile
+                    | Command::Format(Format::Section)
+            ) {
+                ui.separator();
+            }
+            let label = match item.1 {
+                Command::SaveAs if self.editor.as_ref().is_some_and(|e| e.untitled.is_none()) => {
+                    "当前源文件另存为…"
+                }
+                _ => item.0,
+            };
+            let mut btn = egui::Button::new(label).frame(false).selected(
+                matches!(item.1,Command::View(v) if v==self.view)
+                    || matches!(item.1, Command::Sidebar) && self.prefs.sidebar,
+            );
+            if let Some((mods, key)) = item.2.or(match item.1 {
+                Command::Text(k) => Some((CTRL, k)),
+                _ => None,
+            }) {
+                btn = btn.shortcut_text(
+                    ui.ctx()
+                        .format_shortcut(&egui::KeyboardShortcut::new(mods, key)),
+                );
+            }
+            let response = ui.add_enabled(self.enabled(item.1), btn);
+            let response = match item.1 {
+                Command::Format(Format::Section | Format::Subsection | Format::Subsubsection) => {
+                    response.on_hover_text("标题末尾按 Enter 续同级编号，Shift+Enter 写正文。空编号上再按 Enter 退出。")
+                }
+                Command::Format(Format::LineBreak) => {
+                    response.on_hover_text("Shift+Enter 在正文中换行，在标题中进入正文")
+                }
+                Command::Format(Format::Space) => response.on_hover_text("在最终排版中留出一行高度"),
+                _ => response,
+            };
+            if response.clicked() {
+                ui.close_menu();
+                return Some(item.1);
+            }
+        }
+        None
     }
     pub fn header(&mut self, ctx: &Gui) {
         let mut cmd = None;
@@ -423,74 +989,66 @@ impl App {
                 egui::menu::bar(ui, |ui| {
                     ui.spacing_mut().button_padding = egui::vec2(7., 4.);
                     ui.spacing_mut().item_spacing.x = 4.;
-                    for (name, items) in [("文件", FILE), ("格式", FORMAT), ("视图", VIEW)] {
+                    let (rect, toggle) =
+                        ui.allocate_exact_size(egui::vec2(29., 25.), egui::Sense::click());
+                    let expanded = self.prefs.sidebar;
+                    let action = if expanded {
+                        "收起侧栏"
+                    } else {
+                        "展开侧栏"
+                    };
+                    toggle.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::WidgetType::Button, true, expanded, action)
+                    });
+                    let style = ui.style().interact(&toggle);
+                    if toggle.hovered() || toggle.has_focus() {
+                        ui.painter().rect_filled(rect, 3., style.weak_bg_fill);
+                    }
+                    let icon = egui::Rect::from_center_size(rect.center(), egui::vec2(17., 13.));
+                    let stroke = egui::Stroke::new(1.4_f32, style.fg_stroke.color);
+                    ui.painter()
+                        .rect_stroke(icon, 2., stroke, egui::StrokeKind::Inside);
+                    let rail = egui::Rect::from_min_max(
+                        icon.min + egui::vec2(2., 2.),
+                        egui::pos2(icon.left() + 6., icon.bottom() - 2.),
+                    );
+                    if expanded {
+                        ui.painter().rect_filled(rail, 1., stroke.color);
+                    } else {
+                        ui.painter().vline(rail.right(), rail.y_range(), stroke);
+                    }
+                    if toggle.on_hover_text(format!("{action} · F9")).clicked() {
+                        cmd = Some(Command::Sidebar);
+                    }
+                    ui.separator();
+                    for &(name, items) in MENUS {
                         ui.menu_button(RichText::new(name).size(15.), |ui| {
                             ui.set_min_width(203.);
                             ui.spacing_mut().button_padding = egui::vec2(10., 5.);
-                            for item in items {
-                                if matches!(
-                                    item.1,
-                                    Command::Save
-                                        | Command::Close
-                                        | Command::Compile
-                                        | Command::Format(Format::Section | Format::Math)
-                                ) {
-                                    ui.separator();
-                                }
-                                let label = match item.1 {
-                                    Command::SaveAs
-                                        if self
-                                            .editor
-                                            .as_ref()
-                                            .is_some_and(|e| e.untitled.is_none()) =>
-                                    {
-                                        "当前源文件另存为…"
+                            let height = ctx.screen_rect().height() - 60.;
+                            ui.set_max_height(height);
+                            egui::ScrollArea::vertical()
+                                .id_salt(name)
+                                .max_height(height)
+                                .show(ui, |ui| {
+                                    if let Some(action) = self.menu_items(ui, name, items) {
+                                        cmd = Some(action);
                                     }
-                                    _ => item.0,
-                                };
-                                let mut btn = egui::Button::new(label)
-                                    .frame(false)
-                                    .selected(matches!(item.1,Command::View(v) if v==self.view));
-                                if let Some((mods, key)) = item.2 {
-                                    btn =
-                                        btn.shortcut_text(ctx.format_shortcut(
-                                            &egui::KeyboardShortcut::new(mods, key),
-                                        ));
-                                }
-                                let response=ui.add_enabled(self.enabled(item.1),btn);
-                                let response=match item.1 {
-                                    Command::Format(Format::Section|Format::Subsection|Format::Subsubsection)=>response.on_hover_text("标题末尾按 Enter 续同级编号，Shift+Enter 写正文。空编号上再按 Enter 退出。"),
-                                    Command::Format(Format::LineBreak)=>response.on_hover_text("Shift+Enter 在正文中换行，在标题中进入正文"),
-                                    Command::Format(Format::Space)=>response.on_hover_text("在最终排版中留出一行高度"),
-                                    _=>response,
-                                };
-                                if response.clicked() {
-                                    cmd = Some(item.1);
-                                    ui.close_menu();
-                                }
-                            }
+                                });
                         });
                     }
-                    ui.separator();
-                    for (v, label, hint) in [
-                        (View::Write, "写作", "专注正文 · Ctrl+1"),
-                        (View::Split, "对照", "源码与排版 · Ctrl+2"),
-                        (View::Proof, "排版页", "在排版页上编辑 · Ctrl+3"),
-                    ] {
-                        let mut button = egui::Button::new(label)
-                            .frame(false)
-                            .min_size(egui::vec2(46., 25.))
-                            .corner_radius(5);
-                        if v == self.view {
-                            button = button.fill(egui::Color32::from_rgb(222, 235, 225));
-                        }
-                        if ui
-                            .add_enabled(self.enabled(Command::View(v)), button)
-                            .on_hover_text(hint)
-                            .clicked()
-                        {
-                            cmd = Some(Command::View(v));
-                        }
+                    if let Some(e) = &self.editor {
+                        ui.separator();
+                        let name = if let Some(draft) = &e.untitled {
+                            draft.project_name.as_deref().unwrap_or("未命名稿件")
+                        } else {
+                            e.root
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("工程")
+                        };
+                        ui.label(RichText::new(name).size(14.))
+                            .on_hover_text(e.root.display().to_string());
                     }
                 });
             });
@@ -500,6 +1058,91 @@ impl App {
         }
     }
     pub fn dialogs(&mut self, ctx: &Gui) {
+        if let Some(e) = &mut self.editor {
+            if let Some(f) = &mut self.form {
+                match f.show(ctx, e) {
+                    Ok((true, inserted)) => {
+                        self.form = None;
+                        if inserted {
+                            self.blank_start = false;
+                            self.proof_history =
+                                e.paper_cursor.then(|| (e.file.clone(), e.draft.clone()));
+                        }
+                        self.focus = !e.paper_cursor;
+                    }
+                    Ok(_) => {}
+                    Err(err) => f.error = Some(err.to_string()),
+                }
+            }
+            if let Some(dialog) = &mut self.convert {
+                match dialog.show(ctx, e) {
+                    Ok(true) => self.convert = None,
+                    Ok(false) => {}
+                    Err(err) => dialog.error = Some(err.to_string()),
+                }
+            }
+            if let Some(settings) = &mut self.settings {
+                match settings.show(ctx, e, &mut self.prefs, &mut self.zoom) {
+                    Ok(true) => self.settings = None,
+                    Ok(false) => {}
+                    Err(err) => settings.error = Some(err.to_string()),
+                }
+            }
+            if let Some(info) = &self.info {
+                let mut close = false;
+                let modal = egui::Modal::new("manuscript-info".into()).show(ctx, |ui| {
+                    ui.set_width(380.);
+                    match info {
+                        Info::Count(p, w, h) => {
+                            ui.heading("字数统计");
+                            ui.label(format!("{p} 页    {h} 个汉字    {w} 个其他词项"));
+                            ui.small("按最新排版 PDF 的可见文字统计，含标题、页码和参考文献。");
+                        }
+                        Info::Shortcuts => {
+                            ui.heading("键盘快捷键");
+                            egui::ScrollArea::vertical()
+                                .max_height(ctx.screen_rect().height() * 0.55)
+                                .show(ui, |ui| {
+                                    for &(name, items) in MENUS {
+                                        ui.strong(name);
+                                        for i in items {
+                                            if let Some((m, k)) = i.2.or(match i.1 {
+                                                Command::Text(k) => Some((CTRL, k)),
+                                                _ => None,
+                                            }) {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(i.0);
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.monospace(ctx.format_shortcut(
+                                                                &egui::KeyboardShortcut::new(m, k),
+                                                            ));
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                        }
+                                        ui.separator();
+                                    }
+                                });
+                        }
+                    }
+                    close = ui.button("关闭").clicked();
+                });
+                if close || modal.should_close() {
+                    self.info = None;
+                }
+            }
+            if let Err(err) = self.nav.dialogs(ctx, e, &mut self.view) {
+                self.message = Some(err.to_string());
+            }
+            if let Err(err) = self.versions.dialogs(ctx, e) {
+                self.message = Some(err.to_string());
+            }
+        }
         if self.gallery {
             let mut choice = None;
             let mut import = false;
@@ -633,14 +1276,6 @@ fn dialog(ctx: &Gui, id: &'static str) -> egui::Modal {
             .fill(super::ui::PANEL),
     )
 }
-pub fn editing_id(e: &Editor, view: View) -> egui::Id {
-    egui::Id::new((
-        if view == View::Write {
-            "writing"
-        } else {
-            "source"
-        },
-        &e.root,
-        &e.file,
-    ))
+pub fn editing_id(e: &Editor, _view: View) -> egui::Id {
+    egui::Id::new(("source", &e.root, &e.file))
 }

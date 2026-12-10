@@ -47,11 +47,15 @@ fn compact(s: &str) -> String {
 
 pub fn eligible(inputs: &Inputs, main: &Path) -> bool {
     typeset::engine(&inputs.texts[main]) == "-lualatex"
-        && inputs.texts.values().all(|t| {
-            !t.contains("ctex")
-                && !t.contains("luatexja")
-                && !t.chars().any(|c| ('\u{2e80}'..='\u{9fff}').contains(&c))
-        })
+        && inputs
+            .texts
+            .iter()
+            .filter(|(p, _)| crate::project::is_tex(p))
+            .all(|(_, t)| {
+                !t.contains("ctex")
+                    && !t.contains("luatexja")
+                    && !t.chars().any(|c| ('\u{2e80}'..='\u{9fff}').contains(&c))
+            })
 }
 
 // Bind a live paragraph to the exact text of the last PDF. Never paint over neighbouring

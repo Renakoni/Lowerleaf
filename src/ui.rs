@@ -1,7 +1,7 @@
 pub use crate::workspace::App;
 use crate::{
     editor::Editor,
-    workspace::{self, View},
+    workspace::View,
     writing::{self, Format},
 };
 use anyhow::Result;
@@ -9,10 +9,10 @@ use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, pos2, vec
 use std::{fs, path::PathBuf, time::Duration};
 
 const INK: Color32 = Color32::from_rgb(35, 45, 42);
-const MUTED: Color32 = Color32::from_rgb(86, 99, 94);
-pub(crate) const GREEN: Color32 = Color32::from_rgb(30, 103, 83);
-const DESK: Color32 = Color32::from_rgb(239, 240, 235);
-pub(crate) const PANEL: Color32 = Color32::from_rgb(248, 249, 245);
+const MUTED: Color32 = Color32::from_rgb(166, 181, 192);
+pub(crate) const GREEN: Color32 = Color32::from_rgb(30, 109, 87);
+const DESK: Color32 = Color32::from_rgb(208, 214, 218);
+pub(crate) const PANEL: Color32 = Color32::from_rgb(33, 44, 56);
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, entry: Option<PathBuf>) -> Self {
@@ -60,14 +60,19 @@ impl App {
             .insert(egui::FontFamily::Name("paper".into()), paper_fonts);
         ctx.set_fonts(fonts);
         let mut style = (*ctx.style()).clone();
-        style.visuals = egui::Visuals::light();
+        style.visuals = egui::Visuals::dark();
         style.visuals.panel_fill = PANEL;
-        style.visuals.override_text_color = Some(INK);
-        style.visuals.hyperlink_color = GREEN;
-        style.visuals.text_cursor.stroke.color = GREEN;
-        style.visuals.selection.bg_fill = Color32::from_rgb(180, 218, 200);
+        style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(213, 223, 231);
+        style.visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(225, 232, 237);
+        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(53, 68, 81);
+        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(63, 82, 95);
+        style.visuals.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(65, 79, 91);
+        style.visuals.extreme_bg_color = Color32::from_rgb(24, 33, 43);
+        style.visuals.hyperlink_color = Color32::from_rgb(134, 215, 192);
+        style.visuals.text_cursor.stroke.color = Color32::from_rgb(141, 226, 199);
+        style.visuals.selection.bg_fill = Color32::from_rgb(50, 99, 93);
         style.visuals.window_fill = PANEL;
-        style.spacing.item_spacing = vec2(9., 7.);
+        style.spacing.item_spacing = vec2(7., 5.);
         style.spacing.button_padding = vec2(10., 5.);
         style
             .text_styles
@@ -80,7 +85,7 @@ impl App {
     }
 }
 
-fn place_cursor(
+pub(crate) fn place_cursor(
     out: &mut egui::text_edit::TextEditOutput,
     text: &str,
     range: std::ops::Range<usize>,
@@ -110,80 +115,6 @@ fn place_cursor(
             .translate(out.galley_pos.to_vec2()),
         Some(egui::Align::Center),
     );
-}
-
-fn source_panel(
-    ctx: &egui::Context,
-    e: &mut Editor,
-    focus: bool,
-    format: Option<Format>,
-) -> Result<()> {
-    let mut switch = None;
-    egui::SidePanel::left("source-pane")
-        .resizable(true)
-        .default_width(370.)
-        .width_range(220.0..=750.)
-        .show(ctx, |ui| {
-            if e.block.is_some()
-                && ui.input(|i| {
-                    i.pointer.primary_clicked()
-                        && i.pointer
-                            .interact_pos()
-                            .is_some_and(|p| ui.max_rect().contains(p))
-                })
-            {
-                e.block = None;
-            }
-            ui.add_space(9.);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("源码").color(MUTED));
-                egui::ComboBox::from_id_salt("source-files")
-                    .selected_text(e.file.to_string_lossy())
-                    .show_ui(ui, |ui| {
-                        if let Some(inputs) = &e.inputs {
-                            for file in inputs.texts.keys() {
-                                if ui
-                                    .selectable_label(*file == e.file, file.to_string_lossy())
-                                    .clicked()
-                                {
-                                    switch = Some(file.clone());
-                                }
-                            }
-                        }
-                    });
-            });
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .id_salt(("source-scroll", &e.file))
-                .show(ui, |ui| {
-                    let id = workspace::editing_id(e, View::Split);
-                    let mut out = writing::widget(
-                        ui,
-                        &mut e.draft,
-                        id,
-                        None,
-                        focus,
-                        format,
-                        e.inline.is_none() && e.block.is_none(),
-                    );
-                    if out.response.changed() {
-                        e.edited(true);
-                    }
-                    if let Some(range) = e.jump.take() {
-                        place_cursor(
-                            &mut out,
-                            &e.draft,
-                            range,
-                            ui,
-                            e.inline.is_none() && e.block.is_none(),
-                        );
-                    }
-                });
-        });
-    if let Some(file) = switch {
-        e.switch(&file)?;
-    }
-    Ok(())
 }
 
 /// Calibrate the editable font from the PDF advances at the current zoom.
@@ -245,6 +176,94 @@ impl PaperLine {
     }
 }
 
+fn proof_toolbar(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32) -> Result<bool> {
+    let mut refresh = false;
+    let mut export = false;
+    let mut page = e.page + 1;
+    let pages = e.edition.as_ref().map_or(0, |d| d.pages.len());
+    egui::Frame::new()
+        .fill(PANEL)
+        .inner_margin(egui::Margin::symmetric(9, 5))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().button_padding = vec2(7., 3.);
+                refresh = ui
+                    .add(
+                        egui::Button::new(RichText::new("重新排版").color(Color32::WHITE))
+                            .fill(GREEN),
+                    )
+                    .on_hover_text("Ctrl+Enter")
+                    .clicked();
+                export = ui
+                    .add_enabled(
+                        !e.pending
+                            && !e.dirty()
+                            && e.error.is_none()
+                            && !e.conflict
+                            && e.inline.is_none()
+                            && pages > 0,
+                        egui::Button::new("导出 PDF"),
+                    )
+                    .clicked();
+                ui.separator();
+                let can_nav = pages > 1 && !e.pending && e.raster_ready;
+                if ui
+                    .add_enabled(can_nav && page > 1, egui::Button::new("‹"))
+                    .on_hover_text("上一页")
+                    .clicked()
+                {
+                    page -= 1;
+                }
+                if pages > 0 {
+                    ui.add_enabled(
+                        can_nav,
+                        egui::DragValue::new(&mut page).range(1..=pages).speed(0.1),
+                    )
+                    .on_hover_text("输入页码");
+                    ui.small(format!("/ {pages}"));
+                }
+                if ui
+                    .add_enabled(can_nav && page < pages, egui::Button::new("›"))
+                    .on_hover_text("下一页")
+                    .clicked()
+                {
+                    page += 1;
+                }
+                ui.separator();
+                if ui.small_button("−").clicked() {
+                    *zoom = (*zoom - 0.15).max(0.55);
+                }
+                if ui
+                    .small_button(format!("{:.0}%", *zoom * 100.))
+                    .on_hover_text("适合宽度")
+                    .clicked()
+                {
+                    *zoom = 1.;
+                }
+                if ui.small_button("+").clicked() {
+                    *zoom = (*zoom + 0.15).min(2.5);
+                }
+                if e.block.is_some() && ui.small_button("完成编辑").clicked() {
+                    e.block = None;
+                }
+            });
+        });
+    if refresh {
+        e.refresh()?;
+    }
+    if page != e.page + 1 {
+        e.apply()?;
+        e.block = None;
+        e.page = page - 1;
+        e.echo = None;
+        e.texture = None;
+        e.live_image = None;
+        e.load_page(ui.ctx());
+    }
+    Ok(export)
+}
+
 fn page_view(
     ui: &mut egui::Ui,
     e: &mut Editor,
@@ -264,60 +283,6 @@ fn page_view(
         });
         return Ok(());
     };
-    let mut step = 0i32;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("排版页").color(MUTED));
-        ui.separator();
-        let editable = e.inline.is_none() && e.block.is_none() && !e.pending && e.raster_ready;
-        if ui
-            .add_enabled(editable && e.page > 0, egui::Button::new("‹"))
-            .on_hover_text("上一页")
-            .clicked()
-        {
-            step = -1;
-        }
-        ui.label(format!("{} / {}", e.page + 1, doc.pages.len()));
-        if ui
-            .add_enabled(
-                editable && e.page + 1 < doc.pages.len(),
-                egui::Button::new("›"),
-            )
-            .on_hover_text("下一页")
-            .clicked()
-        {
-            step = 1;
-        }
-        ui.separator();
-        if ui.small_button("−").clicked() {
-            *zoom = (*zoom - 0.15).max(0.55);
-        }
-        if ui
-            .button(format!("{:.0}%", *zoom * 100.))
-            .on_hover_text("适合宽度")
-            .clicked()
-        {
-            *zoom = 1.;
-        }
-        if ui.small_button("＋").clicked() {
-            *zoom = (*zoom + 0.15).min(2.5);
-        }
-        if e.block.is_some()
-            && ui
-                .button("完成编辑")
-                .on_hover_text("收起正文，显示最新排版")
-                .clicked()
-        {
-            e.block = None;
-        }
-    });
-    if step != 0 {
-        e.page = (e.page as i32 + step) as usize;
-        e.echo = None;
-        e.texture = None;
-        e.live_image = None;
-        e.load_page(ui.ctx());
-    }
-    ui.separator();
     let page = &doc.pages[e.page];
     let fit = (ui.available_width() - 36.).clamp(160., 850.);
     let size = vec2(fit * *zoom, fit * *zoom * page.size[1] / page.size[0]);
@@ -335,6 +300,9 @@ fn page_view(
                 ui.add_space(((ui.available_width() - size.x) * 0.5 - 5.).max(5.));
                 let (rect, response) = ui.allocate_exact_size(size, Sense::click());
                 paper = rect;
+                if response.clicked() {
+                    e.paper_cursor = true;
+                }
                 ui.painter()
                     .rect_filled(rect.translate(vec2(1., 2.)), 0., Color32::from_gray(195));
                 ui.painter().rect_filled(rect, 0., Color32::WHITE);
@@ -355,6 +323,24 @@ fn page_view(
                     Color32::WHITE,
                 );
                 let scale = size.x / page.size[0];
+                if let Some((p, b, time)) = e.highlight
+                    && p == e.page
+                    && time.elapsed() < Duration::from_secs(4)
+                {
+                    let area = Rect::from_min_max(
+                        rect.min + vec2(b[0], b[1]) * scale,
+                        rect.min + vec2(b[2], b[3]) * scale,
+                    );
+                    ui.painter().rect_filled(
+                        area.expand(2.),
+                        2.,
+                        Color32::from_rgba_unmultiplied(37, 157, 127, 65),
+                    );
+                    if time.elapsed() < Duration::from_millis(450) {
+                        ui.scroll_to_rect(area, Some(egui::Align::Center));
+                    }
+                }
+                let pointer_on_page = ui.rect_contains_pointer(rect);
                 if let Some(mut b) = e.block.take() {
                     let pos = rect.min + vec2(b.anchor[0], b.anchor[1]) * scale;
                     let width = (rect.right() - pos.x - rect.width() * 0.11).max(80.);
@@ -367,7 +353,7 @@ fn page_view(
                     let tail = ui.painter().add(egui::Shape::Noop);
                     let bounds = Rect::from_min_size(pos - vec2(3., 2.), vec2(width, 20.));
                     let opening = b.caret.take();
-                    let id = ui.id().with(("proof-block", &e.file, b.range.start));
+                    let id = egui::Id::new(("proof-block", &e.root, &e.file, b.range.start));
                     let panel = ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
                         egui::Frame::new()
                             .fill(Color32::WHITE)
@@ -420,7 +406,9 @@ fn page_view(
                         || !ui.input(|i| {
                             i.pointer.primary_clicked()
                                 && i.pointer.interact_pos().is_some_and(|p| {
-                                    rect.contains(p) && !panel.response.rect.contains(p)
+                                    rect.contains(p)
+                                        && pointer_on_page
+                                        && !panel.response.rect.contains(p)
                                 })
                         })
                     {
@@ -509,7 +497,7 @@ fn page_view(
                 } else if let Some(edit) = &mut e.inline {
                     let line = PaperLine::new(ui, page, edit.words.clone(), rect, scale);
                     let mask = ui.painter().add(egui::Shape::Noop);
-                    let id = ui.id().with(("paper-edit", &e.file, e.page));
+                    let id = egui::Id::new(("paper-edit", &e.root, &e.file, e.page));
                     ui.scope_builder(
                         egui::UiBuilder::new()
                             .max_rect(line.field)
@@ -585,9 +573,11 @@ fn page_view(
                                 && commit_key
                                 && ui.input(|i| {
                                     i.pointer.primary_clicked()
-                                        && i.pointer
-                                            .interact_pos()
-                                            .is_some_and(|p| !line.field.contains(p))
+                                        && i.pointer.interact_pos().is_some_and(|p| {
+                                            rect.contains(p)
+                                                && pointer_on_page
+                                                && !line.field.contains(p)
+                                        })
                                 })
                             {
                                 enter = true;
@@ -652,6 +642,7 @@ fn page_view(
                 }
             }
         }
+        e.paper_cursor = true;
     } else if enter {
         e.apply()?;
     }
@@ -673,6 +664,8 @@ impl eframe::App for App {
                 });
             });
         }
+        let allow_page_transition =
+            !self.inserting() && ctx.memory(|m| m.top_modal_layer().is_none());
         if let Some(e) = &mut self.editor {
             egui::TopBottomPanel::bottom("status")
                 .frame(
@@ -754,43 +747,118 @@ impl eframe::App for App {
                     });
                 });
             }
-            let range = if self.view == View::Write {
-                writing::body(&e.draft, e.file != e.main)
-            } else {
-                None
-            };
-            if self.view == View::Write && range.is_none() {
-                self.view = View::Split;
-                self.focus = true;
+            let w = ctx.available_rect().width();
+            if self.prefs.sidebar {
+                egui::SidePanel::left("project-navigation")
+                    .default_width(206.)
+                    .width_range(147.0..=(w * 0.34).max(147.))
+                    .frame(egui::Frame::new().fill(PANEL).inner_margin(9))
+                    .show(ctx, |ui| {
+                        if let Err(err) = self.nav.pane(ui, e, &mut self.view, &mut self.versions) {
+                            self.message = Some(err.to_string());
+                        }
+                    });
             }
-            let focus = self.focus && ctx.memory(|m| m.top_modal_layer().is_none());
+            if self.view != View::Proof {
+                self.blank_start = false;
+            }
+            let focus = self.focus
+                && !self.nav.modal_open()
+                && ctx.memory(|m| m.top_modal_layer().is_none());
             if focus {
                 self.focus = false;
-            } else if self.focus {
-                ctx.request_repaint();
             }
             let format = self.format.take();
-            if self.view == View::Split
-                && let Err(err) = source_panel(
-                    ctx,
+            let source_frame = egui::Frame::new()
+                .fill(Color32::from_rgb(26, 35, 46))
+                .inner_margin(egui::Margin::symmetric(10, 7));
+            let mut locate = false;
+            let mut export = false;
+            let mut source = |ui: &mut egui::Ui, e: &mut Editor| {
+                locate = crate::source::pane(
+                    ui,
                     e,
                     focus && e.block.is_none(),
-                    if e.block.is_some() { None } else { format },
-                )
-            {
-                self.message = Some(err.to_string());
+                    if e.block.is_none() { format } else { None },
+                    &self.prefs,
+                );
+            };
+            if self.view == View::Split {
+                let width = ctx.available_rect().width();
+                egui::SidePanel::left("source-pane")
+                    .default_width(width * 0.46)
+                    .width_range((width * 0.25).min(230.)..=(width * 0.7).max(240.))
+                    .resizable(true)
+                    .frame(source_frame)
+                    .show(ctx, |ui| source(ui, e));
             }
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(DESK).inner_margin(12))
-                .show(ctx, |ui| {
-                    if let Some(range) = range {
-                        writing::pane(ui, e, range, focus, format);
-                    } else if let Err(err) =
-                        page_view(ui, e, &mut self.zoom, &mut self.view, format)
-                    {
-                        self.message = Some(err.to_string());
-                    }
-                });
+            if self.view == View::Source {
+                egui::CentralPanel::default()
+                    .frame(source_frame)
+                    .show(ctx, |ui| source(ui, e));
+            } else {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(DESK))
+                    .show(ctx, |ui| {
+                        match proof_toolbar(ui, e, &mut self.zoom) {
+                            Ok(want) => export = want,
+                            Err(err) => self.message = Some(err.to_string()),
+                        }
+                        *ui.visuals_mut() = egui::Visuals::light();
+                        ui.visuals_mut().text_cursor.stroke.color = GREEN;
+                        let range = self
+                            .blank_start
+                            .then(|| writing::body(&e.draft, e.file != e.main))
+                            .flatten();
+                        if let Some(range) = range
+                            && allow_page_transition
+                            && e.texture.is_some()
+                            && !e.pending
+                            && !e.composing
+                        {
+                            let caret = egui::TextEdit::load_state(
+                                ctx,
+                                egui::Id::new(("writing", &e.root, &e.file)),
+                            )
+                            .and_then(|s| s.cursor.char_range())
+                            .map_or(0, |c| c.primary.index);
+                            let page = &e.edition.as_ref().unwrap().pages[e.page];
+                            let anchor = [
+                                76.5,
+                                76.5,
+                                page.words
+                                    .iter()
+                                    .filter(|w| w.bounds[1] < page.size[1] * 0.88)
+                                    .map(|w| w.bounds[3])
+                                    .fold(88.5, f32::max),
+                            ];
+                            e.block = Some(crate::editor::PaperBlock {
+                                range,
+                                anchor,
+                                font_size: 11.,
+                                caret: Some(caret),
+                                original: e.draft.clone(),
+                            });
+                            self.blank_start = false;
+                            e.paper_cursor = true;
+                        }
+                        if self.blank_start
+                            && let Some(range) = writing::body(&e.draft, e.file != e.main)
+                        {
+                            writing::pane(ui, e, range, focus, format);
+                        } else if let Err(err) =
+                            page_view(ui, e, &mut self.zoom, &mut self.view, format)
+                        {
+                            self.message = Some(err.to_string());
+                        }
+                    });
+            }
+            if locate {
+                self.locate(ctx);
+            }
+            if export {
+                self.export_pdf(ctx);
+            }
         }
         self.dialogs(ctx);
     }

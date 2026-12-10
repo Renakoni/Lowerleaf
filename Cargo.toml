@@ -1,6 +1,6 @@
 [package]
 name = "lowerleaf"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2024"
 
 [dependencies]
@@ -8,9 +8,10 @@ ab_glyph = "0.2"
 anyhow = "1"
 flate2 = "1"
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
-image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg"] }
 rfd = "0.16"
 roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 walkdir = "2"

@@ -11,16 +11,74 @@ use walkdir::WalkDir;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Inputs {
+    pub dirs: Vec<PathBuf>,
     pub texts: BTreeMap<PathBuf, String>,
     assets: BTreeMap<PathBuf, (u64, Option<SystemTime>)>,
 }
 
+pub fn is_tex(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("tex") || x.eq_ignore_ascii_case("ltx"))
+}
+pub fn editable(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "tex"
+            | "ltx"
+            | "bib"
+            | "bst"
+            | "cls"
+            | "sty"
+            | "clo"
+            | "cfg"
+            | "def"
+            | "fd"
+            | "bbx"
+            | "cbx"
+            | "lbx"
+            | "lua"
+            | "csv"
+            | "dat"
+            | "tikz"
+            | "pgf"
+            | "txt"
+            | "bbl"
+            | "md"
+            | "ist"
+            | "glsdefs"
+            | "asy"
+    )
+}
+pub fn asset(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "png" | "jpg" | "jpeg" | "pdf" | "eps" | "svg" | "otf" | "ttf" | "ttc" | "webp" | "gif"
+    )
+}
 impl Inputs {
+    pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.texts.keys().chain(self.assets.keys())
+    }
     pub fn same_dependencies(&self, other: &Self) -> bool {
-        self.assets == other.assets && self.texts.keys().eq(other.texts.keys())
+        self.assets == other.assets
+            && self.texts.keys().eq(other.texts.keys())
+            && self
+                .texts
+                .iter()
+                .filter(|(p, _)| !is_tex(p))
+                .all(|(p, v)| other.texts.get(p) == Some(v))
     }
     pub fn read(root: &Path, main: &Path) -> Result<Self> {
         let mut inputs = Self {
+            dirs: Vec::new(),
             texts: BTreeMap::new(),
             assets: BTreeMap::new(),
         };
@@ -41,58 +99,37 @@ impl Inputs {
                     ))
         }) {
             let item = item?;
+            if item.depth() > 0 && item.file_type().is_dir() {
+                inputs.dirs.push(item.path().strip_prefix(root)?.into());
+            }
             if !item.file_type().is_file() {
                 continue;
             }
             let path = item.path().strip_prefix(root)?;
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
             if path == main.with_extension("pdf") {
                 continue;
             }
-            if matches!(ext.as_str(), "tex" | "ltx") {
-                let text = fs::read_to_string(item.path())
-                    .with_context(|| format!("请使用 UTF-8 编码保存 {}", path.display()))?;
-                inputs.texts.insert(path.into(), text);
-            } else if matches!(
-                ext.as_str(),
-                "bib"
-                    | "bst"
-                    | "cls"
-                    | "sty"
-                    | "clo"
-                    | "cfg"
-                    | "def"
-                    | "fd"
-                    | "bbx"
-                    | "cbx"
-                    | "lbx"
-                    | "png"
-                    | "jpg"
-                    | "jpeg"
-                    | "pdf"
-                    | "eps"
-                    | "svg"
-                    | "lua"
-                    | "otf"
-                    | "ttf"
-                    | "ttc"
-                    | "csv"
-                    | "dat"
-                    | "tikz"
-                    | "pgf"
-                    | "txt"
-                    | "bbl"
-            ) {
+            if editable(path) {
+                match fs::read_to_string(item.path()) {
+                    Ok(text) => {
+                        inputs.texts.insert(path.into(), text);
+                        continue;
+                    }
+                    Err(err) if is_tex(path) => {
+                        return Err(err)
+                            .with_context(|| format!("请使用 UTF-8 编码保存 {}", path.display()));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if editable(path) || asset(path) {
                 let m = item.metadata()?;
                 inputs
                     .assets
                     .insert(path.into(), (m.len(), m.modified().ok()));
             }
         }
+        inputs.dirs.sort();
         ensure!(inputs.texts.contains_key(main), "主文件已移走或删除");
         Ok(inputs)
     }

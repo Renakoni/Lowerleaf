@@ -1,15 +1,22 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod blocks;
+mod convert;
 mod draft;
 mod editor;
+mod insert;
 mod live;
 mod mapping;
 #[cfg(test)]
 mod mapping_tests;
+mod navigator;
+mod preferences;
 mod project;
+mod review;
+mod source;
 mod typeset;
 mod ui;
+mod versions;
 #[cfg(windows)]
 mod windows;
 mod workspace;
@@ -22,7 +29,7 @@ fn main() -> eframe::Result<()> {
         .into_rgba8();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1180., 800.])
+            .with_inner_size([1400., 840.])
             .with_icon(eframe::egui::IconData {
                 width: icon.width(),
                 height: icon.height(),

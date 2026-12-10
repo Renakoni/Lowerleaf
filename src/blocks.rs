@@ -152,7 +152,7 @@ impl Context {
         }
         ctx
     }
-    fn plain(self) -> bool {
+    pub(crate) fn plain(self) -> bool {
         self.env == 0 && self.braces == 0 && !self.math
     }
     fn next(mut self, level: usize) -> Self {
@@ -304,6 +304,39 @@ impl<'a> Blocks<'a> {
             .collect::<Vec<_>>()
             .join("\n");
         Self { raw, text, initial }
+    }
+    /// Map a caret in the block projection back to original UTF-8, skipping generated heading numbers.
+    pub fn source_byte(&self, at: usize) -> Option<usize> {
+        let mut ctx = self.initial;
+        let mut shown_start = 0;
+        let mut raw_start = 0;
+        for line in self.raw.split('\n') {
+            let raw = line.strip_suffix('\r').unwrap_or(line);
+            let shown = ctx.show(raw);
+            if at <= shown_start + shown.len() {
+                let local = at.checked_sub(shown_start)?;
+                if !shown.is_char_boundary(local) {
+                    return None;
+                }
+                if shown == raw {
+                    return Some(raw_start + local);
+                }
+                if let Some((_, title)) = ctx.read_heading(raw) {
+                    let content = local.checked_sub(shown.len() - title.len())?;
+                    return Some(raw_start + raw.len() - 1 - title.len() + content);
+                }
+                if let Some(t) = raw.strip_suffix(r"\\")
+                    && local <= t.len()
+                {
+                    return Some(raw_start + local);
+                }
+                return None;
+            }
+            ctx.observe(raw);
+            shown_start += shown.len() + 1;
+            raw_start += line.len() + 1;
+        }
+        None
     }
     fn before(&self, text: &str, at: usize) -> Context {
         let mut ctx = self.initial;

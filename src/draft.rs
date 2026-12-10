@@ -61,41 +61,8 @@ impl Draft {
                 break;
             }
         }
-        let mut mains = Vec::new();
-        for entry in WalkDir::new(&root) {
-            let entry = entry?;
-            let p = entry.path();
-            if entry.file_type().is_file()
-                && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("tex"))
-                && fs::read_to_string(p).is_ok_and(|s| {
-                    s.lines()
-                        .any(|l| l.trim_start().starts_with("\\documentclass"))
-                })
-            {
-                mains.push(p.to_owned());
-            }
-        }
-        let conventional = root.join("main.tex");
-        let entry = if mains.contains(&conventional) {
-            conventional
-        } else if mains.len() == 1 {
-            mains.remove(0)
-        } else {
-            ensure!(
-                !mains.is_empty(),
-                "模板中没有找到带有 \\documentclass 的 UTF-8 主文件"
-            );
-            let Some(p) = rfd::FileDialog::new()
-                .set_title("选择模板的主文件")
-                .set_directory(&root)
-                .add_filter("LaTeX", &["tex"])
-                .pick_file()
-            else {
-                return Ok(None);
-            };
-            let p = p.canonicalize()?;
-            ensure!(mains.contains(&p), "请选择此模板内的主文件");
-            p
+        let Some(entry) = choose_main(&root)? else {
+            return Ok(None);
         };
         Ok(Some(Self {
             _storage: storage,
@@ -131,6 +98,129 @@ impl Draft {
         fs::rename(staging.path(), to).context("无法保存模板工程")?;
         Ok(to.join(self.entry.strip_prefix(&self.root)?))
     }
+}
+
+pub fn export_project(root: &Path, main: &Path, target: &Path, archive: bool) -> Result<()> {
+    use zip::write::SimpleFileOptions;
+    let parent = target.parent().context("缺少目标目录")?.canonicalize()?;
+    if archive {
+        ensure!(
+            target
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("zip")),
+            "请选择 .zip 文件"
+        );
+    } else {
+        ensure!(
+            !target.exists() && !parent.starts_with(root),
+            "请选择工程外尚不存在的文件夹"
+        );
+    }
+    let entries = crate::project::Inputs::read(root, main)?;
+    let reviews = PathBuf::from(".lowerleaf/reviews.json");
+    let mut files: Vec<_> = entries.paths().cloned().collect();
+    if root.join(&reviews).is_file() {
+        ensure!(
+            root.join(&reviews).canonicalize()?.starts_with(root),
+            "批注位于工程外"
+        );
+        files.push(reviews);
+    }
+    let main_text = main.to_string_lossy().replace('\\', "/");
+    let meta = ".lowerleaf/main";
+    if archive {
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut zip = zip::ZipWriter::new(&mut tmp);
+        for p in &entries.dirs {
+            zip.add_directory(format!("{}/", p.to_string_lossy().replace('\\', "/")), opts)?;
+        }
+        for p in files {
+            zip.start_file(p.to_string_lossy().replace('\\', "/"), opts)?;
+            io::copy(&mut fs::File::open(root.join(p))?, &mut zip)?;
+        }
+        zip.start_file(meta, opts)?;
+        zip.write_all(main_text.as_bytes())?;
+        zip.finish()?;
+        tmp.persist(target)?;
+    } else {
+        let stage = tempfile::tempdir_in(parent)?;
+        for p in &entries.dirs {
+            fs::create_dir_all(stage.path().join(p))?;
+        }
+        fs::create_dir_all(stage.path().join(".lowerleaf"))?;
+        for p in files {
+            fs::copy(root.join(&p), stage.path().join(p))?;
+        }
+        fs::write(stage.path().join(meta), main_text.as_bytes())?;
+        fs::rename(stage.path(), target)?;
+    }
+    Ok(())
+}
+pub fn remember_main(root: &Path, main: &Path) -> Result<()> {
+    let dir = root.join(".lowerleaf");
+    fs::create_dir_all(&dir)?;
+    ensure!(dir.canonicalize()?.starts_with(root), "设置目录位于工程外");
+    let mut tmp = NamedTempFile::new_in(&dir)?;
+    tmp.write_all(main.to_string_lossy().as_bytes())?;
+    tmp.persist(dir.join("main"))?;
+    Ok(())
+}
+pub fn choose_main(root: &Path) -> Result<Option<PathBuf>> {
+    if let Ok(rel) = fs::read_to_string(root.join(".lowerleaf/main")) {
+        let rel = Path::new(rel.trim());
+        if rel.components().all(|c| matches!(c, Component::Normal(_)))
+            && crate::project::is_tex(rel)
+            && let Ok(p) = root.join(rel).canonicalize()
+            && p.starts_with(root)
+            && p.is_file()
+        {
+            return Ok(Some(p));
+        }
+    }
+    let mut mains = Vec::new();
+    for entry in WalkDir::new(root).into_iter().filter_entry(|e| {
+        !matches!(
+            e.file_name().to_str(),
+            Some(".git" | "target" | "node_modules" | ".lowerleaf")
+        )
+    }) {
+        let entry = entry?;
+        let p = entry.path();
+        if entry.file_type().is_file()
+            && crate::project::is_tex(p)
+            && fs::read_to_string(p).is_ok_and(|s| {
+                s.lines()
+                    .any(|l| l.trim_start().starts_with("\\documentclass"))
+            })
+        {
+            mains.push(p.to_owned());
+        }
+    }
+    let conventional = root.join("main.tex");
+    let entry = if mains.contains(&conventional) {
+        conventional
+    } else if mains.len() == 1 {
+        mains.remove(0)
+    } else {
+        ensure!(
+            !mains.is_empty(),
+            "模板中没有找到带有 \\documentclass 的 UTF-8 主文件"
+        );
+        let Some(p) = rfd::FileDialog::new()
+            .set_title("选择编译主文件")
+            .set_directory(root)
+            .add_filter("LaTeX", &["tex", "ltx"])
+            .pick_file()
+        else {
+            return Ok(None);
+        };
+        let p = p.canonicalize()?;
+        ensure!(mains.contains(&p), "请选择此模板内的主文件");
+        p
+    };
+    Ok(Some(entry))
 }
 
 pub fn write_source(path: &Path, source: &str) -> Result<()> {

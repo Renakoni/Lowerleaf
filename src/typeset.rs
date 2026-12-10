@@ -192,41 +192,60 @@ impl Edition {
         Ok(hit)
     }
 
-    fn forward_contains(&self, hit: &Hit, page: usize, point: [f32; 2]) -> Result<bool> {
+    pub fn forward(&self, file: &Path, line: usize) -> Result<(usize, [f32; 4])> {
+        let alias = self
+            .aliases
+            .iter()
+            .find_map(|(k, p)| (p == file).then_some(k))
+            .context("当前文件没有参与排版")?;
+        self.forward_boxes(line, alias)?
+            .into_iter()
+            .find(|(p, _)| *p < self.pages.len())
+            .context("此行没有可定位的排版结果")
+    }
+    fn forward_boxes(&self, line: usize, alias: &str) -> Result<Vec<(usize, [f32; 4])>> {
         let out = command("synctex")
             .args([
                 "view",
                 "-i",
-                &format!("{}:0:{}", hit.line, hit.alias),
+                &format!("{line}:0:{alias}"),
                 "-o",
                 "proof.pdf",
             ])
             .current_dir(self.dir.path())
             .output()?;
-        let mut bounds = [f32::NAN; 4];
-        let mut number = 0;
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let Some((key, value)) = line.split_once(':') else {
+        let mut hits = Vec::new();
+        let mut page = 0usize;
+        let mut b = [f32::NAN; 4];
+        for l in String::from_utf8_lossy(&out.stdout).lines() {
+            let Some((key, value)) = l.split_once(':') else {
                 continue;
             };
             if key == "Page" {
-                number = value.trim().parse().unwrap_or(0);
-                bounds = [f32::NAN; 4];
+                page = value.trim().parse().unwrap_or(0);
+                b = [f32::NAN; 4];
             }
-            if let Some(k) = ["h", "v", "W", "H"].iter().position(|&name| name == key) {
-                bounds[k] = value.trim().parse().unwrap_or(f32::NAN);
-                let [x, b, w, h] = bounds;
-                if number == page + 1
-                    && point[0] >= x - 1.
-                    && point[0] <= x + w + 1.
-                    && point[1] >= b - h - 1.
-                    && point[1] <= b + 1.
-                {
-                    return Ok(true);
+            if let Some(i) = ["h", "v", "W", "H"].iter().position(|k| *k == key) {
+                b[i] = value.trim().parse().unwrap_or(f32::NAN);
+                if page > 0 && b.iter().all(|v| v.is_finite()) {
+                    hits.push((page - 1, [b[0], b[1] - b[3], b[0] + b[2], b[1]]));
+                    b = [f32::NAN; 4];
                 }
             }
         }
-        Ok(false)
+        Ok(hits)
+    }
+    fn forward_contains(&self, hit: &Hit, page: usize, point: [f32; 2]) -> Result<bool> {
+        Ok(self
+            .forward_boxes(hit.line, &hit.alias)?
+            .iter()
+            .any(|(p, [x, y, r, b])| {
+                *p == page
+                    && point[0] >= x - 1.
+                    && point[0] <= r + 1.
+                    && point[1] >= y - 1.
+                    && point[1] <= b + 1.
+            }))
     }
 }
 
@@ -269,7 +288,7 @@ fn sync_index(
         let Ok(rel) = abs.strip_prefix(mirror) else {
             continue;
         };
-        if !inputs.texts.contains_key(rel) {
+        if !crate::project::is_tex(rel) || !inputs.texts.contains_key(rel) {
             continue;
         }
         let tag = std::str::from_utf8(tag)?;

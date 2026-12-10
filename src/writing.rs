@@ -16,14 +16,29 @@ pub enum Format {
     Paragraph,
     LineBreak,
     Space,
-    Math,
-    Equation,
     List,
+    Numbered,
+    Underline,
+    Monospace,
+    Center,
+    ParaTitle,
+    SubparaTitle,
+    Indent,
+    Outdent,
+    Quote,
 }
 impl Format {
-    fn delimiters(self) -> (&'static str, &'static str) {
+    pub(crate) fn delimiters(self) -> (&'static str, &'static str) {
         match self {
             Self::Bold => ("\\textbf{", "}"),
+            Self::Underline => (r"\underline{", "}"),
+            Self::Monospace => (r"\texttt{", "}"),
+            Self::Numbered => ("\\begin{enumerate}\n  \\item ", "\n\\end{enumerate}"),
+            Self::ParaTitle => (r"\paragraph{", "}"),
+            Self::SubparaTitle => (r"\subparagraph{", "}"),
+            Self::Indent | Self::Outdent => ("", ""),
+            Self::Center => ("\\begin{center}\n", "\n\\end{center}"),
+            Self::Quote => ("\\begin{quote}\n", "\n\\end{quote}"),
             Self::Italic => ("\\emph{", "}"),
             Self::Section => ("\\section{", "}"),
             Self::Subsection => ("\\subsection{", "}"),
@@ -32,8 +47,6 @@ impl Format {
             Self::Paragraph => ("\n\n", ""),
             Self::LineBreak => ("\\\\\n", ""),
             Self::Space => ("\n\n\\vspace{\\baselineskip}\n\n", ""),
-            Self::Math => ("\\(", "\\)"),
-            Self::Equation => ("\\[\n", "\n\\]"),
             Self::List => ("\\begin{itemize}\n  \\item ", "\n\\end{itemize}"),
         }
     }
@@ -153,7 +166,10 @@ pub fn widget(
             .layouter(&mut layout)
             .show(ui)
     } else {
-        editor.font(egui::TextStyle::Monospace).show(ui)
+        editor
+            .font(egui::TextStyle::Monospace)
+            .layouter(&mut crate::source::highlight)
+            .show(ui)
     };
     if let Some(r) = inner {
         out.state.cursor.set_char_range(Some(CCursorRange::two(
@@ -310,7 +326,7 @@ pub fn byte_index(text: &str, index: usize) -> usize {
         .map_or(text.len(), |(i, _)| i)
 }
 
-fn apply_edit(
+pub(crate) fn apply_edit(
     ui: &Ui,
     id: Id,
     text: &mut String,
@@ -332,7 +348,7 @@ fn apply_edit(
     state.store(ui.ctx(), id);
 }
 
-fn displayed(tex: &str) -> (String, Vec<usize>) {
+pub(crate) fn displayed(tex: &str) -> (String, Vec<usize>) {
     if raw_markup(tex, true) {
         (tex.into(), Vec::new())
     } else {

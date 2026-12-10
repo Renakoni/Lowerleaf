@@ -82,6 +82,12 @@ fn rendered_words_patch_only_their_utf8_source_in_an_included_chapter() -> Resul
         .context("missing Chinese glyph")?;
     let hit = doc.hit(0, i)?;
     assert_eq!(hit.file, relative);
+    let (sheet, [left, top, right, bottom]) = doc.forward(relative, hit.line)?;
+    let bounds = page.words[i].bounds;
+    assert_eq!(sheet, 0);
+    let x = (bounds[0] + bounds[2]) * 0.5;
+    let y = (bounds[1] + bounds[3]) * 0.5;
+    assert!((left - 1.0..=right + 1.0).contains(&x) && (top - 1.0..=bottom + 1.0).contains(&y));
     let range = hit.range.context("missing CJK source mapping")?;
     assert_eq!(&original[range.clone()], page.words[i].text);
     let mut next = original.to_owned();
@@ -171,4 +177,20 @@ fn outline_labels_round_trip_through_tex_and_only_the_title_is_writable() -> Res
         assert_eq!(&source[hit.range.context("missing title mapping")?], title);
     }
     Ok(())
+}
+
+#[test]
+fn paper_insert_selection_maps_to_original_bytes() {
+    use crate::insert::block_range;
+    let src = "\\documentclass{article}\r\n\\begin{document}\r\n\\section{实验\\&结果}\r\n正文 50\\% complete.\r\n\\end{document}\r\n";
+    let body = crate::writing::body(src, false).unwrap();
+    let first = mapping::line_range(src, 3).unwrap();
+    let raw = block_range(src, false, first.clone(), 2..5).unwrap();
+    assert_eq!(&src[raw], "实验\\&");
+    assert!(block_range(src, false, first, 0..1).is_none());
+    let range = block_range(src, false, body, 10..10).unwrap();
+    assert_eq!(&src[range.end..], " 50\\% complete.\r\n\\end{document}\r\n");
+    let child = "章节\r\nrate 50\\% fine";
+    let punctuation = block_range(child, true, 0..child.len(), 10..11).unwrap();
+    assert_eq!(&child[punctuation], r"\%");
 }

@@ -197,7 +197,9 @@ pub struct Editor {
     proof: Option<Arc<egui::ColorImage>>,
     pub inline: Option<Inline>,
     pub block: Option<PaperBlock>,
+    pub paper_cursor: bool,
     pub jump: Option<Range<usize>>,
+    pub highlight: Option<(usize, [f32; 4], Instant)>,
     next_caret: Option<NextCaret>,
     pub pending: bool,
     pub error: Option<String>,
@@ -279,7 +281,9 @@ impl Editor {
             proof: None,
             inline: None,
             block: None,
+            paper_cursor: false,
             jump: None,
+            highlight: None,
             next_caret: None,
             pending: true,
             error: None,
@@ -332,6 +336,9 @@ impl Editor {
         }
     }
     fn send_live(&mut self, file: &Path, text: &str) {
+        if !project::is_tex(file) {
+            return;
+        }
         let Some(live) = self.live.as_mut() else {
             return;
         };
@@ -456,6 +463,7 @@ impl Editor {
         self.save()?;
         let text = fs::read_to_string(self.root.join(file))?;
         self.block = None;
+        self.paper_cursor = false;
         self.file = file.into();
         self.base = text.clone();
         self.draft = text;
@@ -465,7 +473,13 @@ impl Editor {
         Ok(())
     }
     pub fn reload(&mut self) -> Result<()> {
-        let text = fs::read_to_string(self.root.join(&self.file))?;
+        let file = if self.file != self.main && !self.root.join(&self.file).try_exists()? {
+            self.main.clone()
+        } else {
+            self.file.clone()
+        };
+        let text = fs::read_to_string(self.root.join(&file))?;
+        self.file = file;
         self.base = text.clone();
         self.draft = text;
         self.conflict = false;
@@ -523,6 +537,14 @@ impl Editor {
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
                 Event::Changed(inputs) => {
+                    if self.file != self.main && !inputs.texts.contains_key(&self.file) {
+                        if self.dirty() || self.block.is_some() || self.inline.is_some() {
+                            self.conflict = true;
+                            self.changed = None;
+                        } else if let Err(err) = self.switch(&self.main.clone()) {
+                            self.status = err.to_string();
+                        }
+                    }
                     self.deferred = None;
                     if let Some(old) = &self.inputs
                         && (!old.same_dependencies(&inputs)
@@ -820,6 +842,11 @@ impl Editor {
         Ok(())
     }
     pub fn export(&self, path: &Path) -> Result<()> {
+        ensure!(
+            path.extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("pdf")),
+            "请选择 .pdf 文件"
+        );
         let doc = self.edition.as_ref().context("等待首次排版完成")?;
         ensure!(
             !self.dirty()
