@@ -20,7 +20,7 @@ pub struct Inline {
     pub text: String,
     pub caret: Option<(usize, usize, f32)>,
     pub composing: bool,
-    range: Range<usize>,
+    pub range: Range<usize>,
     expected: String,
     pub printed: String,
     pub proof_text: String,
@@ -75,6 +75,100 @@ impl Inline {
     }
 }
 
+pub struct PaperBlock {
+    pub range: Range<usize>,
+    pub anchor: [f32; 3],
+    pub font_size: f32,
+    pub caret: Option<usize>,
+    pub original: String,
+}
+
+impl PaperBlock {
+    // PDF extractors often put the generated section number in its own block.
+    // Include that adjacent box in the area replaced by the editable title.
+    pub fn line_band(
+        page: &mapping::Page,
+        source: &str,
+        n: usize,
+        index: usize,
+    ) -> Option<[f32; 3]> {
+        let word = &page.words[index];
+        let mut band = [word.bounds[0], word.bounds[1], word.bounds[3]];
+        let mut owned = vec![false; page.words.len()];
+        for (i, w) in page
+            .words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.block == word.block)
+        {
+            if mapping::locate(source, n, page, i).is_some() {
+                owned[i] = true;
+                band[0] = band[0].min(w.bounds[0]);
+                band[1] = band[1].min(w.bounds[1]);
+                band[2] = band[2].max(w.bounds[3]);
+            }
+        }
+        if mapping::line_range(source, n)
+            .is_some_and(|r| crate::blocks::title(&source[r]).is_some())
+        {
+            let height = word.bounds[3] - word.bounds[1];
+            if let Some((i, w)) = page
+                .words
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| {
+                    w.bounds[2] <= band[0] + 0.5
+                        && band[0] - w.bounds[2] < 4. * height
+                        && (w.bounds[1] - band[1]).abs() < height * 0.45
+                        && w.text.chars().all(|c| c.is_ascii_digit() || c == '.')
+                })
+                .max_by(|(_, a), (_, b)| a.bounds[2].total_cmp(&b.bounds[2]))
+            {
+                owned[i] = true;
+                band[0] = w.bounds[0];
+                band[1] = band[1].min(w.bounds[1]);
+                band[2] = band[2].max(w.bounds[3]);
+            }
+        }
+        let separate = page.words.iter().zip(owned).all(|(w, ours)| {
+            let center = (w.bounds[1] + w.bounds[3]) * 0.5;
+            ours || center < band[1] || center > band[2]
+        });
+        separate.then_some(band)
+    }
+    fn anchor_in(&self, doc: &Edition, page: usize, file: &Path, draft: &str) -> Option<[f32; 3]> {
+        let source = doc.inputs.texts.get(file)?;
+        if source != draft {
+            return None;
+        }
+        let active = source.get(self.range.clone())?.trim_end();
+        let n = source[..self.range.start]
+            .bytes()
+            .filter(|b| *b == b'\n')
+            .count()
+            + 1;
+        let end = n + active.bytes().filter(|b| *b == b'\n').count();
+        let data = doc.pages.get(page)?;
+        let band = |line| {
+            let (i, _) = data
+                .words
+                .iter()
+                .enumerate()
+                .find(|(i, _)| mapping::locate(source, line, data, *i).is_some())?;
+            let hit = doc.hit(page, i).ok()?;
+            if hit.file != file || hit.line != line || hit.range.is_none() {
+                return None;
+            }
+            Self::line_band(data, source, line, i)
+        };
+        let mut first = band(n)?;
+        if end != n {
+            first[2] = band(end)?[2];
+        }
+        Some(first)
+    }
+}
+
 struct Raster {
     generation: u64,
     doc: Arc<Edition>,
@@ -102,6 +196,7 @@ pub struct Editor {
     pub texture: Option<TextureHandle>,
     proof: Option<Arc<egui::ColorImage>>,
     pub inline: Option<Inline>,
+    pub block: Option<PaperBlock>,
     pub jump: Option<Range<usize>>,
     next_caret: Option<NextCaret>,
     pub pending: bool,
@@ -116,7 +211,7 @@ pub struct Editor {
     pub raster_ready: bool,
     worker: Worker,
     changed: Option<Instant>,
-    composing: bool,
+    pub composing: bool,
     disk_check: Instant,
     raster_gen: u64,
     raster_tx: mpsc::Sender<Raster>,
@@ -183,6 +278,7 @@ impl Editor {
             texture: None,
             proof: None,
             inline: None,
+            block: None,
             jump: None,
             next_caret: None,
             pending: true,
@@ -260,6 +356,10 @@ impl Editor {
         self.live_texts.insert(file.into(), text.into());
     }
     fn install(&mut self, doc: Arc<Edition>, ctx: &Gui) {
+        if self.block.is_some() && self.page >= doc.pages.len() {
+            self.deferred = Some(doc);
+            return;
+        }
         if !self.live_attempted && live::eligible(&doc.inputs, &self.main) {
             self.live_attempted = true;
             self.live = live::Live::start(&self.root, &self.main, ctx.clone());
@@ -355,6 +455,7 @@ impl Editor {
         ensure!(self.inline.is_none(), "请先提交或取消页面文字");
         self.save()?;
         let text = fs::read_to_string(self.root.join(file))?;
+        self.block = None;
         self.file = file.into();
         self.base = text.clone();
         self.draft = text;
@@ -369,6 +470,7 @@ impl Editor {
         self.draft = text;
         self.conflict = false;
         self.inline = None;
+        self.block = None;
         self.echo = None;
         self.changed = None;
         self.error = None;
@@ -395,7 +497,7 @@ impl Editor {
             if let Ok(text) = fs::read_to_string(self.root.join(&self.file))
                 && text != self.base
             {
-                if self.dirty() || self.inline.is_some() {
+                if self.dirty() || self.inline.is_some() || self.block.is_some() {
                     self.conflict = true;
                     self.changed = None;
                 } else {
@@ -463,6 +565,17 @@ impl Editor {
             {
                 match img.result {
                     Ok(image) => {
+                        if let Some(block) = &mut self.block {
+                            if let Some(at) =
+                                block.anchor_in(&img.doc, self.page, &self.file, &self.draft)
+                            {
+                                block.anchor = at;
+                            } else {
+                                self.deferred = Some(img.doc);
+                                self.raster_ready = true;
+                                continue;
+                            }
+                        }
                         if let Some(edit) = &mut self.inline {
                             let Some(words) =
                                 edit.updated_words(&img.doc, self.page, &self.file, &self.draft)
@@ -486,6 +599,7 @@ impl Editor {
             }
         }
         if self.inline.is_none()
+            && self.block.is_none()
             && let Some(doc) = self.deferred.take()
         {
             self.install(doc, ctx);

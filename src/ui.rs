@@ -124,6 +124,16 @@ fn source_panel(
         .default_width(370.)
         .width_range(220.0..=750.)
         .show(ctx, |ui| {
+            if e.block.is_some()
+                && ui.input(|i| {
+                    i.pointer.primary_clicked()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| ui.max_rect().contains(p))
+                })
+            {
+                e.block = None;
+            }
             ui.add_space(9.);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("源码").color(MUTED));
@@ -151,16 +161,22 @@ fn source_panel(
                         ui,
                         &mut e.draft,
                         id,
-                        false,
+                        None,
                         focus,
                         format,
-                        e.inline.is_none(),
+                        e.inline.is_none() && e.block.is_none(),
                     );
                     if out.response.changed() {
                         e.edited(true);
                     }
                     if let Some(range) = e.jump.take() {
-                        place_cursor(&mut out, &e.draft, range, ui, e.inline.is_none());
+                        place_cursor(
+                            &mut out,
+                            &e.draft,
+                            range,
+                            ui,
+                            e.inline.is_none() && e.block.is_none(),
+                        );
                     }
                 });
         });
@@ -229,7 +245,13 @@ impl PaperLine {
     }
 }
 
-fn page_view(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32, view: &mut View) -> Result<()> {
+fn page_view(
+    ui: &mut egui::Ui,
+    e: &mut Editor,
+    zoom: &mut f32,
+    view: &mut View,
+    format: Option<Format>,
+) -> Result<()> {
     let Some(doc) = e.edition.clone() else {
         ui.add_space(35.);
         ui.vertical_centered(|ui| {
@@ -246,7 +268,7 @@ fn page_view(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32, view: &mut View)
     ui.horizontal(|ui| {
         ui.label(RichText::new("排版页").color(MUTED));
         ui.separator();
-        let editable = e.inline.is_none() && !e.pending && e.raster_ready;
+        let editable = e.inline.is_none() && e.block.is_none() && !e.pending && e.raster_ready;
         if ui
             .add_enabled(editable && e.page > 0, egui::Button::new("‹"))
             .on_hover_text("上一页")
@@ -279,6 +301,14 @@ fn page_view(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32, view: &mut View)
         if ui.small_button("＋").clicked() {
             *zoom = (*zoom + 0.15).min(2.5);
         }
+        if e.block.is_some()
+            && ui
+                .button("完成编辑")
+                .on_hover_text("收起正文，显示最新排版")
+                .clicked()
+        {
+            e.block = None;
+        }
     });
     if step != 0 {
         e.page = (e.page as i32 + step) as usize;
@@ -295,6 +325,7 @@ fn page_view(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32, view: &mut View)
     let mut enter = false;
     let mut escape = false;
     let mut changed = false;
+    let mut paper = Rect::NOTHING;
     egui::ScrollArea::both()
         .id_salt(("paper-scroll", e.page))
         .auto_shrink([false, false])
@@ -303,6 +334,7 @@ fn page_view(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32, view: &mut View)
             ui.horizontal_top(|ui| {
                 ui.add_space(((ui.available_width() - size.x) * 0.5 - 5.).max(5.));
                 let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                paper = rect;
                 ui.painter()
                     .rect_filled(rect.translate(vec2(1., 2.)), 0., Color32::from_gray(195));
                 ui.painter().rect_filled(rect, 0., Color32::WHITE);
@@ -323,6 +355,79 @@ fn page_view(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32, view: &mut View)
                     Color32::WHITE,
                 );
                 let scale = size.x / page.size[0];
+                if let Some(mut b) = e.block.take() {
+                    let pos = rect.min + vec2(b.anchor[0], b.anchor[1]) * scale;
+                    let width = (rect.right() - pos.x - rect.width() * 0.11).max(80.);
+                    let texture_id = texture.id();
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(pos2(rect.left(), pos.y - 3.), rect.right_bottom()),
+                        0.,
+                        Color32::WHITE,
+                    );
+                    let tail = ui.painter().add(egui::Shape::Noop);
+                    let bounds = Rect::from_min_size(pos - vec2(3., 2.), vec2(width, 20.));
+                    let opening = b.caret.take();
+                    let id = ui.id().with(("proof-block", &e.file, b.range.start));
+                    let panel = ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
+                        egui::Frame::new()
+                            .fill(Color32::WHITE)
+                            .inner_margin(3)
+                            .show(ui, |ui| {
+                                ui.set_width((width - 6.).max(60.));
+                                let field = writing::BlockField {
+                                    id,
+                                    focus: opening.is_some() || format.is_some(),
+                                    format,
+                                    font: Some(FontId::new(
+                                        (b.font_size * scale).max(5.),
+                                        egui::FontFamily::Name("paper".into()),
+                                    )),
+                                    caret: opening,
+                                };
+                                b.range.end = writing::edit_block(ui, e, b.range.clone(), field);
+                            });
+                    });
+                    // Move the untouched part of the proof below the live field.
+                    // Reuse its original pixels until TeX supplies the next page.
+                    let old_bottom = (rect.top() + b.anchor[2] * scale + 1.).min(rect.bottom());
+                    let new_bottom = panel.response.rect.bottom() + 1.;
+                    let height = (rect.bottom() - old_bottom).min(rect.bottom() - new_bottom);
+                    if height > 0. {
+                        let target = Rect::from_min_size(
+                            pos2(rect.left(), new_bottom),
+                            vec2(rect.width(), height),
+                        );
+                        let top = (old_bottom - rect.top()) / rect.height();
+                        let uv = Rect::from_min_max(
+                            pos2(0., top),
+                            pos2(1., top + height / rect.height()),
+                        );
+                        ui.painter().set(
+                            tail,
+                            egui::Shape::image(texture_id, target, uv, Color32::WHITE),
+                        );
+                    }
+                    let cancel = ui.memory(|m| m.has_focus(id))
+                        && !e.composing
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Escape)
+                                && !i.events.iter().any(|v| matches!(v, egui::Event::Ime(_)))
+                        });
+                    if cancel && !e.conflict {
+                        e.draft = b.original;
+                        e.edited(false);
+                    } else if opening.is_some()
+                        || !ui.input(|i| {
+                            i.pointer.primary_clicked()
+                                && i.pointer.interact_pos().is_some_and(|p| {
+                                    rect.contains(p) && !panel.response.rect.contains(p)
+                                })
+                        })
+                    {
+                        e.block = Some(b);
+                    }
+                    return;
+                }
                 let box_for = |w: &crate::mapping::Word| {
                     let [x, y, r, b] = w.bounds;
                     Rect::from_min_max(
@@ -382,6 +487,24 @@ fn page_view(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32, view: &mut View)
                         if response.clicked() && e.raster_ready && !e.pending {
                             click = Some(hit);
                         }
+                    } else if response.clicked()
+                        && e.raster_ready
+                        && !e.pending
+                        && !e.conflict
+                        && let Some(range) = writing::body(&e.draft, e.file != e.main)
+                        && range.is_empty()
+                    {
+                        e.block = Some(crate::editor::PaperBlock {
+                            range,
+                            anchor: [
+                                page.size[0] * 0.13,
+                                page.size[1] * 0.10,
+                                page.size[1] * 0.10 + 12.,
+                            ],
+                            font_size: 11.,
+                            caret: Some(0),
+                            original: e.draft.clone(),
+                        });
                     }
                 } else if let Some(edit) = &mut e.inline {
                     let line = PaperLine::new(ui, page, edit.words.clone(), rect, scale);
@@ -486,6 +609,48 @@ fn page_view(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32, view: &mut View)
     } else if let Some((index, fraction)) = click {
         if !e.move_caret(index, fraction)? {
             *view = View::Split;
+        } else if let Some(edit) = &e.inline
+            && let Some(token) = e.jump.as_ref()
+            && let Some((_, count, _)) = edit.caret
+        {
+            let n = e.draft[..token.start]
+                .bytes()
+                .filter(|b| *b == b'\n')
+                .count()
+                + 1;
+            if let Some(linespan) = crate::mapping::line_range(&e.draft, n)
+                && let Some(offset) = crate::blocks::paper_text(
+                    &e.draft,
+                    linespan.clone(),
+                    e.file != e.main,
+                    token.start,
+                )
+            {
+                let scale = paper.width() / page.size[0];
+                let font = PaperLine::new(ui, page, index..index + 1, paper, scale).font;
+                let w = &page.words[index];
+                let galley = ui.fonts(|f| {
+                    f.layout_no_wrap(crate::mapping::printed(&w.text), font.clone(), INK)
+                });
+                let at = galley
+                    .cursor_from_pos(vec2(fraction * galley.size().x, galley.size().y / 2.))
+                    .ccursor
+                    .index
+                    .min(count);
+                let font_size =
+                    font.size / scale / crate::blocks::source_scale(&e.draft[linespan.clone()]);
+                if let Some(anchor) = crate::editor::PaperBlock::line_band(page, &e.draft, n, index)
+                {
+                    e.block = Some(crate::editor::PaperBlock {
+                        range: linespan,
+                        anchor,
+                        font_size,
+                        caret: Some(offset + at),
+                        original: e.draft.clone(),
+                    });
+                    e.inline = None;
+                }
+            }
         }
     } else if enter {
         e.apply()?;
@@ -606,7 +771,12 @@ impl eframe::App for App {
             }
             let format = self.format.take();
             if self.view == View::Split
-                && let Err(err) = source_panel(ctx, e, focus, format)
+                && let Err(err) = source_panel(
+                    ctx,
+                    e,
+                    focus && e.block.is_none(),
+                    if e.block.is_some() { None } else { format },
+                )
             {
                 self.message = Some(err.to_string());
             }
@@ -615,7 +785,9 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     if let Some(range) = range {
                         writing::pane(ui, e, range, focus, format);
-                    } else if let Err(err) = page_view(ui, e, &mut self.zoom, &mut self.view) {
+                    } else if let Err(err) =
+                        page_view(ui, e, &mut self.zoom, &mut self.view, format)
+                    {
                         self.message = Some(err.to_string());
                     }
                 });

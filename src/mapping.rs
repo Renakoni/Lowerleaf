@@ -181,7 +181,14 @@ pub fn line_range(text: &str, one_based: usize) -> Option<Range<usize>> {
 /// printed the selected word by aligning the entire visible line in its PDF block.
 pub fn locate(source: &str, line: usize, page: &Page, index: usize) -> Option<Range<usize>> {
     let word = page.words.get(index)?;
-    let range = line_range(source, line)?;
+    let mut range = line_range(source, line)?;
+    if let Some(title) = crate::blocks::title(&source[range.clone()]) {
+        if word.text.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return None;
+        }
+        range.end -= 1;
+        range.start = range.end - title.len();
+    }
     let chars = visible(&source[range.clone()])?;
     let needle: String = chars.iter().map(|c| c.value).collect();
     let mut block = String::new();

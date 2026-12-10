@@ -118,3 +118,57 @@ fn ambiguous_or_cross_markup_hits_have_no_writable_range() {
     assert!(mapping::locate(r"of\emph{fi}ce", 1, &page, 2).is_none());
     assert_eq!(mapping::locate(r"\emph{office}", 1, &page, 2), Some(6..12));
 }
+
+#[test]
+fn outline_labels_round_trip_through_tex_and_only_the_title_is_writable() -> Result<()> {
+    use crate::{
+        blocks::{Action, Blocks, Context as Outline},
+        draft::Template,
+        writing,
+    };
+    let initial = Template::Blank.source();
+    let body = writing::body(initial, false).unwrap();
+    let context = Outline::at(initial, body.start, body.clone(), false);
+    let blank = Blocks::new("", context);
+    let mut shown = "1.1 ".to_owned();
+    let (r, marker, _) = blank.recognize(&shown, shown.len()).unwrap();
+    shown.replace_range(r, &marker);
+    shown.push_str("Calibrate");
+    let first = blank.restore(&shown, "\n", true);
+    let next = Blocks::new(&first, context);
+    let (r, insert, _) = next
+        .action(&shown, shown.len()..shown.len(), Action::Enter)
+        .unwrap();
+    shown.replace_range(r, &insert);
+    shown.push_str("Measure");
+    let tex = next.restore(&shown, "\n", true);
+    assert!(tex.ends_with(r"\subsection{Measure}"));
+    assert_eq!(Blocks::new(&tex, context).text, shown);
+    let tmp = tempfile::tempdir()?;
+    let main = Path::new("main.tex");
+    let mut source = initial.to_owned();
+    source.replace_range(body, &tex);
+    fs::write(tmp.path().join(main), &source)?;
+    let doc = Compiler::new()?.compile(
+        tmp.path(),
+        main,
+        Arc::new(Inputs::read(tmp.path(), main)?),
+        &AtomicBool::new(false),
+    )?;
+    for (label, title) in [("1.1", "Calibrate"), ("1.2", "Measure")] {
+        let words = &doc.pages[0].words;
+        let number = words
+            .iter()
+            .position(|w| w.text == label)
+            .context("missing typeset counter")?;
+        assert!(doc.hit(0, number).ok().and_then(|h| h.range).is_none());
+        let word = words
+            .iter()
+            .position(|w| w.text == title)
+            .context("missing heading")?;
+        let hit = doc.hit(0, word)?;
+        assert_eq!(hit.file, main);
+        assert_eq!(&source[hit.range.context("missing title mapping")?], title);
+    }
+    Ok(())
+}

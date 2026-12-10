@@ -54,8 +54,29 @@ const FORMAT: &[Item] = &[
         Command::Format(Format::Italic),
         Some((CTRL, Key::I)),
     ),
-    Item("章节标题", Command::Format(Format::Section), None),
-    Item("小节标题", Command::Format(Format::Subsection), None),
+    Item(
+        "一级标题",
+        Command::Format(Format::Section),
+        Some((SHIFT, Key::Num1)),
+    ),
+    Item(
+        "二级标题",
+        Command::Format(Format::Subsection),
+        Some((SHIFT, Key::Num2)),
+    ),
+    Item(
+        "三级标题",
+        Command::Format(Format::Subsubsection),
+        Some((SHIFT, Key::Num3)),
+    ),
+    Item(
+        "转为正文",
+        Command::Format(Format::Body),
+        Some((SHIFT, Key::Num0)),
+    ),
+    Item("另起一段", Command::Format(Format::Paragraph), None),
+    Item("换行", Command::Format(Format::LineBreak), None),
+    Item("插入一行留白", Command::Format(Format::Space), None),
     Item("项目列表", Command::Format(Format::List), None),
     Item(
         "行内公式",
@@ -91,6 +112,7 @@ pub struct App {
     gallery: bool,
     closing: bool,
     title: String,
+    queued_keys: Vec<egui::Event>,
 }
 
 impl App {
@@ -107,6 +129,7 @@ impl App {
             gallery: false,
             closing: false,
             title: String::new(),
+            queued_keys: Vec::new(),
         };
         let action = entry.map_or(Next::New(Template::Blank), Self::open_action);
         if let Err(e) = app.perform(action, ctx) {
@@ -248,7 +271,10 @@ impl App {
             );
         };
         match cmd {
-            Command::Format(_) => self.view != View::Proof && e.inline.is_none() && !e.conflict,
+            Command::Format(Format::Body) if self.view == View::Split && e.block.is_none() => false,
+            Command::Format(_) => {
+                (self.view != View::Proof || e.block.is_some()) && e.inline.is_none() && !e.conflict
+            }
             Command::View(View::Write) => writing::body(&e.draft, e.file != e.main).is_some(),
             Command::Export => {
                 e.edition.is_some()
@@ -300,6 +326,7 @@ impl App {
             }
             Command::View(view) => {
                 self.editor.as_mut().unwrap().apply()?;
+                self.editor.as_mut().unwrap().block = None;
                 self.view = view;
                 self.focus = true;
             }
@@ -312,6 +339,49 @@ impl App {
         Ok(())
     }
     pub fn begin(&mut self, ctx: &Gui) {
+        if !self.queued_keys.is_empty()
+            || self.view == View::Write
+            || self.editor.as_ref().is_some_and(|e| e.block.is_some())
+        {
+            ctx.input_mut(|i| {
+                self.queued_keys.append(&mut i.events);
+                std::mem::swap(&mut self.queued_keys, &mut i.events);
+                // Execute a block command after the preceding text has updated the
+                // caret. A busy frame can contain an entire title and two Returns.
+                let mut edited = false;
+                let mut boundary = false;
+                for (at, event) in i.events.iter().enumerate() {
+                    let command = matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::Enter | Key::Backspace,
+                            pressed: true,
+                            ..
+                        } | egui::Event::Key {
+                            pressed: true,
+                            modifiers: Modifiers { command: true, .. },
+                            ..
+                        }
+                    );
+                    let input = matches!(
+                        event,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Key { pressed: true, .. }
+                    );
+                    if (edited && command) || (boundary && input) {
+                        self.queued_keys = i.events.split_off(at);
+                        break;
+                    }
+                    edited |= input;
+                    boundary |= command
+                        || matches!(event,egui::Event::Text(t) if t.ends_with([' ','　','、']));
+                }
+            });
+            if !self.queued_keys.is_empty() {
+                ctx.request_repaint();
+            }
+        }
         if let Some(e) = &mut self.editor {
             e.tick(ctx);
         }
@@ -332,7 +402,7 @@ impl App {
         // Exact modifier matching keeps Save As distinct from Save.
         for item in FILE.iter().chain(FORMAT).chain(VIEW) {
             if let Some((mods, key)) = item.2
-                && ctx.input_mut(|i| i.modifiers.matches_exact(mods) && i.consume_key(mods, key))
+                && ctx.input_mut(|i| i.events.iter().any(|v|matches!(v,egui::Event::Key{key:k,pressed:true,modifiers,..} if *k==key && modifiers.matches_exact(mods))) && i.consume_key(mods, key))
             {
                 let r = self.run(item.1, ctx);
                 self.record(r);
@@ -387,7 +457,14 @@ impl App {
                                             &egui::KeyboardShortcut::new(mods, key),
                                         ));
                                 }
-                                if ui.add_enabled(self.enabled(item.1), btn).clicked() {
+                                let response=ui.add_enabled(self.enabled(item.1),btn);
+                                let response=match item.1 {
+                                    Command::Format(Format::Section|Format::Subsection|Format::Subsubsection)=>response.on_hover_text("标题末尾按 Enter 续同级编号，Shift+Enter 写正文。空编号上再按 Enter 退出。"),
+                                    Command::Format(Format::LineBreak)=>response.on_hover_text("Shift+Enter 在正文中换行，在标题中进入正文"),
+                                    Command::Format(Format::Space)=>response.on_hover_text("在最终排版中留出一行高度"),
+                                    _=>response,
+                                };
+                                if response.clicked() {
                                     cmd = Some(item.1);
                                     ui.close_menu();
                                 }
