@@ -70,60 +70,80 @@ pub fn target(
 ) -> Option<Target> {
     let before = doc.inputs.texts.get(file)?;
     let (old_edit, new_edit) = crate::mapping::changed_bytes(before, after);
-    if old_edit.is_empty() && new_edit.is_empty()
-        || before[old_edit.clone()].contains(['\n', '\r'])
-        || after[new_edit].contains(['\n', '\r'])
-    {
+    if old_edit.is_empty() && new_edit.is_empty() {
         return None;
     }
-    let head = old_edit.start;
-    let lo = before[..head].rfind('\n').map_or(0, |n| n + 1);
-    let hi = head + before[head..].find('\n').unwrap_or(before.len() - head);
-    let line = before[lo..hi].trim();
-    if line.is_empty() || line.contains(['\\', '{', '}', '$', '%']) {
+    // Physical source lines commonly wrap in the middle of a TeX paragraph.
+    // Match the contiguous literal text; blank lines and markup bound the search.
+    let plain = |line: &str| {
+        !line.trim().is_empty()
+            && !line.contains(['\\', '{', '}', '$', '%', '&', '#', '_', '^', '~'])
+    };
+    let mut lo = before[..old_edit.start].rfind('\n').map_or(0, |n| n + 1);
+    let mut hi = old_edit.start
+        + before[old_edit.start..]
+            .find('\n')
+            .unwrap_or(before.len() - old_edit.start);
+    if !plain(&before[lo..hi]) {
         return None;
     }
-    let needle = compact(line);
-    let words = &doc.pages.get(page)?.words;
-    let mut range = None;
-    for (i, w) in words
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| needle.starts_with(&crate::mapping::printed(&w.text)))
-    {
-        let mut printed = String::new();
-        for (j, next) in words
-            .iter()
-            .enumerate()
-            .skip(i)
-            .take_while(|(_, next)| next.block == w.block)
-        {
-            printed.push_str(&crate::mapping::printed(&next.text));
-            if printed == needle {
-                if range.is_some() {
-                    return None;
-                }
-                range = Some(i..j + 1);
-                break;
-            }
-            if !needle.starts_with(&printed) {
-                break;
-            }
+    while lo > 0 {
+        let end = lo - 1;
+        let start = before[..end].rfind('\n').map_or(0, |i| i + 1);
+        if !plain(&before[start..end]) {
+            break;
         }
+        lo = start;
     }
-    let range = range?;
-    let mut old = words[range.clone()]
-        .iter()
-        .map(|w| w.bounds)
-        .reduce(union)?;
+    while hi < before.len() {
+        let start = hi + 1;
+        let end = start + before[start..].find('\n').unwrap_or(before.len() - start);
+        if !plain(&before[start..end]) {
+            break;
+        }
+        hi = end;
+    }
+    if old_edit.end > hi {
+        return None;
+    }
+    let updated = &after[lo..hi - old_edit.len() + new_edit.len()];
+    if updated.trim().is_empty()
+        || updated.starts_with(['\r', '\n'])
+        || !updated.split('\n').all(plain)
+    {
+        return None;
+    }
+    let needle = compact(&before[lo..hi]);
+    let words = &doc.pages.get(page)?.words;
+    let (matched, mut old) = crate::mapping::paragraph_words(words, &needle)?;
+    let first = words[*matched.first()?].bounds;
+    let last = words[*matched.last()?].bounds;
     let mut others = words
         .iter()
         .enumerate()
-        .filter(|(i, _)| !range.contains(i))
+        .filter(|(i, _)| matched.binary_search(i).is_err())
         .map(|(_, w)| w.bounds)
         .collect::<Vec<_>>();
     // Poppler reports font boxes, which overlap on adjacent lines even when their ink
     // is separated. Cut at a white scanline in the overlap on the actual PDF page.
+    // Scan the target column, including the full width of neighbours whose
+    // exclusion box we trim. Ink in a different column cannot be erased here.
+    let mut column = [0., doc.pages[page].size[0]];
+    for b in &others {
+        if (old[1]..old[3]).contains(&((b[1] + b[3]) * 0.5)) {
+            if b[2] <= old[0] {
+                column[0] = column[0].max((b[2] + old[0]) * 0.5);
+            } else if old[2] <= b[0] {
+                column[1] = column[1].min((old[2] + b[0]) * 0.5);
+            }
+        }
+    }
+    let sx = proof.width() as f32 / doc.pages[page].size[0];
+    let left = (column[0] * sx).floor().max(0.) as usize;
+    let right = ((column[1] * sx).ceil() as usize).min(proof.width());
+    if left >= right {
+        return None;
+    }
     let sy = proof.height() as f32 / doc.pages[page].size[1];
     let white_cut = |lo: f32, hi: f32, below: bool| {
         // Include every pixel whose centre lies inside the overlap. A one-row
@@ -131,7 +151,7 @@ pub fn target(
         let first = (lo * sy - 0.5).ceil().max(0.) as usize;
         let last = (hi * sy - 0.5).floor() as usize;
         let mut rows = (first..=last.min(proof.height() - 1)).filter(|&y| {
-            proof.pixels[y * proof.width()..(y + 1) * proof.width()]
+            proof.pixels[y * proof.width() + left..y * proof.width() + right]
                 .iter()
                 .all(|&p| p == Color32::WHITE)
         });
@@ -149,22 +169,42 @@ pub fn target(
         .map(|b| b[1])
         .reduce(f32::min);
     if let Some(hi) = above {
-        if hi >= (words[range.start].bounds[3] + top) * 0.5 {
+        if hi >= (first[3] + top) * 0.5 {
             return None;
         }
         old[1] = white_cut(top, hi, false)?;
-        for b in others.iter_mut().filter(|b| b[1] < top && b[3] <= hi) {
+        for b in others
+            .iter_mut()
+            .filter(|b| b[0] >= column[0] && b[2] <= column[1] && b[1] < top && b[3] <= hi)
+        {
             b[3] = b[3].min(old[1]);
         }
+    } else {
+        // A font's extraction box can miss the tips of its ascenders. Erase to
+        // the nearest white row so a replaced character leaves no old pixels.
+        old[1] = old[1].min(white_cut(
+            top - (first[3] - first[1]) * 0.5,
+            top + 0.5 / sy,
+            true,
+        )?);
     }
     if let Some(lo) = below {
-        if lo <= (words[range.end - 1].bounds[1] + bottom) * 0.5 {
+        if lo <= (last[1] + bottom) * 0.5 {
             return None;
         }
         old[3] = white_cut(lo, bottom, true)?;
-        for b in others.iter_mut().filter(|b| b[3] > bottom && b[1] >= lo) {
+        for b in others
+            .iter_mut()
+            .filter(|b| b[0] >= column[0] && b[2] <= column[1] && b[3] > bottom && b[1] >= lo)
+        {
             b[1] = b[1].max(old[3]);
         }
+    } else {
+        old[3] = old[3].max(white_cut(
+            bottom - 0.5 / sy,
+            bottom + (last[3] - last[1]) * 0.5,
+            false,
+        )?);
     }
     if others.iter().any(|&b| overlaps(old, b)) {
         return None;
@@ -172,8 +212,10 @@ pub fn target(
     Some(Target {
         page,
         old,
-        first: words[range.start].bounds,
-        rows: words[range].chunk_by(|a, b| a.row == b.row).count(),
+        first,
+        rows: matched
+            .chunk_by(|a, b| words[*a].row == words[*b].row)
+            .count(),
         others,
     })
 }

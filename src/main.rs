@@ -14,6 +14,7 @@ mod mapping_tests;
 mod navigator;
 mod preferences;
 mod project;
+mod proof;
 mod review;
 mod source;
 mod typeset;

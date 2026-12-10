@@ -11,6 +11,7 @@ pub struct Word {
 pub struct Page {
     pub size: [f32; 2],
     pub words: Vec<Word>,
+    pub paint: std::sync::OnceLock<crate::proof::Paint>,
 }
 
 pub fn pages(xml: &str) -> anyhow::Result<Vec<Page>> {
@@ -56,6 +57,7 @@ pub fn pages(xml: &str) -> anyhow::Result<Vec<Page>> {
             }
         }
         pages.push(Page {
+            paint: Default::default(),
             size: [number(page, "width")?, number(page, "height")?],
             words,
         });
@@ -177,6 +179,65 @@ pub fn line_range(text: &str, one_based: usize) -> Option<Range<usize>> {
     None
 }
 
+/// Match the complete visible phrase, tolerating discretionary line-end hyphens
+/// and a second column interleaved by Poppler. Ambiguous placements do not bind.
+pub fn paragraph_words(words: &[Word], needle: &str) -> Option<(Vec<usize>, [f32; 4])> {
+    let mut hit = None;
+    for (i, w) in words.iter().enumerate() {
+        let mut rest = needle;
+        let mut matched = Vec::new();
+        let mut hyphen_row = None;
+        for (j, next) in words
+            .iter()
+            .enumerate()
+            .skip(i)
+            .take_while(|(_, n)| n.block == w.block)
+        {
+            let printed = printed(&next.text);
+            let full = rest.strip_prefix(&printed);
+            let suffix = full.or_else(|| {
+                rest.strip_prefix(printed.strip_suffix(['-', '‐'])?)
+                    .filter(|s| !s.is_empty())
+            });
+            if let Some(suffix) = suffix
+                && hyphen_row != Some(next.row)
+            {
+                matched.push(j);
+                hyphen_row = full.is_none().then_some(next.row);
+                rest = suffix;
+            } else if j == i {
+                break;
+            }
+            // Poppler sometimes interleaves two columns inside a single block.
+            // Skipped words must all lie outside the matched paragraph's rectangle.
+            if rest.is_empty() {
+                let bounds = matched.iter().map(|&k| words[k].bounds).reduce(|a, b| {
+                    [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ]
+                })?;
+                if words[i..=j].iter().enumerate().any(|(offset, word)| {
+                    let [l, t, r, b] = word.bounds;
+                    matched.binary_search(&(i + offset)).is_err()
+                        && (bounds[0]..bounds[2]).contains(&((l + r) * 0.5))
+                        && (bounds[1]..bounds[3]).contains(&((t + b) * 0.5))
+                }) {
+                    break;
+                }
+                if hit.is_some() {
+                    return None;
+                }
+                hit = Some((matched, bounds));
+                break;
+            }
+        }
+    }
+    hit
+}
+
 // Align a physical source line once per PDF block. A page can contain hundreds of
 // words, all sharing the same source scan and printed block during a keystroke.
 struct SourceLine {
@@ -218,6 +279,33 @@ impl SourceLine {
             ends.push(count);
         }
         let Some(at) = text.find(&self.needle) else {
+            // For a split column or a typeset hyphen, retain the same markup and
+            // byte-contiguity checks. A generated hyphen has no writable byte.
+            if let Some((indices, _)) = paragraph_words(words, &self.needle) {
+                let mut rest = self.needle.as_str();
+                let mut first = 0;
+                for i in indices {
+                    let word = printed(&words[i].text);
+                    let full = rest.starts_with(&word);
+                    let part = if full {
+                        word.as_str()
+                    } else {
+                        word.strip_suffix(['-', '‐']).unwrap_or(&word)
+                    };
+                    let Some(next) = rest.strip_prefix(part) else {
+                        return;
+                    };
+                    let end = first + part.chars().count();
+                    if full
+                        && !word.is_empty()
+                        && let Some(range) = self.source_word(&words[i], first, end)
+                    {
+                        visit(i, range);
+                    }
+                    rest = next;
+                    first = end;
+                }
+            }
             return;
         };
         // Include overlapping occurrences when checking ambiguity.
@@ -229,28 +317,26 @@ impl SourceLine {
         for (i, end) in ends.into_iter().enumerate() {
             let left = start;
             start = end;
-            if left < first
-                || left == end
-                || end > first + self.chars.len()
-                || self.title
-                    && words[i]
-                        .text
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || c == '.')
-            {
+            if left < first || left == end || end > first + self.chars.len() {
                 continue;
             }
-            let glyphs = &self.chars[left - first..end - first];
-            let a = &glyphs[0];
-            let b = glyphs.last().unwrap();
-            if a.run == b.run
-                && glyphs
-                    .windows(2)
-                    .all(|w| w[0].source.end == w[1].source.start)
-            {
-                visit(i, self.base + a.source.start..self.base + b.source.end);
+            if let Some(r) = self.source_word(&words[i], left - first, end - first) {
+                visit(i, r);
             }
         }
+    }
+
+    fn source_word(&self, word: &Word, start: usize, end: usize) -> Option<Range<usize>> {
+        if self.title && word.text.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return None;
+        }
+        let glyphs = self.chars.get(start..end)?;
+        let (a, b) = (glyphs.first()?, glyphs.last()?);
+        (a.run == b.run
+            && glyphs
+                .windows(2)
+                .all(|w| w[0].source.end == w[1].source.start))
+        .then_some(self.base + a.source.start..self.base + b.source.end)
     }
 }
 

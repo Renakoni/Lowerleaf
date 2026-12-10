@@ -77,11 +77,11 @@ fn compare(pdf: &Path, reference: &Path, pages: &[usize]) -> Result<()> {
         let render = |p: &Path| -> Result<Vec<u8>> {
             let n = page.to_string();
             let out = typeset::command("pdftoppm")
-                .args(["-f", &n, "-l", &n, "-r", "96", "-singlefile", "-gray"])
+                .args(["-f", &n, "-l", &n, "-r", "96", "-singlefile"])
                 .arg(p)
                 .output()?;
             ensure!(
-                out.status.success() && out.stdout.starts_with(b"P5"),
+                out.status.success() && out.stdout.starts_with(b"P6"),
                 "missing raster"
             );
             Ok(out.stdout)
@@ -331,34 +331,7 @@ fn resident_case(pages: usize, pt: usize, margin: &str) -> Result<()> {
     editor.load_page();
     until(&mut editor, &ctx, ready)?;
     let initial = editor.edition.clone().unwrap();
-    // Wait for rtex's independent layout pass. While probing, keep the buffer dirty so
-    // a full PDF cannot satisfy the local-preview assertion.
-    let warmup = Instant::now();
-    let mut probe = 0;
-    loop {
-        editor.draft = format!(
-            "A short paragraph {}.\n\n",
-            if probe % 2 == 0 { "one" } else { "two" }
-        );
-        editor.edited(true);
-        let sent = Instant::now();
-        while sent.elapsed() < Duration::from_millis(200) {
-            editor.tick(&ctx);
-            if editor.live_image.is_some() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        if editor.live_image.is_some() {
-            break;
-        }
-        ensure!(
-            warmup.elapsed().as_secs() < 25,
-            "no resident preview; check LOWERLEAF_RTEX and fragment geometry"
-        );
-        probe += 1;
-    }
-    let warm_s = warmup.elapsed().as_secs_f64();
+    let warm_s = warm_resident(&mut editor, &ctx)?;
     let mut timings = Vec::new();
     let mut prev_width = 0.;
     let edits = if pages > 1 { 16 } else { 1 };
@@ -381,22 +354,7 @@ fn resident_case(pages: usize, pt: usize, margin: &str) -> Result<()> {
         prev_width = width;
         timings.push(start.elapsed().as_secs_f64() * 1000.);
     }
-    let (old, bounds, texture) = editor
-        .live_image
-        .as_ref()
-        .context("missing final preview")?;
-    let (old, bounds) = (*old, *bounds);
-    let frame = ctx
-        .tex_manager()
-        .write()
-        .take_delta()
-        .set
-        .into_iter()
-        .find_map(|(id, delta)| (id == texture.id()).then_some(delta.image))
-        .context("missing preview texture pixels")?;
-    let eframe::egui::ImageData::Color(ink) = frame else {
-        anyhow::bail!("expected RGBA preview")
-    };
+    let (old, bounds, ink) = texture_pixels(&editor, &ctx)?;
     until(&mut editor, &ctx, ready)?;
     let oracle = tempfile::tempdir()?;
     fs::write(oracle.path().join("main.tex"), &main)?;
@@ -413,6 +371,7 @@ fn resident_case(pages: usize, pt: usize, margin: &str) -> Result<()> {
         old,
         bounds,
         &ink,
+        None,
     )?;
     println!("RESIDENT_MASK pages={pages} pt={pt} margin_bp={margin} 180dpi iou={iou:.3}");
     ensure!(iou >= 0.85, "preview ink has drifted from the native page");
@@ -469,25 +428,16 @@ fn preview_agreement(
     old: [f32; 4],
     new: [f32; 4],
     ink: &eframe::egui::ColorImage,
+    target: Option<[f32; 4]>,
 ) -> Result<f64> {
-    let raster = |pdf: &Path| -> Result<image::GrayImage> {
+    let raster = |pdf: &Path| -> Result<image::RgbImage> {
         let n = page.to_string();
         let out = typeset::command("pdftoppm")
-            .args([
-                "-singlefile",
-                "-png",
-                "-gray",
-                "-f",
-                &n,
-                "-l",
-                &n,
-                "-r",
-                "180",
-            ])
+            .args(["-singlefile", "-png", "-f", &n, "-l", &n, "-r", "180"])
             .arg(pdf)
             .output()?;
         ensure!(out.status.success(), "failed to rasterize comparison page");
-        Ok(image::load_from_memory(&out.stdout)?.to_luma8())
+        Ok(image::load_from_memory(&out.stdout)?.to_rgb8())
     };
     let original = raster(before)?;
     let native = raster(after)?;
@@ -496,10 +446,22 @@ fn preview_agreement(
         "page size changed"
     );
     let width = native.width() as usize;
+    // Extractors report font metrics. Actual ascenders (e.g. TeX Gyre Pagella)
+    // can extend past those bounds. Stop at native white scanlines in this column.
+    let [xmin, ymin, xmax, ymax] = target
+        .map(|r| {
+            [
+                r[0].floor() as usize,
+                r[1].floor() as usize,
+                r[2].ceil() as usize,
+                r[3].ceil() as usize,
+            ]
+        })
+        .unwrap_or([0, native.height() as usize, width, 0]);
     let rows = original
         .as_raw()
-        .chunks_exact(width)
-        .zip(native.as_raw().chunks_exact(width));
+        .chunks_exact(3 * width)
+        .zip(native.as_raw().chunks_exact(3 * width));
     let mut changed = rows
         .clone()
         .enumerate()
@@ -508,8 +470,17 @@ fn preview_agreement(
         .next()
         .context("expected a change in the native proof")?;
     let mut bottom = changed.next_back().unwrap_or(top);
+    if target.is_some() {
+        top = ymin;
+        bottom = ymax.saturating_sub(1);
+    }
     let blank: Vec<_> = rows
-        .map(|(a, b)| a.iter().chain(b).all(|&p| p == 255))
+        .map(|(a, b)| {
+            a[3 * xmin..3 * xmax]
+                .iter()
+                .chain(&b[3 * xmin..3 * xmax])
+                .all(|&p| p == 255)
+        })
         .collect();
     while top > 0 && !blank[top - 1] {
         top -= 1;
@@ -521,27 +492,392 @@ fn preview_agreement(
     let old = old.map(|bp| (bp * 2.5 - 0.5).ceil() as i32);
     let [left, upper, _, _] = new.map(|bp| (bp * 2.5).round() as i32);
     let (mut intersection, mut union) = (0usize, 0usize);
+    let (mut delta, mut correct_delta) = (0usize, 0usize);
     for (x, y, reference) in native.enumerate_pixels() {
         let (i, j) = (x as i32, y as i32);
-        let mut gray = original[(x, y)][0] as u16;
+        let previous = original[(x, y)].0;
+        let mut rgb = previous;
         if (old[0]..old[2]).contains(&i) && (old[1]..old[3]).contains(&j) {
-            gray = 255;
+            rgb = [255; 3];
         }
         let (dx, dy) = (i - left, j - upper);
         if (0..ink.width() as i32).contains(&dx) && (0..ink.height() as i32).contains(&dy) {
-            gray = (gray * u16::from(255 - ink[(dx as usize, dy as usize)].a()) + 127) / 255;
+            let keep = u16::from(255 - ink[(dx as usize, dy as usize)].a());
+            rgb = rgb.map(|channel| ((u16::from(channel) * keep + 127) / 255) as u8);
         }
-        let (a, b) = (gray < 128, reference[0] < 128);
-        if (top..=bottom).contains(&(y as usize)) {
+        let (a, b) = (rgb[0] < 128, reference[0] < 128);
+        if (previous[0] < 128) != b {
+            delta += 1;
+            correct_delta += usize::from(a == b);
+        }
+        if reference[0] != reference[1] || reference[1] != reference[2] {
+            ensure!(rgb == reference.0, "coloured ink changed at {x},{y}");
+        }
+        if (xmin..xmax).contains(&(x as usize)) && (top..=bottom).contains(&(y as usize)) {
             intersection += usize::from(a && b);
             union += usize::from(a || b);
         } else {
-            ensure!(
-                gray == u16::from(reference[0]),
-                "nearby page pixels changed at {x},{y}"
-            );
+            ensure!(rgb == reference.0, "nearby page pixels changed at {x},{y}");
         }
     }
+    ensure!(
+        delta > 0 && correct_delta as f64 / delta as f64 >= 0.75,
+        "changed ink accuracy {correct_delta}/{delta}"
+    );
     ensure!(union > 0, "empty comparison region");
     Ok(intersection as f64 / union as f64)
+}
+
+fn warm_resident(editor: &mut Editor, ctx: &Gui) -> Result<f64> {
+    // Wait for rtex's independent layout pass. While probing, keep the buffer dirty so
+    // a full PDF cannot satisfy the local-preview assertion.
+    let warmup = Instant::now();
+    let mut probe = 0;
+    loop {
+        editor.draft = format!(
+            "A short paragraph {}.\n\n",
+            if probe % 2 == 0 { "one" } else { "two" }
+        );
+        editor.edited(true);
+        let sent = Instant::now();
+        while sent.elapsed() < Duration::from_millis(200) {
+            editor.tick(ctx);
+            if editor.live_image.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        if editor.live_image.is_some() {
+            break;
+        }
+        ensure!(
+            warmup.elapsed().as_secs() < 25,
+            "no resident preview; check LOWERLEAF_RTEX and fragment geometry"
+        );
+        probe += 1;
+    }
+    Ok(warmup.elapsed().as_secs_f64())
+}
+
+type PreviewPixels = ([f32; 4], [f32; 4], std::sync::Arc<eframe::egui::ColorImage>);
+fn texture_pixels(editor: &Editor, ctx: &Gui) -> Result<PreviewPixels> {
+    let (old, bounds, texture) = editor
+        .live_image
+        .as_ref()
+        .context("missing final preview")?;
+    let (old, bounds) = (*old, *bounds);
+    let frame = ctx
+        .tex_manager()
+        .write()
+        .take_delta()
+        .set
+        .into_iter()
+        .find_map(|(id, delta)| (id == texture.id()).then_some(delta.image))
+        .context("missing preview texture pixels")?;
+    let eframe::egui::ImageData::Color(ink) = frame else {
+        anyhow::bail!("expected RGBA preview")
+    };
+    Ok((old, bounds, ink))
+}
+
+#[test]
+#[ignore = "compares page edits in context against independent native documents"]
+fn paragraph_in_context() -> Result<()> {
+    let ordinary = "Amber measurements agree with the recorded sample.";
+    // A source paragraph from TeX Live's sample2e.tex, laid out with its original line breaks.
+    let wrapped = "This is an example input file.  Comparing it with\nthe output it generates can show you how to\nproduce a simple document of your own.";
+    let story = "Amber observations in the first column agree with the initial measurements. Additional observations were recorded independently to verify the original result.";
+    let columns = "\\twocolumn\nTARGET\n\nFollowing material stays in this column.\\newpage\n\\vspace*{4pt}\nThis column was written independently and its words must remain visible. ".to_owned()
+        + &"Several lines of unrelated text appear here. ".repeat(16);
+    let cases = [
+        ("wrapped", "", "TARGET", wrapped, "simple", "short", true),
+        (
+            "beside-figure",
+            r"\usepackage{graphicx,xcolor}",
+            "TARGET\n\n\\bigskip\\includegraphics[width=3cm]{fig.png}\n\n\\textcolor{blue}{Figure caption.}",
+            ordinary,
+            "recorded",
+            "updated",
+            true,
+        ),
+        (
+            "over-image",
+            r"\usepackage{graphicx}",
+            "\\noindent\\smash{\\rlap{\\includegraphics[width=7cm,height=12pt]{fig.png}}}\\par\\vskip-\\baselineskip\nTARGET",
+            ordinary,
+            "recorded",
+            "updated",
+            false,
+        ),
+        (
+            "columns",
+            "",
+            columns.as_str(),
+            story,
+            "initial",
+            "latest",
+            true,
+        ),
+        (
+            "pagella",
+            r"\usepackage{fontspec}\setmainfont{TeX Gyre Pagella}",
+            "TARGET",
+            ordinary,
+            "recorded",
+            "updated",
+            true,
+        ),
+        (
+            "blue",
+            r"\usepackage{xcolor}",
+            "\\color{blue}\nTARGET",
+            ordinary,
+            "recorded",
+            "updated",
+            false,
+        ),
+        (
+            "rule",
+            "",
+            "\\noindent\\smash{\\rlap{\\rule[2pt]{235pt}{1.5pt}}}\\par\\vskip-\\baselineskip\nTARGET",
+            ordinary,
+            "recorded",
+            "updated",
+            false,
+        ),
+        (
+            "tinted-paper",
+            r"\usepackage{xcolor}",
+            "\\pagecolor{yellow!25}\nTARGET",
+            ordinary,
+            "recorded",
+            "updated",
+            false,
+        ),
+        (
+            "duplicate",
+            "",
+            "TARGET\n\nAmber measurements agree with the recorded sample.",
+            ordinary,
+            "recorded",
+            "updated",
+            false,
+        ),
+        (
+            "off-page",
+            "",
+            "TARGET\n\n\\newpage\nAmber measurements agree with the recorded sample.",
+            ordinary,
+            "recorded",
+            "updated",
+            false,
+        ),
+        (
+            "cross-page",
+            r"\setlength{\textheight}{112pt}",
+            "TARGET",
+            &format!(
+                "Amber {}",
+                "observations of measured samples are repeated and compared. ".repeat(37)
+            ),
+            "Amber",
+            "Green",
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, preamble, layout, source, from, to, wants_frame) in cases {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("project");
+        let oracle = dir.path().join("native");
+        fs::create_dir(&root)?;
+        fs::create_dir(&oracle)?;
+        if layout.contains("fig.png") {
+            let fig = root.join("fig.png");
+            image::RgbImage::from_pixel(32, 8, image::Rgb([16, 96, 160])).save(&fig)?;
+            fs::copy(fig, oracle.join("fig.png"))?;
+        }
+        let main = format!(
+            "\\documentclass{{article}}\n{preamble}\n\\begin{{document}}\n\\input{{warm}}\n\n\\clearpage\n{}\n\n\\end{{document}}\n",
+            layout.replace("TARGET", "\\input{intro}")
+        );
+        let initial = format!("{source}\n\n");
+        let edited = initial.replacen(from, to, 1);
+        fs::write(root.join("main.tex"), &main)?;
+        fs::write(root.join("warm.tex"), "A short paragraph.\n\n")?;
+        fs::write(root.join("intro.tex"), &initial)?;
+        let ctx = Gui::default();
+        let mut ed = Editor::open(&root.join("warm.tex"), &ctx)?;
+        until(&mut ed, &ctx, ready)?;
+        if name != "tinted-paper" {
+            warm_resident(&mut ed, &ctx).with_context(|| format!("warm-up in {name}"))?;
+            until(&mut ed, &ctx, ready)?;
+        }
+        let warm = ed.draft.clone();
+        ed.switch(Path::new("intro.tex"))?;
+        let before = ed.edition.clone().unwrap();
+        ed.page = before
+            .pages
+            .iter()
+            .position(|p| {
+                p.words
+                    .iter()
+                    .any(|w| w.text == source.split_whitespace().next().unwrap())
+            })
+            .context("no target page")?;
+        if name == "off-page" {
+            ed.page += 1; // Identical printed paragraph from main.tex, not the edited child.
+        }
+        let page = ed.page + 1;
+        ed.load_page();
+        until(&mut ed, &ctx, |e| {
+            ready(e)
+                && e.edition.as_ref().unwrap().pages[e.page]
+                    .paint
+                    .get()
+                    .is_some()
+        })?;
+        ed.draft = edited.clone();
+        let start = Instant::now();
+        ed.edited(true);
+        let echo = ed.echo.is_some();
+        let mut local = None;
+        until(&mut ed, &ctx, |e| {
+            if local.is_none() && e.live_image.is_some() {
+                local = Some((
+                    start.elapsed().as_secs_f64() * 1000.,
+                    texture_pixels(e, &ctx),
+                ));
+            }
+            ready(e)
+        })?;
+        let pdf = dir.path().join("export.pdf");
+        ed.export(&pdf)?;
+        if matches!(name, "blue" | "tinted-paper" | "columns") {
+            until(&mut ed, &ctx, |e| {
+                e.edition.as_ref().unwrap().pages[e.page]
+                    .paint
+                    .get()
+                    .is_some()
+            })?;
+            let index = ed.edition.as_ref().unwrap().pages[ed.page]
+                .words
+                .iter()
+                .position(|w| w.text == to)
+                .context("missing edited word")?;
+            ensure!(
+                ed.select(index, 0.5)?,
+                "could not edit {name} from its proof"
+            );
+            let edit = ed.inline.as_mut().unwrap();
+            ensure!(
+                edit.docked == (name != "columns"),
+                "unexpected editing surface in {name}"
+            );
+            ensure!(edit.text.contains(to), "wrong source span");
+            edit.text = edit.text.replacen(to, from, 1);
+            ed.inline_changed();
+            ed.apply()?;
+            until(&mut ed, &ctx, |e| {
+                ready(e)
+                    && e.edition.as_ref().unwrap().inputs.texts[Path::new("intro.tex")] == initial
+            })?;
+            ensure!(
+                fs::read_to_string(root.join("intro.tex"))? == initial
+                    && fs::read_to_string(root.join("main.tex"))? == main,
+                "page edit changed unrelated bytes"
+            );
+            let reverted = dir.path().join("reverted.pdf");
+            ed.export(&reverted)?;
+            compare(&reverted, &before.pdf, &[page])?;
+        }
+        drop(ed);
+        fs::write(oracle.join("main.tex"), main)?;
+        fs::write(oracle.join("warm.tex"), warm)?;
+        fs::write(oracle.join("intro.tex"), edited)?;
+        native(&oracle)?;
+        let reference = oracle.join("main.pdf");
+        compare(&pdf, &reference, &[page])?;
+        let timing = local.as_ref().map(|(ms, _)| *ms);
+        let mut iou = None;
+        if let Some((_, pixels)) = local {
+            let (old, new, ink) = pixels?;
+            iou = Some(preview_agreement(
+                &before.pdf,
+                &reference,
+                page,
+                old,
+                new,
+                &ink,
+                Some(native_band(&before.pdf, &reference, page, source)?),
+            )?);
+        }
+        println!("CONTEXT {name} echo={echo} frame_ms={timing:?} iou={iou:?}");
+        if wants_frame != timing.is_some()
+            || iou.is_some_and(|v| v < 0.85)
+            || (!wants_frame && echo && name != "cross-page")
+        {
+            failures.push(name);
+        }
+    }
+    ensure!(failures.is_empty(), "unexpected previews: {failures:?}");
+    Ok(())
+}
+
+// PDF content-stream order keeps the two columns separate. The fixture supplies
+// the paragraph's unique opening and closing words independently of the editor.
+fn native_band(before: &Path, after: &Path, page: usize, source: &str) -> Result<[f32; 4]> {
+    let mut rect = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for pdf in [before, after] {
+        let n = page.to_string();
+        let out = typeset::command("pdftotext")
+            .args(["-raw", "-bbox", "-f", &n, "-l", &n])
+            .arg(pdf)
+            .arg("-")
+            .output()?;
+        ensure!(out.status.success(), "native paragraph lookup failed");
+        let xml = roxmltree::Document::parse_with_options(
+            std::str::from_utf8(&out.stdout)?,
+            roxmltree::ParsingOptions {
+                allow_dtd: true,
+                ..Default::default()
+            },
+        )?;
+        let first = source.split_whitespace().next().unwrap();
+        let last = source.split_whitespace().last().unwrap();
+        let mut active = false;
+        let mut complete = false;
+        let mut hyphen_prefix = None;
+        for w in xml.descendants().filter(|w| w.has_tag_name("word")) {
+            let text = w.text().unwrap_or_default();
+            if !active && text != first {
+                continue;
+            }
+            active = true;
+            for (i, a) in ["xMin", "yMin", "xMax", "yMax"].iter().enumerate() {
+                let v = w.attribute(*a).context("missing bbox")?.parse::<f32>()? * 2.5;
+                rect[i] = if i < 2 {
+                    rect[i].min(v)
+                } else {
+                    rect[i].max(v)
+                };
+            }
+            if last == text
+                || last
+                    .strip_suffix(text)
+                    .is_some_and(|p| Some(p) == hyphen_prefix)
+            {
+                complete = true;
+                break;
+            }
+            hyphen_prefix = text.strip_suffix(['-', '‐']);
+        }
+        ensure!(complete, "native paragraph endpoints missing");
+    }
+    Ok(rect)
 }

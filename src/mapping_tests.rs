@@ -110,6 +110,7 @@ fn rendered_words_patch_only_their_utf8_source_in_an_included_chapter() -> Resul
 #[test]
 fn ambiguous_or_cross_markup_hits_have_no_writable_range() {
     let page = mapping::Page {
+        paint: Default::default(),
         size: [100., 100.],
         words: ["same", "same", "office"]
             .map(|s| mapping::Word {

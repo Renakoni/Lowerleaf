@@ -161,13 +161,8 @@ impl PaperLine {
         );
         let height = ui.fonts(|f| f.row_height(&font));
         let right = page
-            .words
-            .iter()
-            .filter(|w| w.block == row[0].block && w.row == row[0].row)
-            .map(bounds)
-            .filter(|r| r.left() >= ink.right())
-            .map(|r| r.left())
-            .fold(paper.right(), f32::min);
+            .input_right(words)
+            .map_or(ink.right(), |x| paper.left() + x * scale);
         let field = Rect::from_min_size(
             pos2(ink.left(), ink.center().y - height * 0.5),
             vec2((right - ink.left()).max(ink.width()), height),
@@ -261,6 +256,73 @@ fn proof_toolbar(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32) -> Result<bo
     Ok(export)
 }
 
+fn inline_input(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    edit: &mut crate::editor::Inline,
+    font: FontId,
+    width: f32,
+) -> (bool, bool, bool) {
+    let opening = edit.caret.take();
+    if let Some((offset, count, fraction)) = opening {
+        use egui::text::{CCursor, CCursorRange};
+        let token: String = edit.printed.chars().skip(offset).take(count).collect();
+        let galley = ui.fonts(|f| f.layout_no_wrap(token, font.clone(), INK));
+        let caret = galley
+            .cursor_from_pos(vec2(fraction * galley.size().x, galley.size().y / 2.))
+            .ccursor
+            .index;
+        let mut state = egui::text_edit::TextEditState::default();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(offset + caret))));
+        state.store(ui.ctx(), id);
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    let mut ime_event = false;
+    ui.input(|i| {
+        for event in &i.events {
+            if let egui::Event::Ime(event) = event {
+                ime_event = true;
+                edit.composing =
+                    matches!(event, egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_));
+            }
+        }
+    });
+    let commit_key = !ime_event && !edit.composing;
+    let original = &edit.proof_text;
+    let mut layout = |ui: &egui::Ui, text: &str, _: f32| {
+        let color = if !edit.docked && text == original {
+            Color32::TRANSPARENT
+        } else if edit.docked {
+            ui.visuals().text_color()
+        } else {
+            Color32::BLACK
+        };
+        ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), color))
+    };
+    let out = egui::TextEdit::singleline(&mut edit.text)
+        .id(id)
+        .font(font.clone())
+        .layouter(&mut layout)
+        .frame(edit.docked)
+        .margin(egui::Margin::ZERO)
+        .return_key(None)
+        .desired_width(width)
+        .show(ui);
+
+    let key = |k| {
+        commit_key
+            && (out.response.has_focus() || out.response.lost_focus())
+            && ui.input(|i| i.key_pressed(k))
+    };
+    (
+        out.response.changed() || ime_event,
+        key(egui::Key::Enter),
+        key(egui::Key::Escape),
+    )
+}
+
 fn page_view(
     ui: &mut egui::Ui,
     e: &mut Editor,
@@ -287,6 +349,19 @@ fn page_view(
     let mut enter = false;
     let mut escape = false;
     let mut changed = false;
+    let id = egui::Id::new(("paper-edit", &e.root, &e.file, e.page));
+    if let Some(edit) = &mut e.inline
+        && edit.docked
+    {
+        ui.horizontal(|ui| {
+            ui.label("页面文字");
+            let width = (ui.available_width() - 65.).max(60.);
+            (changed, enter, escape) = inline_input(ui, id, edit, FontId::proportional(15.), width);
+            enter |= ui
+                .add_enabled(!edit.composing, egui::Button::new("完成"))
+                .clicked();
+        });
+    }
     let mut paper = Rect::NOTHING;
     egui::ScrollArea::both()
         .id_salt(("paper-scroll", e.page))
@@ -452,16 +527,28 @@ fn page_view(
                         && page.words.get(words.clone()).is_some()
                     {
                         let line = PaperLine::new(ui, page, words.clone(), rect, scale);
-                        ui.painter().rect_filled(line.ink, 0., Color32::WHITE);
-                        ui.painter()
-                            .with_clip_rect(line.field.intersect(ui.clip_rect()))
-                            .text(
-                                line.field.left_center(),
-                                egui::Align2::LEFT_CENTER,
-                                t,
-                                line.font,
-                                Color32::BLACK,
-                            );
+                        let galley =
+                            ui.painter()
+                                .layout_no_wrap(t.clone(), line.font, Color32::BLACK);
+                        let at = pos2(line.ink.left(), line.ink.center().y - galley.size().y * 0.5);
+                        let painted = line.ink.union(Rect::from_min_size(at, galley.size()));
+                        let area = [
+                            (painted.left() - rect.left()) / scale,
+                            (painted.top() - rect.top()) / scale,
+                            (painted.right() - rect.left()) / scale,
+                            (painted.bottom() - rect.top()) / scale,
+                        ];
+                        // Keep the proof legible while a wider replacement is being set.
+                        // Never paint half a word or cover text from a neighbouring column.
+                        if painted.right() <= line.field.right()
+                            && page.paint.get().is_some_and(|p| p.allows(area))
+                            && !page.words.iter().enumerate().any(|(i, w)| {
+                                !words.contains(&i) && painted.contains(box_for(w).center())
+                            })
+                        {
+                            ui.painter().rect_filled(line.ink, 0., Color32::WHITE);
+                            ui.painter().galley(at, galley, Color32::BLACK);
+                        }
                     }
                     if let Some(pos) = response
                         .interact_pointer_pos()
@@ -492,82 +579,32 @@ fn page_view(
                         });
                     }
                 } else if let Some(edit) = &mut e.inline {
+                    if edit.docked {
+                        if response.clicked() && !edit.composing {
+                            enter = true;
+                            click = response.interact_pointer_pos().and_then(word_at);
+                        }
+                        return;
+                    }
                     let line = PaperLine::new(ui, page, edit.words.clone(), rect, scale);
                     let mask = ui.painter().add(egui::Shape::Noop);
-                    let id = egui::Id::new(("paper-edit", &e.root, &e.file, e.page));
                     ui.scope_builder(
                         egui::UiBuilder::new()
                             .max_rect(line.field)
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                         |ui| {
                             ui.shrink_clip_rect(line.field.expand(1.));
-                            let opening = edit.caret.take();
-                            if let Some((offset, count, fraction)) = opening {
-                                use egui::text::{CCursor, CCursorRange};
-                                let token: String =
-                                    edit.printed.chars().skip(offset).take(count).collect();
-                                let galley =
-                                    ui.fonts(|f| f.layout_no_wrap(token, line.font.clone(), INK));
-                                let caret = galley
-                                    .cursor_from_pos(vec2(
-                                        fraction * galley.size().x,
-                                        galley.size().y / 2.,
-                                    ))
-                                    .ccursor
-                                    .index;
-                                let mut state = egui::text_edit::TextEditState::default();
-                                state
-                                    .cursor
-                                    .set_char_range(Some(CCursorRange::one(CCursor::new(
-                                        offset + caret,
-                                    ))));
-                                state.store(ui.ctx(), id);
-                                ui.memory_mut(|m| m.request_focus(id));
-                            }
-                            let mut ime_event = false;
-                            ui.input(|i| {
-                                for event in &i.events {
-                                    if let egui::Event::Ime(event) = event {
-                                        ime_event = true;
-                                        edit.composing = matches!(
-                                            event,
-                                            egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_)
-                                        );
-                                    }
-                                }
-                            });
-                            let commit_key = !ime_event && !edit.composing;
-                            enter = commit_key && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            escape = commit_key && ui.input(|i| i.key_pressed(egui::Key::Escape));
-                            let original = &edit.proof_text;
-                            let mut layout = |ui: &egui::Ui, text: &str, _: f32| {
-                                let color = if text == original {
-                                    Color32::TRANSPARENT
-                                } else {
-                                    Color32::BLACK
-                                };
-                                ui.fonts(|f| {
-                                    f.layout_no_wrap(text.to_owned(), line.font.clone(), color)
-                                })
-                            };
-                            let out = egui::TextEdit::singleline(&mut edit.text)
-                                .id(id)
-                                .font(line.font.clone())
-                                .layouter(&mut layout)
-                                .frame(false)
-                                .margin(egui::Margin::ZERO)
-                                .return_key(None)
-                                .desired_width(line.field.width())
-                                .show(ui);
-                            changed = out.response.changed() || ime_event;
+                            let opening = edit.caret.is_some();
+                            (changed, enter, escape) =
+                                inline_input(ui, id, edit, line.font.clone(), line.field.width());
                             if edit.text != edit.proof_text {
                                 ui.painter().set(
                                     mask,
                                     egui::Shape::rect_filled(line.ink, 0., Color32::WHITE),
                                 );
                             }
-                            if opening.is_none()
-                                && commit_key
+                            if !opening
+                                && !edit.composing
                                 && ui.input(|i| {
                                     i.pointer.primary_clicked()
                                         && i.pointer.interact_pos().is_some_and(|p| {
@@ -597,6 +634,7 @@ fn page_view(
         if !e.move_caret(index, fraction)? {
             *view = View::Split;
         } else if let Some(edit) = &e.inline
+            && !edit.docked
             && let Some(token) = e.jump.as_ref()
             && let Some((_, count, _)) = edit.caret
         {
@@ -627,6 +665,7 @@ fn page_view(
                 let font_size =
                     font.size / scale / crate::blocks::source_scale(&e.draft[linespan.clone()]);
                 if let Some(anchor) = crate::editor::PaperBlock::line_band(page, &e.draft, n, index)
+                    && page.allows_block(anchor)
                 {
                     e.block = Some(crate::editor::PaperBlock {
                         range: linespan,

@@ -16,6 +16,7 @@ use std::{
 };
 
 pub struct Inline {
+    pub docked: bool,
     pub words: Range<usize>,
     pub text: String,
     pub caret: Option<(usize, usize, f32)>,
@@ -169,6 +170,14 @@ impl PaperBlock {
     }
 }
 
+struct PageRequest {
+    revision: u64,
+    generation: u64,
+    page: usize,
+    doc: Arc<Edition>,
+    editing_on_page: bool,
+}
+
 struct Raster {
     revision: u64,
     generation: u64,
@@ -218,7 +227,7 @@ pub struct Editor {
     pub composing: bool,
     disk_check: Instant,
     raster_gen: u64,
-    page_request: mpsc::Sender<(u64, u64, usize, Arc<Edition>)>,
+    page_request: mpsc::Sender<PageRequest>,
     raster_rx: mpsc::Receiver<Raster>,
     pub untitled: Option<Draft>,
 }
@@ -269,19 +278,40 @@ impl Editor {
             .to_owned();
         let worker = Worker::start(root.clone(), main.clone(), ctx.clone());
         let (raster_tx, raster_rx) = mpsc::channel();
-        let (page_request, requests) = mpsc::channel::<(u64, u64, usize, Arc<Edition>)>();
+        let (page_request, requests) = mpsc::channel::<PageRequest>();
+        let (inspect_page, pending_inspections) = mpsc::channel::<(Arc<Edition>, usize)>();
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            while let Ok(first) = pending_inspections.recv() {
+                let (doc, page) = pending_inspections.try_iter().last().unwrap_or(first);
+                doc.inspect_paint(page);
+                repaint.request_repaint();
+            }
+        });
         let display = ctx.clone();
         thread::spawn(move || {
             while let Ok(first) = requests.recv() {
                 // One Poppler writer for the page cache. When the reader scrolls
                 // rapidly, skip queued pages that are no longer on screen.
-                let (revision, generation, page, doc) = requests.try_iter().last().unwrap_or(first);
+                let PageRequest {
+                    revision,
+                    generation,
+                    page,
+                    doc,
+                    editing_on_page,
+                } = requests.try_iter().last().unwrap_or(first);
                 let result = doc.raster(page, &AtomicBool::new(false));
+                // An open field keeps its current proof while the replacement is checked.
+                // Ordinary reading and page turns can display their raster immediately.
+                if result.is_ok() && editing_on_page {
+                    doc.inspect_paint(page);
+                }
+                let inspect = result.is_ok() && doc.pages[page].paint.get().is_none();
                 if raster_tx
                     .send(Raster {
                         revision,
                         generation,
-                        doc,
+                        doc: doc.clone(),
                         result,
                     })
                     .is_err()
@@ -289,6 +319,9 @@ impl Editor {
                     break;
                 }
                 display.request_repaint();
+                if inspect {
+                    let _ = inspect_page.send((doc, page));
+                }
             }
         });
         Ok(Self {
@@ -431,7 +464,19 @@ impl Editor {
         if old.is_empty() && new.is_empty() {
             return None;
         }
+        // The same sentence may occur on a different page or in another file.
+        let line = before[..old.start].bytes().filter(|&b| b == b'\n').count() + 1;
+        if !doc.contains_source_line(self.page, file, line) {
+            return None;
+        }
         let (index, range) = mapping::edited_word(before, old.clone(), doc.pages.get(self.page)?)?;
+        let p = &doc.pages[self.page];
+        if p.paint
+            .get()
+            .is_some_and(|paint| !paint.allows(p.words[index].bounds))
+        {
+            return None;
+        }
         let mut text = before[range.clone()].to_owned();
         text.replace_range(old.start - range.start..old.end - range.start, &after[new]);
         (!text.contains(['\\', '{', '}', '\n', '\r', '$', '%'])).then_some((index..index + 1, text))
@@ -627,6 +672,7 @@ impl Editor {
                         if let Some(block) = &mut self.block {
                             if let Some(at) =
                                 block.anchor_in(&img.doc, self.page, &self.file, &self.draft)
+                                && img.doc.pages[self.page].allows_block(at)
                             {
                                 block.anchor = at;
                             } else {
@@ -643,6 +689,9 @@ impl Editor {
                                 self.status = "结束本行编辑后更新排版".into();
                                 continue;
                             };
+                            edit.docked |= img.doc.pages[self.page]
+                                .input_right(words.clone())
+                                .is_none();
                             edit.words = words;
                             edit.proof_text.clone_from(&edit.text);
                         }
@@ -683,6 +732,11 @@ impl Editor {
                     && self.raster_ready
                     && !self.conflict
                     && self.inline.is_none()
+                    && self
+                        .edition
+                        .as_ref()
+                        .and_then(|d| d.pages[self.page].paint.get())
+                        .is_some_and(|paint| paint.allows(frame.old) && paint.allows(frame.new))
                 {
                     self.live_image = Some((
                         frame.old,
@@ -716,9 +770,14 @@ impl Editor {
         let revision = self.worker.revision();
         self.raster_ready = false;
         self.rendering = Some(doc.clone());
-        let _ = self
-            .page_request
-            .send((revision, generation, self.page, doc));
+        let _ = self.page_request.send(PageRequest {
+            revision,
+            generation,
+            page: self.page,
+            doc,
+            editing_on_page: self.block.is_some()
+                || self.inline.as_ref().is_some_and(|e| !e.docked),
+        });
     }
     pub fn select(&mut self, index: usize, fraction: f32) -> Result<bool> {
         self.next_caret = None;
@@ -755,7 +814,11 @@ impl Editor {
             } else {
                 self.base[range.clone()].to_owned()
             };
+            // The inline field can extend to the next word. Keep decorated text
+            // editable above the page without erasing its colour, rules or pictures.
+            let docked = page.input_right(words.clone()).is_none();
             self.inline = Some(Inline {
+                docked,
                 words,
                 text: printed.clone(),
                 proof_text: printed.clone(),

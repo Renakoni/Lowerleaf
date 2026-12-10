@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs,
     io::{Read, Seek, SeekFrom, Write},
     ops::Range,
@@ -93,10 +93,25 @@ pub struct Edition {
     pub pages: Vec<Page>,
     pub pdf: PathBuf,
     dir: TempDir,
-    aliases: HashMap<String, PathBuf>,
+    sync: SyncIndex,
 }
 
 impl Edition {
+    pub fn inspect_paint(&self, page: usize) {
+        let p = &self.pages[page];
+        p.paint
+            .get_or_init(|| crate::proof::Paint::read(&self.pdf, page, p.size));
+    }
+
+    pub fn contains_source_line(&self, page: usize, file: &Path, line: usize) -> bool {
+        self.sync.page_lines.get(&(page + 1)).is_some_and(|lines| {
+            self.sync
+                .aliases
+                .iter()
+                .any(|(tag, (_, path))| path == file && lines.contains(&(*tag, line)))
+        })
+    }
+
     pub fn raster(&self, page: usize, stop: &AtomicBool) -> Result<eframe::egui::ColorImage> {
         let prefix = self.dir.path().join(format!("page-{}", page + 1));
         let png = prefix.with_extension("png");
@@ -150,7 +165,13 @@ impl Edition {
                 .and_then(|n| n.trim().parse::<usize>().ok())
                 && let Some(file) = input.take()
                 && let Some(alias) = file.file_name().and_then(|n| n.to_str())
-                && let Some(rel) = self.aliases.get(alias)
+                && let Some(tag) = alias
+                    .trim_start_matches('F')
+                    .trim_start_matches('_')
+                    .parse::<usize>()
+                    .ok()
+                && let Some((expected_alias, rel)) = self.sync.aliases.get(&tag)
+                && alias == expected_alias
                 && let Some(text) = self.inputs.texts.get(rel)
             {
                 // LuaTeX-ja can attribute a CJK line to the following blank line where TeX
@@ -189,13 +210,72 @@ impl Edition {
                 }
             }
         }
+        // Output routines can attribute a whole column to the end of the
+        // document or a float. Recover only from these structural hits.
+        else if matches!(
+            mapping::line_range(&self.inputs.texts[&hit.file], hit.line)
+                .map(|r| self.inputs.texts[&hit.file][r].trim()),
+            Some(
+                r"\end{document}"
+                    | r"\end{table}"
+                    | r"\end{figure}"
+                    | r"\end{table*}"
+                    | r"\end{figure*}"
+                    | r"\clearpage"
+                    | r"\newpage"
+                    | r"\twocolumn"
+                    | r"\onecolumn"
+            )
+        ) {
+            let mut verified = None;
+            for &(tag, line) in self.sync.page_lines.get(&(page + 1)).into_iter().flatten() {
+                let Some((alias, file)) = self.sync.aliases.get(&tag) else {
+                    continue;
+                };
+                let source = &self.inputs.texts[file];
+                let Some(span) = mapping::line_range(source, line) else {
+                    continue;
+                };
+                let literal = source[span].trim();
+                if literal.contains(['\\', '{', '}', '$', '%', '~', '&', '#', '^', '_'])
+                    || !literal.contains(&mapping::printed(&word.text))
+                {
+                    continue;
+                }
+                let needle: String = literal.split_whitespace().collect();
+                if !mapping::paragraph_words(&p.words, &needle)
+                    .is_some_and(|(indices, _)| indices.binary_search(&index).is_ok())
+                {
+                    continue;
+                }
+                let Some(range) = mapping::locate(source, line, p, index) else {
+                    continue;
+                };
+                let candidate = Hit {
+                    file: file.clone(),
+                    line,
+                    range: Some(range),
+                    alias: alias.clone(),
+                };
+                if self.forward_contains(&candidate, page, [(x + r) / 2., (y + b) / 2.])? {
+                    if verified.is_some() {
+                        return Ok(hit);
+                    }
+                    verified = Some(candidate);
+                }
+            }
+            if let Some(candidate) = verified {
+                return Ok(candidate);
+            }
+        }
         Ok(hit)
     }
 
     pub fn forward(&self, file: &Path, line: usize) -> Result<(usize, [f32; 4])> {
         let alias = self
+            .sync
             .aliases
-            .iter()
+            .values()
             .find_map(|(k, p)| (p == file).then_some(k))
             .context("当前文件没有参与排版")?;
         self.forward_boxes(line, alias)?
@@ -259,16 +339,35 @@ pub struct Hit {
 // Windows' SyncTeX CLI receives some argv paths in the system codepage while LuaTeX writes
 // UTF-8 Input records. The private copy uses ASCII keys of exactly the original byte length:
 // all numeric tags, anchor offsets and the author's files remain intact.
-fn sync_index(
-    src: &Path,
-    dest: &Path,
-    mirror: &Path,
-    inputs: &Inputs,
-) -> Result<HashMap<String, PathBuf>> {
+struct SyncIndex {
+    aliases: HashMap<usize, (String, PathBuf)>,
+    page_lines: HashMap<usize, BTreeSet<(usize, usize)>>,
+}
+
+fn sync_index(src: &Path, dest: &Path, mirror: &Path, inputs: &Inputs) -> Result<SyncIndex> {
     let mut data = Vec::new();
     flate2::read::GzDecoder::new(fs::File::open(src)?).read_to_end(&mut data)?;
     let mut aliases = HashMap::new();
+    let mut page_lines: HashMap<_, BTreeSet<_>> = HashMap::new();
+    let mut page = None;
+    let decimal = |b: &[u8]| std::str::from_utf8(b).ok()?.trim().parse::<usize>().ok();
     for line in data.split_mut(|b| *b == b'\n') {
+        if let Some(n) = line.strip_prefix(b"{") {
+            page = decimal(n);
+        } else if line.starts_with(b"}") {
+            page = None;
+        } else if let Some(page) = page
+            && matches!(line.first(), Some(b'x' | b'g'))
+            && let Some(comma) = line.iter().position(|&c| c == b',')
+            && let Some(tag) = decimal(&line[1..comma])
+            && aliases.contains_key(&tag)
+            && let Some(end) = line[comma + 1..]
+                .iter()
+                .position(|&c| c == b':' || c == b',')
+            && let Some(n) = decimal(&line[comma + 1..comma + 1 + end])
+        {
+            page_lines.entry(page).or_default().insert((tag, n));
+        }
         if !line.starts_with(b"Input:") {
             continue;
         }
@@ -295,13 +394,16 @@ fn sync_index(
         let alias = format!("F{tag:_>width$}", width = len.saturating_sub(1));
         ensure!(alias.len() == len, "SyncTeX 来源记录太短");
         raw[..len].copy_from_slice(alias.as_bytes());
-        aliases.insert(alias, rel.to_path_buf());
+        aliases.insert(tag.parse()?, (alias, rel.to_path_buf()));
     }
     let mut gz =
         flate2::write::GzEncoder::new(fs::File::create(dest)?, flate2::Compression::fast());
     gz.write_all(&data)?;
     gz.finish()?;
-    Ok(aliases)
+    Ok(SyncIndex {
+        aliases,
+        page_lines,
+    })
 }
 
 pub struct Compiler {
@@ -358,7 +460,7 @@ impl Compiler {
         };
         let pdf = dir.path().join("proof.pdf");
         fs::copy(self.output.join(artifact("pdf")), &pdf)?;
-        let aliases = sync_index(
+        let sync = sync_index(
             &self.output.join(artifact("synctex.gz")),
             &dir.path().join("proof.synctex.gz"),
             &self.mirror,
@@ -375,7 +477,7 @@ impl Compiler {
             inputs,
             pdf,
             dir,
-            aliases,
+            sync,
         })
     }
 }
