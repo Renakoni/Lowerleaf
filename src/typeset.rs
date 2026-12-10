@@ -1,0 +1,436 @@
+use crate::{
+    mapping::{self, Page},
+    project::Inputs,
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Read, Seek, SeekFrom, Write},
+    ops::Range,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::{TempDir, tempdir};
+
+pub fn command(name: &str) -> Command {
+    let mut cmd = Command::new(name);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
+fn check(mut cmd: Command, stop: &AtomicBool, timeout: u64) -> Result<()> {
+    let mut log = tempfile::tempfile()?;
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?)
+        .spawn()
+        .with_context(|| format!("无法启动 {name}，请检查 TeX Live 和 PATH"))?;
+    #[cfg(windows)]
+    let _job = crate::windows::job(&child).ok();
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            let tail = log.metadata()?.len().saturating_sub(16384);
+            log.seek(SeekFrom::Start(tail))?;
+            let mut bytes = Vec::new();
+            log.read_to_end(&mut bytes)?;
+            bail!("{}", String::from_utf8_lossy(&bytes).trim());
+        }
+        if stop.load(Ordering::Relaxed) || start.elapsed().as_secs() >= timeout {
+            #[cfg(windows)]
+            {
+                let _ = command("taskkill")
+                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                    .output();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{name} 已取消或超时");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+pub fn engine(source: &str) -> &'static str {
+    for line in source.trim_start_matches('\u{feff}').lines().take(12) {
+        let line = line.trim().to_ascii_lowercase();
+        if let Some((key, value)) = line.split_once('=') {
+            let key = key.replace([' ', '\t'], "");
+            if matches!(
+                key.as_str(),
+                "%!texprogram" | "%!ts-program" | "%!texengine"
+            ) {
+                return match value.trim() {
+                    "xelatex" => "-xelatex",
+                    "pdflatex" => "-pdf",
+                    _ => "-lualatex",
+                };
+            }
+        }
+    }
+    "-lualatex"
+}
+
+pub struct Edition {
+    pub inputs: Arc<Inputs>,
+    pub pages: Vec<Page>,
+    pub pdf: PathBuf,
+    dir: TempDir,
+    aliases: HashMap<String, PathBuf>,
+}
+
+impl Edition {
+    pub fn raster(&self, page: usize, stop: &AtomicBool) -> Result<eframe::egui::ColorImage> {
+        let prefix = self.dir.path().join(format!("page-{}", page + 1));
+        let png = prefix.with_extension("png");
+        if !png.is_file() {
+            let mut cmd = command("pdftoppm");
+            cmd.args([
+                "-f",
+                &(page + 1).to_string(),
+                "-l",
+                &(page + 1).to_string(),
+                "-scale-to",
+                "1700",
+                "-singlefile",
+                "-png",
+            ])
+            .arg(&self.pdf)
+            .arg(&prefix);
+            check(cmd, stop, 40)?;
+        }
+        let img = image::open(png)?.into_rgba8();
+        Ok(eframe::egui::ColorImage::from_rgba_unmultiplied(
+            [img.width() as usize, img.height() as usize],
+            &img,
+        ))
+    }
+
+    pub fn hit(&self, page: usize, index: usize) -> Result<Hit> {
+        let p = self.pages.get(page).context("页面已更新")?;
+        let word = p.words.get(index).context("选区已更新")?;
+        let [x, y, r, b] = word.bounds;
+        let target = format!(
+            "{}:{:.3}:{:.3}:proof.pdf",
+            page + 1,
+            (x + r) / 2.,
+            (y + b) / 2.
+        );
+        let out = command("synctex")
+            .args(["edit", "-o"])
+            .arg(target)
+            .current_dir(self.dir.path())
+            .output()?;
+        ensure!(out.status.success(), "SyncTeX 无法定位该位置");
+        let mut input = None;
+        let mut places = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(s) = line.strip_prefix("Input:") {
+                input = Some(PathBuf::from(s.trim()));
+            }
+            if let Some(n) = line
+                .strip_prefix("Line:")
+                .and_then(|n| n.trim().parse::<usize>().ok())
+                && let Some(file) = input.take()
+                && let Some(alias) = file.file_name().and_then(|n| n.to_str())
+                && let Some(rel) = self.aliases.get(alias)
+                && let Some(text) = self.inputs.texts.get(rel)
+            {
+                // LuaTeX-ja can attribute a CJK line to the following blank line where TeX
+                // ended the paragraph. Its preceding line still has to pass both checks.
+                let n = if n > 1
+                    && mapping::line_range(text, n).is_some_and(|r| text[r].trim().is_empty())
+                {
+                    n - 1
+                } else {
+                    n
+                };
+                let range = mapping::locate(text, n, p, index);
+                if !places.iter().any(|h: &Hit| h.file == *rel && h.line == n) {
+                    places.push(Hit {
+                        file: rel.into(),
+                        line: n,
+                        range,
+                        alias: alias.into(),
+                    });
+                }
+            }
+        }
+        ensure!(!places.is_empty(), "此位置未绑定工程内的 UTF-8 源文件");
+        let mut hit = places.remove(0);
+        // SyncTeX often also returns a neighbouring physical line. Require the top hit's
+        // forward box to contain the word and withhold edits if another viable line overlaps.
+        if hit.range.is_some() {
+            let center = [(x + r) / 2., (y + b) / 2.];
+            if !self.forward_contains(&hit, page, center)? {
+                hit.range = None;
+            }
+            for other in places.iter().filter(|other| other.range.is_some()) {
+                if self.forward_contains(other, page, center)? {
+                    hit.range = None;
+                    break;
+                }
+            }
+        }
+        Ok(hit)
+    }
+
+    fn forward_contains(&self, hit: &Hit, page: usize, point: [f32; 2]) -> Result<bool> {
+        let out = command("synctex")
+            .args([
+                "view",
+                "-i",
+                &format!("{}:0:{}", hit.line, hit.alias),
+                "-o",
+                "proof.pdf",
+            ])
+            .current_dir(self.dir.path())
+            .output()?;
+        let mut bounds = [f32::NAN; 4];
+        let mut number = 0;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            if key == "Page" {
+                number = value.trim().parse().unwrap_or(0);
+                bounds = [f32::NAN; 4];
+            }
+            if let Some(k) = ["h", "v", "W", "H"].iter().position(|&name| name == key) {
+                bounds[k] = value.trim().parse().unwrap_or(f32::NAN);
+                let [x, b, w, h] = bounds;
+                if number == page + 1
+                    && point[0] >= x - 1.
+                    && point[0] <= x + w + 1.
+                    && point[1] >= b - h - 1.
+                    && point[1] <= b + 1.
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub struct Hit {
+    pub file: PathBuf,
+    pub line: usize,
+    pub range: Option<Range<usize>>,
+    alias: String,
+}
+
+// Windows' SyncTeX CLI receives some argv paths in the system codepage while LuaTeX writes
+// UTF-8 Input records. The private copy uses ASCII keys of exactly the original byte length:
+// all numeric tags, anchor offsets and the author's files remain intact.
+fn sync_index(
+    src: &Path,
+    dest: &Path,
+    mirror: &Path,
+    inputs: &Inputs,
+) -> Result<HashMap<String, PathBuf>> {
+    let mut data = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(src)?).read_to_end(&mut data)?;
+    let mut aliases = HashMap::new();
+    for line in data.split_mut(|b| *b == b'\n') {
+        if !line.starts_with(b"Input:") {
+            continue;
+        }
+        let rest = &mut line[6..];
+        let Some(colon) = rest.iter().position(|b| *b == b':') else {
+            continue;
+        };
+        let (tag, tail) = rest.split_at_mut(colon);
+        let raw = &mut tail[1..];
+        let len = raw.len() - usize::from(raw.ends_with(b"\r"));
+        let Ok(path) = std::str::from_utf8(&raw[..len]) else {
+            continue;
+        };
+        let Ok(abs) = mirror.join(path).canonicalize() else {
+            continue;
+        };
+        let Ok(rel) = abs.strip_prefix(mirror) else {
+            continue;
+        };
+        if !inputs.texts.contains_key(rel) {
+            continue;
+        }
+        let tag = std::str::from_utf8(tag)?;
+        let alias = format!("F{tag:_>width$}", width = len.saturating_sub(1));
+        ensure!(alias.len() == len, "SyncTeX 来源记录太短");
+        raw[..len].copy_from_slice(alias.as_bytes());
+        aliases.insert(alias, rel.to_path_buf());
+    }
+    let mut gz =
+        flate2::write::GzEncoder::new(fs::File::create(dest)?, flate2::Compression::fast());
+    gz.write_all(&data)?;
+    gz.finish()?;
+    Ok(aliases)
+}
+
+pub struct Compiler {
+    _scratch: TempDir,
+    mirror: PathBuf,
+    output: PathBuf,
+    previous: Option<Arc<Inputs>>,
+}
+
+impl Compiler {
+    pub fn new() -> Result<Self> {
+        let scratch = tempdir()?;
+        let mirror = scratch.path().join("source");
+        let output = scratch.path().join("out");
+        fs::create_dir(&mirror)?;
+        fs::create_dir(&output)?;
+        Ok(Self {
+            mirror: mirror.canonicalize()?,
+            output,
+            previous: None,
+            _scratch: scratch,
+        })
+    }
+    pub fn compile(
+        &mut self,
+        root: &Path,
+        main: &Path,
+        inputs: Arc<Inputs>,
+        stop: &AtomicBool,
+    ) -> Result<Edition> {
+        inputs.mirror(root, &self.mirror, self.previous.as_deref())?;
+        self.previous = Some(inputs.clone());
+        let stem = main.file_stem().context("无主文件名")?;
+        let mut cmd = command("latexmk");
+        cmd.current_dir(&self.mirror)
+            .args([
+                "-norc",
+                engine(&inputs.texts[main]),
+                "-synctex=1",
+                "-file-line-error",
+                "-interaction=nonstopmode",
+                "-halt-on-error",
+                "-no-shell-escape",
+            ])
+            .arg(format!("-outdir={}", self.output.display()))
+            .arg(Path::new(".").join(main));
+        check(cmd, stop, 120)?;
+        let dir = tempdir()?;
+        let artifact = |ext: &str| {
+            let mut name = stem.to_os_string();
+            name.push(".");
+            name.push(ext);
+            name
+        };
+        let pdf = dir.path().join("proof.pdf");
+        fs::copy(self.output.join(artifact("pdf")), &pdf)?;
+        let aliases = sync_index(
+            &self.output.join(artifact("synctex.gz")),
+            &dir.path().join("proof.synctex.gz"),
+            &self.mirror,
+            &inputs,
+        )?;
+        let xml = dir.path().join("words.xml");
+        let mut cmd = command("pdftotext");
+        cmd.args(["-enc", "UTF-8", "-bbox-layout"])
+            .arg(&pdf)
+            .arg(&xml);
+        check(cmd, stop, 40)?;
+        Ok(Edition {
+            pages: mapping::pages(&fs::read_to_string(xml)?)?,
+            inputs,
+            pdf,
+            dir,
+            aliases,
+        })
+    }
+}
+
+pub enum Event {
+    Changed(Arc<Inputs>),
+    Built(Arc<Edition>),
+    Error(String),
+}
+
+pub struct Worker {
+    pub events: mpsc::Receiver<Event>,
+    wake: mpsc::Sender<()>,
+    stop: Arc<AtomicBool>,
+}
+impl Worker {
+    pub fn start(root: PathBuf, main: PathBuf, ctx: eframe::egui::Context) -> Self {
+        let (tx, events) = mpsc::channel();
+        let (wake, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        thread::spawn(move || {
+            let publish = |e| {
+                let _ = tx.send(e);
+                ctx.request_repaint();
+            };
+            let mut compiler = match Compiler::new() {
+                Ok(c) => c,
+                Err(e) => {
+                    publish(Event::Error(e.to_string()));
+                    return;
+                }
+            };
+            let mut observed: Option<Arc<Inputs>> = None;
+            let mut forced = false;
+            while !cancelled.load(Ordering::Relaxed) {
+                match Inputs::read(&root, &main) {
+                    Ok(input) if forced || Some(&input) != observed.as_deref() => {
+                        let input = Arc::new(input);
+                        observed = Some(input.clone());
+                        publish(Event::Changed(input.clone()));
+                        let result = compiler.compile(&root, &main, input.clone(), &cancelled);
+                        if !cancelled.load(Ordering::Relaxed)
+                            && Inputs::read(&root, &main).is_ok_and(|now| now != *input)
+                        {
+                            forced = false;
+                            continue;
+                        }
+                        match result {
+                            Ok(edition) => publish(Event::Built(Arc::new(edition))),
+                            Err(e) => publish(Event::Error(format!("{e:#}"))),
+                        }
+                    }
+                    Err(e) => publish(Event::Error(format!("{e:#}"))),
+                    _ => {}
+                }
+                match rx.recv_timeout(Duration::from_millis(550)) {
+                    Ok(()) => {
+                        while rx.try_recv().is_ok() {}
+                        forced = true;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => forced = false,
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { events, wake, stop }
+    }
+    pub fn refresh(&self) {
+        let _ = self.wake.send(());
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}

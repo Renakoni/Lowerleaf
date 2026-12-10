@@ -1,0 +1,685 @@
+use crate::{
+    live, mapping, project,
+    project::Inputs,
+    typeset::{Edition, Event, Hit, Worker},
+};
+use anyhow::{Context, Result, bail, ensure};
+use eframe::egui::{self, Context as Gui, TextureHandle};
+use std::{
+    fs,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub struct Inline {
+    pub words: Range<usize>,
+    pub text: String,
+    pub caret: Option<(usize, usize, f32)>,
+    pub composing: bool,
+    range: Range<usize>,
+    expected: String,
+    pub printed: String,
+    pub proof_text: String,
+}
+impl Inline {
+    fn updated_words(
+        &self,
+        doc: &Edition,
+        page: usize,
+        file: &Path,
+        draft: &str,
+    ) -> Option<Range<usize>> {
+        let source = doc.inputs.texts.get(file)?;
+        if self.composing || source != draft || self.text.is_empty() {
+            return None;
+        }
+        let page_data = doc.pages.get(page)?;
+        let line = self.expected[..self.range.start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            + 1;
+        let bytes = self.range.start
+            ..(source
+                .len()
+                .checked_sub(self.expected.len() - self.range.end)?);
+        let (i, first) = page_data.words.iter().enumerate().find_map(|(i, w)| {
+            if !self.text.starts_with(&mapping::printed(&w.text)) {
+                return None;
+            }
+            let r = mapping::locate(source, line, page_data, i)?;
+            (r.start == bytes.start).then_some((i, r))
+        })?;
+        let hit = doc.hit(page, i).ok()?;
+        if hit.file != file || hit.range.as_ref() != Some(&first) {
+            return None;
+        }
+        let (words, span, _) = mapping::editable_run(source, line, page_data, i, first);
+        let rendered = if words.len() == 1 {
+            mapping::printed(&page_data.words[i].text)
+        } else {
+            source[span.clone()].to_owned()
+        };
+        (bytes == span && self.text == rendered).then_some(words)
+    }
+    pub fn draft_source(&self) -> String {
+        let mut text = self.expected.clone();
+        if self.text != self.printed {
+            text.replace_range(self.range.clone(), &mapping::escape_text(&self.text));
+        }
+        text
+    }
+}
+
+struct Raster {
+    generation: u64,
+    doc: Arc<Edition>,
+    result: Result<egui::ColorImage>,
+}
+
+struct NextCaret {
+    file: PathBuf,
+    source: String,
+    bytes: Range<usize>,
+    printed: String,
+    fraction: f32,
+}
+
+pub struct Editor {
+    pub root: PathBuf,
+    pub main: PathBuf,
+    pub file: PathBuf,
+    pub base: String,
+    pub draft: String,
+    pub conflict: bool,
+    pub inputs: Option<Arc<Inputs>>,
+    pub edition: Option<Arc<Edition>>,
+    pub page: usize,
+    pub texture: Option<TextureHandle>,
+    proof: Option<Arc<egui::ColorImage>>,
+    pub inline: Option<Inline>,
+    pub jump: Option<Range<usize>>,
+    next_caret: Option<NextCaret>,
+    pub pending: bool,
+    pub error: Option<String>,
+    pub status: String,
+    pub echo: Option<(Range<usize>, String)>,
+    pub live_image: Option<([f32; 4], [f32; 4], TextureHandle)>,
+    live: Option<live::Live>,
+    live_attempted: bool,
+    live_texts: std::collections::BTreeMap<PathBuf, String>,
+    deferred: Option<Arc<Edition>>,
+    pub raster_ready: bool,
+    worker: Worker,
+    changed: Option<Instant>,
+    disk_check: Instant,
+    raster_gen: u64,
+    raster_tx: mpsc::Sender<Raster>,
+    raster_rx: mpsc::Receiver<Raster>,
+}
+
+impl Editor {
+    pub fn open(path: &Path, ctx: &Gui) -> Result<Self> {
+        let path = if path.is_dir() {
+            path.join("main.tex")
+        } else {
+            path.into()
+        };
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("找不到 {}", path.display()))?;
+        let base = fs::read_to_string(&path).context("无法读取 UTF-8 的 LaTeX 源稿")?;
+        let folder = path.parent().context("无工程目录")?;
+        let mut entry = path.clone();
+        if let Some(root) = base.lines().take(12).find_map(|l| {
+            let (key, val) = l.split_once('=')?;
+            key.trim()
+                .replace(' ', "")
+                .eq_ignore_ascii_case("%!texroot")
+                .then_some(val.trim())
+        }) {
+            entry = folder
+                .join(root)
+                .canonicalize()
+                .context("找不到 % !TeX root 指定的主文件")?;
+        } else if !base.contains("\\documentclass")
+            && let Some(parent) = folder
+                .ancestors()
+                .take(4)
+                .map(|p| p.join("main.tex"))
+                .find(|p| p.is_file())
+        {
+            entry = parent.canonicalize()?;
+        }
+        let root = entry.parent().context("无工程目录")?.to_owned();
+        let main = entry.strip_prefix(&root)?.to_owned();
+        let file = path
+            .strip_prefix(&root)
+            .context("章节位于工程目录以外")?
+            .to_owned();
+        let worker = Worker::start(root.clone(), main.clone(), ctx.clone());
+        let (raster_tx, raster_rx) = mpsc::channel();
+        Ok(Self {
+            root,
+            main,
+            file,
+            base: base.clone(),
+            draft: base,
+            conflict: false,
+            inputs: None,
+            edition: None,
+            page: 0,
+            texture: None,
+            proof: None,
+            inline: None,
+            jump: None,
+            next_caret: None,
+            pending: true,
+            error: None,
+            status: String::new(),
+            echo: None,
+            live_image: None,
+            live: None,
+            live_attempted: false,
+            live_texts: Default::default(),
+            deferred: None,
+            raster_ready: false,
+            worker,
+            changed: None,
+            disk_check: Instant::now(),
+            raster_gen: 0,
+            raster_tx,
+            raster_rx,
+        })
+    }
+    pub fn dirty(&self) -> bool {
+        self.base != self.draft
+    }
+    pub fn edited(&mut self) {
+        self.next_caret = None;
+        self.changed = Some(Instant::now());
+        self.pending = true;
+        self.inline = None;
+        self.echo = self.project_change(&self.file, &self.draft);
+        self.send_live(&self.file.clone(), &self.draft.clone());
+    }
+    fn send_live(&mut self, file: &Path, text: &str) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if self.live_texts.get(file).is_some_and(|last| last == text) {
+            return;
+        }
+        self.live_image = None;
+        // A changed preamble or an unsupported script is picked up by the full build.
+        if text.contains("ctex")
+            || text.contains("luatexja")
+            || text.chars().any(|c| ('\u{2e80}'..='\u{9fff}').contains(&c))
+        {
+            self.live = None;
+            self.live_attempted = false;
+            return;
+        }
+        let target = self
+            .edition
+            .as_ref()
+            .and_then(|doc| live::target(doc, file, text, self.page, self.proof.as_deref()?));
+        live.edit(file, text, target);
+        self.live_texts.insert(file.into(), text.into());
+    }
+    fn install(&mut self, doc: Arc<Edition>, ctx: &Gui) {
+        if !self.live_attempted && live::eligible(&doc.inputs, &self.main) {
+            self.live_attempted = true;
+            self.live = live::Live::start(&self.root, &self.main, ctx.clone());
+            if self.live.is_some() {
+                self.live_texts = doc.inputs.texts.clone();
+            }
+        }
+        self.page = self.page.min(doc.pages.len() - 1);
+        self.raster(ctx, doc);
+    }
+    fn display(&mut self, doc: Arc<Edition>) {
+        self.pending = self.dirty()
+            || doc.inputs.texts.get(&self.file) != Some(&self.base)
+            || self
+                .inputs
+                .as_deref()
+                .is_some_and(|inputs| inputs != &*doc.inputs);
+        self.edition = Some(doc);
+        if !self.pending {
+            self.echo = None;
+            self.live_image = None;
+        }
+        self.error = None;
+        self.status = "排版已更新".into();
+    }
+    // Echo a single literal edit on the last proof while TeX computes line breaks.
+    // Only a unique, previously located word on the displayed page is eligible.
+    fn project_change(&self, file: &Path, after: &str) -> Option<(Range<usize>, String)> {
+        let doc = self.edition.as_ref()?;
+        let before = doc.inputs.texts.get(file)?;
+        let head = before
+            .bytes()
+            .zip(after.bytes())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let start = before.floor_char_boundary(head);
+        let tail = before[start..]
+            .bytes()
+            .rev()
+            .zip(after[start..].bytes().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let end = before.ceil_char_boundary(before.len() - tail);
+        let end_new = after.ceil_char_boundary(after.len() - tail);
+        if start == end && start == end_new {
+            return None;
+        }
+        let line = before[..start].bytes().filter(|b| *b == b'\n').count() + 1;
+        let page = doc.pages.get(self.page)?;
+        let mut result = None;
+        for i in 0..page.words.len() {
+            if let Some(r) = mapping::locate(before, line, page, i)
+                && r.start <= start
+                && end <= r.end
+            {
+                if result.is_some() {
+                    return None;
+                }
+                let mut text = before[r.clone()].to_string();
+                text.replace_range(start - r.start..end - r.start, &after[start..end_new]);
+                if text.contains(['\\', '{', '}', '\n', '\r', '$', '%']) {
+                    return None;
+                }
+                result = Some((i..i + 1, text));
+            }
+        }
+        result
+    }
+    pub fn save(&mut self) -> Result<()> {
+        if !self.dirty() {
+            return Ok(());
+        }
+        if self.base.contains("\r\n") && !self.base.replace("\r\n", "").contains('\n') {
+            self.draft = self.draft.replace("\r\n", "\n").replace('\n', "\r\n");
+        }
+        let result = project::save(&self.root.join(&self.file), &self.base, &self.draft);
+        if let Err(err) = result {
+            self.conflict = true;
+            self.changed = None;
+            return Err(err);
+        }
+        self.base = self.draft.clone();
+        self.changed = None;
+        self.conflict = false;
+        self.pending = true;
+        self.status = "已保存，正在排版".into();
+        Ok(())
+    }
+    pub fn switch(&mut self, file: &Path) -> Result<()> {
+        if self.file == file {
+            return Ok(());
+        }
+        ensure!(self.inline.is_none(), "请先提交或取消页面文字");
+        self.save()?;
+        let text = fs::read_to_string(self.root.join(file))?;
+        self.file = file.into();
+        self.base = text.clone();
+        self.draft = text;
+        self.jump = None;
+        self.conflict = false;
+        self.changed = None;
+        Ok(())
+    }
+    pub fn reload(&mut self) -> Result<()> {
+        let text = fs::read_to_string(self.root.join(&self.file))?;
+        self.base = text.clone();
+        self.draft = text;
+        self.conflict = false;
+        self.inline = None;
+        self.echo = None;
+        self.changed = None;
+        self.error = None;
+        self.status = "已载入磁盘版本".into();
+        self.pending = true;
+        self.worker.refresh();
+        Ok(())
+    }
+    pub fn tick(&mut self, ctx: &Gui) {
+        if self.disk_check.elapsed() >= Duration::from_millis(350) {
+            self.disk_check = Instant::now();
+            if let Ok(text) = fs::read_to_string(self.root.join(&self.file))
+                && text != self.base
+            {
+                if self.dirty() || self.inline.is_some() {
+                    self.conflict = true;
+                    self.changed = None;
+                } else {
+                    self.echo = self.project_change(&self.file, &text);
+                    self.send_live(&self.file.clone(), &text);
+                    self.base = text.clone();
+                    self.draft = text;
+                    self.pending = true;
+                }
+            }
+        }
+        if !self.conflict
+            && self
+                .changed
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(320))
+        {
+            if let Err(e) = self.save() {
+                self.error = Some(format!("{e:#}"));
+            }
+            self.changed = None;
+        }
+        while let Ok(event) = self.worker.events.try_recv() {
+            match event {
+                Event::Changed(inputs) => {
+                    self.deferred = None;
+                    if let Some(old) = &self.inputs
+                        && (!old.same_dependencies(&inputs)
+                            || old.texts[&self.main].split("\\begin{document}").next()
+                                != inputs.texts[&self.main].split("\\begin{document}").next())
+                    {
+                        self.live = None;
+                        self.live_attempted = false;
+                        self.live_image = None;
+                    }
+                    if self.live.is_some() {
+                        for (file, text) in &inputs.texts {
+                            if file != &self.file || !self.dirty() {
+                                self.send_live(file, text);
+                            }
+                        }
+                    }
+                    self.inputs = Some(inputs);
+                    self.pending = true;
+                    self.error = None;
+                }
+                Event::Built(doc) => {
+                    if self.inline.is_some() && self.page >= doc.pages.len() {
+                        self.deferred = Some(doc);
+                    } else {
+                        self.install(doc, ctx);
+                    }
+                }
+                Event::Error(error) => {
+                    self.next_caret = None;
+                    self.deferred = None;
+                    self.pending = false;
+                    self.error = Some(error);
+                    self.status = "排版失败，保留上次成功的页面".into();
+                }
+            }
+        }
+        while let Ok(img) = self.raster_rx.try_recv() {
+            if img.generation == self.raster_gen && self.inputs.as_deref() == Some(&*img.doc.inputs)
+            {
+                match img.result {
+                    Ok(image) => {
+                        if let Some(edit) = &mut self.inline {
+                            let Some(words) =
+                                edit.updated_words(&img.doc, self.page, &self.file, &self.draft)
+                            else {
+                                self.deferred = Some(img.doc);
+                                self.status = "结束本行编辑后更新排版".into();
+                                continue;
+                            };
+                            edit.words = words;
+                            edit.proof_text.clone_from(&edit.text);
+                        }
+                        let image = Arc::new(image);
+                        self.proof = Some(image.clone());
+                        self.texture =
+                            Some(ctx.load_texture("proof", image, egui::TextureOptions::LINEAR));
+                        self.display(img.doc);
+                    }
+                    Err(e) => self.error = Some(e.to_string()),
+                }
+                self.raster_ready = true;
+            }
+        }
+        if self.inline.is_none()
+            && let Some(doc) = self.deferred.take()
+        {
+            self.install(doc, ctx);
+        }
+        if self.raster_ready
+            && !self.pending
+            && self.inline.is_none()
+            && !self.conflict
+            && let Some(next) = self.next_caret.take()
+            && let Err(error) = self.resume_caret(next)
+        {
+            self.status = error.to_string();
+        }
+        if let Some(live) = &self.live {
+            while let Ok((id, frame)) = live.frames.try_recv() {
+                if id == live.serial && self.pending && self.inline.is_none() {
+                    self.live_image = Some((
+                        frame.old,
+                        frame.new,
+                        ctx.load_texture("live-tex", frame.image, egui::TextureOptions::LINEAR),
+                    ));
+                    self.status = "段落已排版，正在更新全篇".into();
+                }
+            }
+        }
+    }
+    pub fn load_page(&mut self, ctx: &Gui) {
+        if let Some(doc) = self.edition.clone() {
+            self.raster(ctx, doc);
+        }
+    }
+    fn raster(&mut self, ctx: &Gui, doc: Arc<Edition>) {
+        self.raster_gen += 1;
+        let generation = self.raster_gen;
+        self.raster_ready = false;
+        let page = self.page;
+        let tx = self.raster_tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = doc.raster(page, &AtomicBool::new(false));
+            let _ = tx.send(Raster {
+                generation,
+                doc,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+    pub fn select(&mut self, index: usize, fraction: f32) -> Result<bool> {
+        self.next_caret = None;
+        self.save()?;
+        let doc = self.edition.clone().context("尚无排版结果")?;
+        ensure!(
+            self.raster_ready && !self.pending && self.error.is_none(),
+            "正在等待与磁盘一致的排版"
+        );
+        ensure!(
+            Inputs::read(&self.root, &self.main)? == *doc.inputs,
+            "工程已在外部更新，请等待新版排版"
+        );
+        let Hit {
+            file, line, range, ..
+        } = doc.hit(self.page, index)?;
+        self.switch(&file)?;
+        ensure!(
+            doc.inputs.texts[&file] == self.base
+                && fs::read(self.root.join(&file))? == self.base.as_bytes(),
+            "源文件已变更，待页面更新后重新选择"
+        );
+        self.jump = range
+            .clone()
+            .or_else(|| mapping::line_range(&self.base, line));
+        self.status = format!("{} · 第 {line} 行", file.display());
+        if let Some(range) = range {
+            let page = &doc.pages[self.page];
+            let (words, range, offset) =
+                mapping::editable_run(&self.base, line, page, index, range);
+            let word = mapping::printed(&page.words[index].text);
+            let printed = if words.len() == 1 {
+                word.clone()
+            } else {
+                self.base[range.clone()].to_owned()
+            };
+            self.inline = Some(Inline {
+                words,
+                text: printed.clone(),
+                proof_text: printed.clone(),
+                printed,
+                caret: Some((offset, word.chars().count(), fraction)),
+                composing: false,
+                range,
+                expected: self.base.clone(),
+            });
+            Ok(true)
+        } else {
+            self.status.push_str(" · 已定位源码，无法唯一回写");
+            Ok(false)
+        }
+    }
+    pub fn move_caret(&mut self, index: usize, fraction: f32) -> Result<bool> {
+        if self.inline.is_none() {
+            return self.select(index, fraction);
+        }
+        let doc = self.edition.clone().context("等待页面更新")?;
+        self.apply()?;
+        if !self.pending && self.raster_ready {
+            return self.select(index, fraction);
+        }
+        let hit = doc.hit(self.page, index)?;
+        let Some(bytes) = hit.range else {
+            self.switch(&hit.file)?;
+            self.jump = mapping::line_range(&self.draft, hit.line);
+            return Ok(false);
+        };
+        let before = &doc.inputs.texts[&hit.file];
+        let source = fs::read_to_string(self.root.join(&hit.file))?;
+        // Translate an unchanged prefix or suffix across the edit that just committed.
+        // Recheck these bytes against the incoming PDF before restoring the cursor.
+        let start = match (
+            source.starts_with(&before[..bytes.end]),
+            source.ends_with(&before[bytes.start..]),
+        ) {
+            (true, true) if source.len() != before.len() => return Ok(true),
+            (true, _) => bytes.start,
+            (_, true) => source.len() - (before.len() - bytes.start),
+            _ => return Ok(true),
+        };
+        self.next_caret = Some(NextCaret {
+            file: hit.file,
+            source,
+            bytes: start..start + bytes.len(),
+            printed: doc.pages[self.page].words[index].text.clone(),
+            fraction,
+        });
+        self.status = "正在定位下一处光标".into();
+        Ok(true)
+    }
+    fn resume_caret(&mut self, next: NextCaret) -> Result<()> {
+        let doc = self.edition.as_ref().context("等待页面更新")?;
+        if doc.inputs.texts.get(&next.file) != Some(&next.source) {
+            return Ok(());
+        }
+        let line = next.source[..next.bytes.start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            + 1;
+        let page = &doc.pages[self.page];
+        for (i, _) in page
+            .words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.text == next.printed)
+        {
+            if mapping::locate(&next.source, line, page, i) == Some(next.bytes.clone()) {
+                let hit = doc.hit(self.page, i)?;
+                if hit.file == next.file && hit.range == Some(next.bytes.clone()) {
+                    self.select(i, next.fraction)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn inline_changed(&mut self) {
+        let Some(edit) = &self.inline else { return };
+        self.draft = edit.draft_source();
+        self.changed = (!edit.composing).then(Instant::now);
+        self.pending |= self.dirty();
+        self.status = "正在编辑页面正文".into();
+    }
+    pub fn cancel_inline(&mut self) -> Result<()> {
+        ensure!(
+            !self.conflict && fs::read(self.root.join(&self.file))? == self.base.as_bytes(),
+            "磁盘内容已改变，已保留页面输入"
+        );
+        if let Some(edit) = &mut self.inline {
+            edit.text.clone_from(&edit.printed);
+            self.inline_changed();
+            self.apply()?;
+        }
+        Ok(())
+    }
+    pub fn apply(&mut self) -> Result<()> {
+        let Some(edit) = self.inline.as_ref() else {
+            return Ok(());
+        };
+        if self.conflict || fs::read(self.root.join(&self.file))? != self.base.as_bytes() {
+            self.conflict = true;
+            bail!("源码已改变。页面输入已保留，可复制后载入磁盘版本。");
+        }
+        self.draft = edit.draft_source();
+        let echo = (edit.text != edit.proof_text).then(|| (edit.words.clone(), edit.text.clone()));
+        self.save()?;
+        self.echo = echo;
+        // A quick undo can restore the displayed version before a disk poll observes the edit.
+        if self
+            .edition
+            .as_ref()
+            .is_some_and(|doc| doc.inputs.texts.get(&self.file) == Some(&self.base))
+            && self
+                .inputs
+                .as_ref()
+                .is_some_and(|i| i.texts.get(&self.file) == Some(&self.base))
+        {
+            self.pending = false;
+        }
+        self.inline = None;
+        self.send_live(&self.file.clone(), &self.draft.clone());
+        self.status = "页面修改已写回源文件".into();
+        Ok(())
+    }
+    pub fn refresh(&mut self) -> Result<()> {
+        self.apply()?;
+        self.save()?;
+        self.worker.refresh();
+        self.pending = true;
+        Ok(())
+    }
+    pub fn export(&self, path: &Path) -> Result<()> {
+        let doc = self.edition.as_ref().context("等待首次排版完成")?;
+        ensure!(
+            !self.dirty()
+                && !self.conflict
+                && !self.pending
+                && self.inline.is_none()
+                && self.error.is_none(),
+            "等待当前稿件完成排版后再导出"
+        );
+        ensure!(
+            Inputs::read(&self.root, &self.main)? == *doc.inputs,
+            "工程已改变，等待最新排版后再导出"
+        );
+        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("无输出目录")?)?;
+        std::io::copy(&mut fs::File::open(&doc.pdf)?, &mut tmp)?;
+        tmp.persist(path)?;
+        Ok(())
+    }
+}
