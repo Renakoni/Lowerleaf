@@ -256,10 +256,7 @@ fn proof_toolbar(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32) -> Result<bo
         e.apply()?;
         e.block = None;
         e.page = page - 1;
-        e.echo = None;
-        e.texture = None;
-        e.live_image = None;
-        e.load_page(ui.ctx());
+        e.load_page();
     }
     Ok(export)
 }

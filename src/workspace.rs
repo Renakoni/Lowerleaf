@@ -691,10 +691,7 @@ impl App {
                 let (page, bounds) = doc.forward(&e.file, line)?;
                 if page != e.page {
                     e.page = page;
-                    e.texture = None;
-                    e.echo = None;
-                    e.live_image = None;
-                    e.load_page(ctx);
+                    e.load_page();
                 }
                 e.highlight = Some((page, bounds, std::time::Instant::now()));
                 self.view = View::Split;

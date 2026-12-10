@@ -23,6 +23,7 @@ pub struct Target {
     page: usize,
     old: Box2,
     first: Box2,
+    rows: usize,
     others: Vec<Box2>,
 }
 pub struct Frame {
@@ -68,15 +69,14 @@ pub fn target(
     proof: &ColorImage,
 ) -> Option<Target> {
     let before = doc.inputs.texts.get(file)?;
-    let pos = before
-        .bytes()
-        .zip(after.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    if before == after {
+    let (old_edit, new_edit) = crate::mapping::changed_bytes(before, after);
+    if old_edit.is_empty() && new_edit.is_empty()
+        || before[old_edit.clone()].contains(['\n', '\r'])
+        || after[new_edit].contains(['\n', '\r'])
+    {
         return None;
     }
-    let head = before.floor_char_boundary(pos);
+    let head = old_edit.start;
     let lo = before[..head].rfind('\n').map_or(0, |n| n + 1);
     let hi = head + before[head..].find('\n').unwrap_or(before.len() - head);
     let line = before[lo..hi].trim();
@@ -89,7 +89,7 @@ pub fn target(
     for (i, w) in words
         .iter()
         .enumerate()
-        .filter(|(_, w)| needle.starts_with(&w.text))
+        .filter(|(_, w)| needle.starts_with(&crate::mapping::printed(&w.text)))
     {
         let mut printed = String::new();
         for (j, next) in words
@@ -98,7 +98,7 @@ pub fn target(
             .skip(i)
             .take_while(|(_, next)| next.block == w.block)
         {
-            printed.push_str(&next.text);
+            printed.push_str(&crate::mapping::printed(&next.text));
             if printed == needle {
                 if range.is_some() {
                     return None;
@@ -126,11 +126,14 @@ pub fn target(
     // is separated. Cut at a white scanline in the overlap on the actual PDF page.
     let sy = proof.height() as f32 / doc.pages[page].size[1];
     let white_cut = |lo: f32, hi: f32, below: bool| {
-        let mut rows = ((lo * sy).ceil() as usize..(hi * sy).floor() as usize).filter(|&y| {
-            y < proof.height()
-                && proof.pixels[y * proof.width()..(y + 1) * proof.width()]
-                    .iter()
-                    .all(|&p| p == Color32::WHITE)
+        // Include every pixel whose centre lies inside the overlap. A one-row
+        // gutter can otherwise be discarded by rounding both edges inwards.
+        let first = (lo * sy - 0.5).ceil().max(0.) as usize;
+        let last = (hi * sy - 0.5).floor() as usize;
+        let mut rows = (first..=last.min(proof.height() - 1)).filter(|&y| {
+            proof.pixels[y * proof.width()..(y + 1) * proof.width()]
+                .iter()
+                .all(|&p| p == Color32::WHITE)
         });
         (if below { rows.next_back() } else { rows.next() }).map(|y| (y as f32 + 0.5) / sy)
     };
@@ -170,12 +173,19 @@ pub fn target(
         page,
         old,
         first: words[range.start].bounds,
+        rows: words[range].chunk_by(|a, b| a.row == b.row).count(),
         others,
     })
 }
 
+struct Request {
+    serial: u64,
+    file: PathBuf,
+    text: String,
+    target: Option<Target>,
+}
 enum Input {
-    Edit(u64, PathBuf, String, Option<Target>),
+    Edit(Request),
     Message(Value),
     End,
 }
@@ -232,8 +242,7 @@ impl Live {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 // LayoutUpdate also arrives here: its page display lists aren't needed for
                 // drawing the authoritative PDF, so keep only events relevant to live edits.
-                if (line.contains("\"ParagraphUpdate\"")
-                    || line.contains("\"reply\":\"set_document\""))
+                if (line.contains("\"ParagraphUpdate\"") || line.contains("\"reply\":"))
                     && let Ok(v) = serde_json::from_str(&line)
                     && reader.send(Input::Message(v)).is_err()
                 {
@@ -243,64 +252,97 @@ impl Live {
             let _ = reader.send(Input::End);
         });
         thread::spawn(move || {
-            let mut requests = VecDeque::new();
+            let mut pending: VecDeque<Request> = VecDeque::new();
+            let mut flight: Option<Request> = None;
+            let mut confirmed: HashMap<PathBuf, String> = HashMap::new();
             let mut last = 0;
             let mut target = None;
             let mut ack = None;
-            let mut early = None;
+            let mut early: Option<Value> = None;
             let mut fonts = HashMap::new();
             while let Ok(event) = rx.recv() {
                 let update = match event {
                     Input::End => break,
-                    Input::Edit(serial, file, text, geometry) => {
-                        last = serial;
+                    Input::Edit(request) => {
+                        last = request.serial;
+                        target = None;
                         ack = None;
                         early = None;
-                        target = geometry;
-                        let line = json!({"cmd":"set_document","path":file,"text":text});
-                        if writeln!(stdin, "{line}")
-                            .and_then(|_| stdin.flush())
-                            .is_err()
+                        pending.retain(|q| q.file != request.file);
+                        pending.push_back(request);
+                        None
+                    }
+                    Input::Message(v) if v.get("reply").is_some() => {
+                        let Some(request) = flight.take() else {
+                            continue;
+                        };
+                        if v["reply"] == "error" {
+                            // A rejected byte edit loses its base. Resend the newest whole
+                            // buffer once; never place further patches on an unconfirmed base.
+                            if confirmed.remove(&request.file).is_some()
+                                && !pending.iter().any(|q| q.file == request.file)
+                            {
+                                pending.push_front(request);
+                            }
+                            None
+                        } else {
+                            confirmed.insert(request.file, request.text);
+                            if request.serial == last && v["result"]["routed"] == "fast" {
+                                target = request.target;
+                                ack = v["result"]["edit_id"]
+                                    .as_u64()
+                                    .zip(v["result"]["source_revision"].as_u64());
+                                early.take()
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                    Input::Message(v) if flight.is_some() => {
+                        if early
+                            .as_ref()
+                            .is_none_or(|old| old["edit_id"].as_u64() <= v["edit_id"].as_u64())
                         {
-                            break;
-                        }
-                        requests.push_back(serial);
-                        continue;
-                    }
-                    Input::Message(v) if v["reply"] == "set_document" => {
-                        if requests.pop_front() != Some(last) {
-                            continue;
-                        }
-                        if v["result"]["routed"] != "fast" {
-                            target = None;
-                            continue;
-                        }
-                        ack = v["result"]["edit_id"].as_u64();
-                        let Some(frame) = early.take() else { continue };
-                        frame
-                    }
-                    Input::Message(v) => {
-                        if target.is_none() {
-                            continue;
-                        }
-                        if ack.is_none() {
                             early = Some(v);
-                            continue;
                         }
-                        v
+                        None
                     }
+                    Input::Message(v) => Some(v),
                 };
-                if update["edit_id"].as_u64() != ack
-                    || update["status"] != "ok"
-                    || update["context_stale"] == true
-                {
-                    continue;
-                }
-                if let Some(t) = target.take()
-                    && let Some(frame) = raster(&update, &t, &mut fonts)
+                if let Some(v) = update
+                    && ack.is_some()
+                    && v["edit_id"]
+                        .as_u64()
+                        .zip(v["versions"]["source_revision"].as_u64())
+                        == ack
+                    && v["status"] == "ok"
+                    && v["context_stale"] == false
+                    && v["pagination_stale"] == false
+                    && let Some(t) = target.take()
+                    && let Some(frame) = raster(&v, &t, &mut fonts)
                 {
                     let _ = tx.send((last, frame));
                     ctx.request_repaint();
+                }
+                if flight.is_none()
+                    && let Some(request) = pending.pop_front()
+                {
+                    // Session startup reads from disk asynchronously. Establish the base
+                    // explicitly the first time each file is used, then ship only changed bytes.
+                    let line = if let Some(before) = confirmed.get(&request.file) {
+                        let (old, new) = crate::mapping::changed_bytes(before, &request.text);
+                        json!({"cmd":"edit","path":request.file,"start":old.start,"end":old.end,"text":&request.text[new]})
+                    } else {
+                        json!({"cmd":"set_document","path":request.file,"text":request.text})
+                    };
+                    if writeln!(stdin, "{line}")
+                        .and_then(|_| stdin.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                    early = None;
+                    flight = Some(request);
                 }
             }
         });
@@ -316,9 +358,12 @@ impl Live {
     }
     pub fn edit(&mut self, file: &Path, text: &str, target: Option<Target>) {
         self.serial += 1;
-        let _ = self
-            .input
-            .send(Input::Edit(self.serial, file.into(), text.into(), target));
+        let _ = self.input.send(Input::Edit(Request {
+            serial: self.serial,
+            file: file.into(),
+            text: text.into(),
+            target,
+        }));
     }
 }
 impl Drop for Live {
@@ -352,7 +397,9 @@ fn raster(v: &Value, t: &Target, fonts: &mut HashMap<(String, u32), FontArc>) ->
     }
     let baselines = frag["baselines"].as_array()?;
     let rows = dl["lines"].as_array()?;
-    if baselines.len() != rows.len() || frag["first_line"] != 1 {
+    // rtex may already have rebuilt its own layout. Check the page actually
+    // displayed too: shrinking a paragraph moves the following text upwards.
+    if baselines.len() != rows.len() || rows.len() != t.rows || frag["first_line"] != 1 {
         return None;
     }
     let baseline = num(baselines.first()?)? * BP;
@@ -391,7 +438,9 @@ fn raster(v: &Value, t: &Target, fonts: &mut HashMap<(String, u32), FontArc>) ->
             };
             let pos = point(
                 (x + num(&item[4])?) * BP * DENSITY,
-                (y + num(&item[5])?) * BP * DENSITY,
+                // Splash/FreeType places the glyph at floor(device_y) and drops
+                // the vertical fraction. Snap each glyph, including raised text.
+                ((y + num(&item[5])?) * BP * DENSITY).floor(),
             );
             let glyph =
                 GlyphId(u16::try_from(item[3].as_u64()?).ok()?).with_scale_and_position(scale, pos);

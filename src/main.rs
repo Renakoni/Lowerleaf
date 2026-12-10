@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod blocks;
+#[cfg(test)]
+mod compile_acceptance;
 mod convert;
 mod draft;
 mod editor;

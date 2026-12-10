@@ -170,6 +170,7 @@ impl PaperBlock {
 }
 
 struct Raster {
+    revision: u64,
     generation: u64,
     doc: Arc<Edition>,
     result: Result<egui::ColorImage>,
@@ -210,13 +211,14 @@ pub struct Editor {
     live_attempted: bool,
     live_texts: std::collections::BTreeMap<PathBuf, String>,
     deferred: Option<Arc<Edition>>,
+    rendering: Option<Arc<Edition>>,
     pub raster_ready: bool,
     worker: Worker,
     changed: Option<Instant>,
     pub composing: bool,
     disk_check: Instant,
     raster_gen: u64,
-    raster_tx: mpsc::Sender<Raster>,
+    page_request: mpsc::Sender<(u64, u64, usize, Arc<Edition>)>,
     raster_rx: mpsc::Receiver<Raster>,
     pub untitled: Option<Draft>,
 }
@@ -267,6 +269,28 @@ impl Editor {
             .to_owned();
         let worker = Worker::start(root.clone(), main.clone(), ctx.clone());
         let (raster_tx, raster_rx) = mpsc::channel();
+        let (page_request, requests) = mpsc::channel::<(u64, u64, usize, Arc<Edition>)>();
+        let display = ctx.clone();
+        thread::spawn(move || {
+            while let Ok(first) = requests.recv() {
+                // One Poppler writer for the page cache. When the reader scrolls
+                // rapidly, skip queued pages that are no longer on screen.
+                let (revision, generation, page, doc) = requests.try_iter().last().unwrap_or(first);
+                let result = doc.raster(page, &AtomicBool::new(false));
+                if raster_tx
+                    .send(Raster {
+                        revision,
+                        generation,
+                        doc,
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                display.request_repaint();
+            }
+        });
         Ok(Self {
             root,
             main,
@@ -294,13 +318,14 @@ impl Editor {
             live_attempted: false,
             live_texts: Default::default(),
             deferred: None,
+            rendering: None,
             raster_ready: false,
             worker,
             changed: None,
             composing: false,
             disk_check: Instant::now(),
             raster_gen: 0,
-            raster_tx,
+            page_request,
             raster_rx,
             untitled: None,
         })
@@ -324,6 +349,7 @@ impl Editor {
         self.base != self.draft
     }
     pub fn edited(&mut self, preview_visible: bool) {
+        self.worker.editing();
         self.next_caret = None;
         self.changed = Some(Instant::now());
         self.pending = true;
@@ -332,7 +358,7 @@ impl Editor {
             self.echo = self.project_change(&self.file, &self.draft);
             self.send_live(&self.file.clone(), &self.draft.clone());
         } else {
-            self.echo = None;
+            self.clear_preview();
         }
     }
     fn send_live(&mut self, file: &Path, text: &str) {
@@ -358,6 +384,7 @@ impl Editor {
         let target = self
             .edition
             .as_ref()
+            .filter(|_| self.raster_ready && !self.conflict && file == self.file)
             .and_then(|doc| live::target(doc, file, text, self.page, self.proof.as_deref()?));
         live.edit(file, text, target);
         self.live_texts.insert(file.into(), text.into());
@@ -375,7 +402,7 @@ impl Editor {
             }
         }
         self.page = self.page.min(doc.pages.len() - 1);
-        self.raster(ctx, doc);
+        self.raster(doc);
     }
     fn display(&mut self, doc: Arc<Edition>) {
         self.pending = self.dirty()
@@ -395,48 +422,26 @@ impl Editor {
     // Echo a single literal edit on the last proof while TeX computes line breaks.
     // Only a unique, previously located word on the displayed page is eligible.
     fn project_change(&self, file: &Path, after: &str) -> Option<(Range<usize>, String)> {
-        let doc = self.edition.as_ref()?;
-        let before = doc.inputs.texts.get(file)?;
-        let head = before
-            .bytes()
-            .zip(after.bytes())
-            .take_while(|(x, y)| x == y)
-            .count();
-        let start = before.floor_char_boundary(head);
-        let tail = before[start..]
-            .bytes()
-            .rev()
-            .zip(after[start..].bytes().rev())
-            .take_while(|(x, y)| x == y)
-            .count();
-        let end = before.ceil_char_boundary(before.len() - tail);
-        let end_new = after.ceil_char_boundary(after.len() - tail);
-        if start == end && start == end_new {
+        if !self.raster_ready || self.conflict {
             return None;
         }
-        let line = before[..start].bytes().filter(|b| *b == b'\n').count() + 1;
-        let page = doc.pages.get(self.page)?;
-        let mut result = None;
-        for i in 0..page.words.len() {
-            if let Some(r) = mapping::locate(before, line, page, i)
-                && r.start <= start
-                && end <= r.end
-            {
-                if result.is_some() {
-                    return None;
-                }
-                let mut text = before[r.clone()].to_string();
-                text.replace_range(start - r.start..end - r.start, &after[start..end_new]);
-                if text.contains(['\\', '{', '}', '\n', '\r', '$', '%']) {
-                    return None;
-                }
-                result = Some((i..i + 1, text));
-            }
+        let doc = self.edition.as_ref()?;
+        let before = doc.inputs.texts.get(file)?;
+        let (old, new) = mapping::changed_bytes(before, after);
+        if old.is_empty() && new.is_empty() {
+            return None;
         }
-        result
+        let (index, range) = mapping::edited_word(before, old.clone(), doc.pages.get(self.page)?)?;
+        let mut text = before[range.clone()].to_owned();
+        text.replace_range(old.start - range.start..old.end - range.start, &after[new]);
+        (!text.contains(['\\', '{', '}', '\n', '\r', '$', '%'])).then_some((index..index + 1, text))
     }
     pub fn save(&mut self) -> Result<()> {
         if !self.dirty() {
+            if self.changed.take().is_some() && self.pending {
+                // Undo before autosave can return exactly to disk without a file event.
+                self.worker.saved();
+            }
             return Ok(());
         }
         if self.base.contains("\r\n") && !self.base.replace("\r\n", "").contains('\n') {
@@ -449,6 +454,7 @@ impl Editor {
             return Err(err);
         }
         self.base = self.draft.clone();
+        self.worker.saved();
         self.changed = None;
         self.conflict = false;
         self.pending = true;
@@ -464,6 +470,7 @@ impl Editor {
         let text = fs::read_to_string(self.root.join(file))?;
         self.block = None;
         self.paper_cursor = false;
+        self.clear_preview();
         self.file = file.into();
         self.base = text.clone();
         self.draft = text;
@@ -485,7 +492,7 @@ impl Editor {
         self.conflict = false;
         self.inline = None;
         self.block = None;
-        self.echo = None;
+        self.clear_preview();
         self.changed = None;
         self.error = None;
         self.status = "已载入磁盘版本".into();
@@ -534,7 +541,10 @@ impl Editor {
             }
             self.changed = None;
         }
-        while let Ok(event) = self.worker.events.try_recv() {
+        while let Ok((revision, event)) = self.worker.events.try_recv() {
+            if revision != self.worker.revision() {
+                continue;
+            }
             match event {
                 Event::Changed(inputs) => {
                     if self.file != self.main && !inputs.texts.contains_key(&self.file) {
@@ -546,6 +556,7 @@ impl Editor {
                         }
                     }
                     self.deferred = None;
+                    self.rendering = None;
                     if let Some(old) = &self.inputs
                         && (!old.same_dependencies(&inputs)
                             || old.texts[&self.main].split("\\begin{document}").next()
@@ -567,7 +578,9 @@ impl Editor {
                     self.error = None;
                 }
                 Event::Built(doc) => {
-                    if self.inline.is_some() && self.page >= doc.pages.len() {
+                    if (self.dirty() && self.edition.is_some())
+                        || (self.inline.is_some() && self.page >= doc.pages.len())
+                    {
                         self.deferred = Some(doc);
                     } else {
                         self.install(doc, ctx);
@@ -576,17 +589,41 @@ impl Editor {
                 Event::Error(error) => {
                     self.next_caret = None;
                     self.deferred = None;
+                    self.clear_preview();
                     self.pending = false;
                     self.error = Some(error);
                     self.status = "排版失败，保留上次成功的页面".into();
+                    if self.texture.is_none() {
+                        self.rendering = None;
+                        self.load_page();
+                    }
                 }
             }
         }
         while let Ok(img) = self.raster_rx.try_recv() {
-            if img.generation == self.raster_gen && self.inputs.as_deref() == Some(&*img.doc.inputs)
+            if img.generation != self.raster_gen {
+                continue;
+            }
+            self.rendering = None;
+            // Navigation through the last readable edition remains available during
+            // a rebuild or after an error. Only a fresh build can clear its status.
+            let displayed = self
+                .edition
+                .as_ref()
+                .is_some_and(|d| Arc::ptr_eq(d, &img.doc));
+            if displayed
+                || (img.revision == self.worker.revision()
+                    && self
+                        .inputs
+                        .as_ref()
+                        .is_some_and(|input| Arc::ptr_eq(input, &img.doc.inputs)))
             {
                 match img.result {
                     Ok(image) => {
+                        if self.dirty() && !displayed && self.edition.is_some() {
+                            self.deferred = Some(img.doc);
+                            continue;
+                        }
                         if let Some(block) = &mut self.block {
                             if let Some(at) =
                                 block.anchor_in(&img.doc, self.page, &self.file, &self.draft)
@@ -613,7 +650,9 @@ impl Editor {
                         self.proof = Some(image.clone());
                         self.texture =
                             Some(ctx.load_texture("proof", image, egui::TextureOptions::LINEAR));
-                        self.display(img.doc);
+                        if !displayed {
+                            self.display(img.doc);
+                        }
                     }
                     Err(e) => self.error = Some(e.to_string()),
                 }
@@ -622,7 +661,9 @@ impl Editor {
         }
         if self.inline.is_none()
             && self.block.is_none()
+            && !self.dirty()
             && let Some(doc) = self.deferred.take()
+            && doc.inputs.texts.get(&self.file) == Some(&self.base)
         {
             self.install(doc, ctx);
         }
@@ -637,7 +678,12 @@ impl Editor {
         }
         if let Some(live) = &self.live {
             while let Ok((id, frame)) = live.frames.try_recv() {
-                if id == live.serial && self.pending && self.inline.is_none() {
+                if id == live.serial
+                    && self.pending
+                    && self.raster_ready
+                    && !self.conflict
+                    && self.inline.is_none()
+                {
                     self.live_image = Some((
                         frame.old,
                         frame.new,
@@ -648,27 +694,31 @@ impl Editor {
             }
         }
     }
-    pub fn load_page(&mut self, ctx: &Gui) {
-        if let Some(doc) = self.edition.clone() {
-            self.raster(ctx, doc);
+    fn clear_preview(&mut self) {
+        self.live_image = None;
+        self.echo = None;
+        if let Some(live) = &mut self.live {
+            live.serial += 1;
         }
     }
-    fn raster(&mut self, ctx: &Gui, doc: Arc<Edition>) {
+    pub fn load_page(&mut self) {
+        // A page turn can arrive after compilation, before its first texture.
+        if let Some(doc) = self.rendering.clone().or_else(|| self.edition.clone()) {
+            self.page = self.page.min(doc.pages.len() - 1);
+            self.texture = None;
+            self.raster(doc);
+        }
+    }
+    fn raster(&mut self, doc: Arc<Edition>) {
+        self.clear_preview();
         self.raster_gen += 1;
         let generation = self.raster_gen;
+        let revision = self.worker.revision();
         self.raster_ready = false;
-        let page = self.page;
-        let tx = self.raster_tx.clone();
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let result = doc.raster(page, &AtomicBool::new(false));
-            let _ = tx.send(Raster {
-                generation,
-                doc,
-                result,
-            });
-            ctx.request_repaint();
-        });
+        self.rendering = Some(doc.clone());
+        let _ = self
+            .page_request
+            .send((revision, generation, self.page, doc));
     }
     pub fn select(&mut self, index: usize, fraction: f32) -> Result<bool> {
         self.next_caret = None;
@@ -788,6 +838,7 @@ impl Editor {
     }
     pub fn inline_changed(&mut self) {
         let Some(edit) = &self.inline else { return };
+        self.worker.editing();
         self.draft = edit.draft_source();
         self.changed = (!edit.composing).then(Instant::now);
         self.pending |= self.dirty();

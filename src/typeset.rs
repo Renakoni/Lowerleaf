@@ -11,8 +11,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -387,8 +387,10 @@ pub enum Event {
 }
 
 pub struct Worker {
-    pub events: mpsc::Receiver<Event>,
+    pub events: mpsc::Receiver<(u64, Event)>,
     wake: mpsc::Sender<()>,
+    revision: Arc<AtomicU64>,
+    edited: Arc<Mutex<Option<Instant>>>,
     stop: Arc<AtomicBool>,
 }
 impl Worker {
@@ -397,59 +399,101 @@ impl Worker {
         let (wake, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
+        let revision = Arc::new(AtomicU64::new(0));
+        let latest = revision.clone();
+        let edited = Arc::new(Mutex::new(None::<Instant>));
+        let activity = edited.clone();
         thread::spawn(move || {
-            let publish = |e| {
-                let _ = tx.send(e);
+            let publish = |rev, e| {
+                let _ = tx.send((rev, e));
                 ctx.request_repaint();
             };
             let mut compiler = match Compiler::new() {
                 Ok(c) => c,
                 Err(e) => {
-                    publish(Event::Error(e.to_string()));
+                    publish(latest.load(Ordering::Acquire), Event::Error(e.to_string()));
                     return;
                 }
             };
-            let mut observed: Option<Arc<Inputs>> = None;
-            let mut forced = false;
+            let mut observed = None;
+            let mut previous_revision = 0;
             while !cancelled.load(Ordering::Relaxed) {
+                // A saved intermediate revision can arrive halfway through a typing burst.
+                // Wait for quiet before handing TeX the mirror. Explicit refresh clears this delay.
+                let quiet = activity.lock().unwrap().map_or(Duration::ZERO, |t| {
+                    Duration::from_millis(360).saturating_sub(t.elapsed())
+                });
+                if !quiet.is_zero() {
+                    if rx.recv_timeout(quiet) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                        break;
+                    }
+                    continue;
+                }
+                let rev = latest.load(Ordering::Acquire);
                 match Inputs::read(&root, &main) {
-                    Ok(input) if forced || Some(&input) != observed.as_deref() => {
+                    Ok(input)
+                        if previous_revision != rev || Some(&input) != observed.as_deref() =>
+                    {
                         let input = Arc::new(input);
                         observed = Some(input.clone());
-                        publish(Event::Changed(input.clone()));
+                        previous_revision = rev;
+                        publish(rev, Event::Changed(input.clone()));
                         let result = compiler.compile(&root, &main, input.clone(), &cancelled);
-                        if !cancelled.load(Ordering::Relaxed)
-                            && Inputs::read(&root, &main).is_ok_and(|now| now != *input)
+                        if cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // Keep latexmk's completed auxiliary files for the next pass, but never
+                        // publish a superseded PDF or an error from a superseded revision.
+                        if latest.load(Ordering::Acquire) != rev
+                            || !Inputs::read(&root, &main).is_ok_and(|now| now == *input)
                         {
-                            forced = false;
+                            observed = None;
                             continue;
                         }
                         match result {
-                            Ok(edition) => publish(Event::Built(Arc::new(edition))),
-                            Err(e) => publish(Event::Error(format!("{e:#}"))),
+                            Ok(edition) => publish(rev, Event::Built(Arc::new(edition))),
+                            Err(e) => publish(rev, Event::Error(format!("{e:#}"))),
                         }
                     }
-                    Err(e) => publish(Event::Error(format!("{e:#}"))),
+                    Err(e) => {
+                        observed = None;
+                        publish(rev, Event::Error(format!("{e:#}")));
+                    }
                     _ => {}
                 }
                 match rx.recv_timeout(Duration::from_millis(550)) {
-                    Ok(()) => {
-                        while rx.try_recv().is_ok() {}
-                        forced = true;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => forced = false,
+                    Ok(()) => while rx.try_recv().is_ok() {},
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => break,
                 }
             }
         });
-        Self { events, wake, stop }
+        Self {
+            events,
+            wake,
+            revision,
+            edited,
+            stop,
+        }
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+    pub fn editing(&self) {
+        *self.edited.lock().unwrap() = Some(Instant::now());
+    }
+    pub fn saved(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        let _ = self.wake.send(());
     }
     pub fn refresh(&self) {
-        let _ = self.wake.send(());
+        *self.edited.lock().unwrap() = None;
+        self.saved();
     }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let _ = self.wake.send(());
     }
 }

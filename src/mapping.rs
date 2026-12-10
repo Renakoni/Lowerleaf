@@ -177,59 +177,143 @@ pub fn line_range(text: &str, one_based: usize) -> Option<Range<usize>> {
     None
 }
 
-/// SyncTeX narrows the hit to a physical source line. Prove which bytes in that line
-/// printed the selected word by aligning the entire visible line in its PDF block.
+// Align a physical source line once per PDF block. A page can contain hundreds of
+// words, all sharing the same source scan and printed block during a keystroke.
+struct SourceLine {
+    base: usize,
+    title: bool,
+    chars: Vec<Character>,
+    needle: String,
+}
+impl SourceLine {
+    fn new(source: &str, mut range: Range<usize>) -> Option<Self> {
+        let title = crate::blocks::title(&source[range.clone()]);
+        if let Some(text) = title {
+            range.end -= 1;
+            range.start = range.end - text.len();
+        }
+        let chars = visible(&source[range.clone()])?;
+        let needle = chars.iter().map(|c| c.value).collect();
+        Some(Self {
+            base: range.start,
+            title: title.is_some(),
+            chars,
+            needle,
+        })
+    }
+
+    fn visit(&self, words: &[Word], mut visit: impl FnMut(usize, Range<usize>)) {
+        let mut text = String::new();
+        let mut ends = Vec::with_capacity(words.len());
+        let mut count = 0;
+        for word in words {
+            if word.text.is_ascii() {
+                text.push_str(&word.text);
+                count += word.text.len();
+            } else {
+                let normalized = printed(&word.text);
+                text.push_str(&normalized);
+                count += normalized.chars().count();
+            }
+            ends.push(count);
+        }
+        let Some(at) = text.find(&self.needle) else {
+            return;
+        };
+        // Include overlapping occurrences when checking ambiguity.
+        if text[at + self.needle.chars().next().unwrap().len_utf8()..].contains(&self.needle) {
+            return;
+        }
+        let first = text[..at].chars().count();
+        let mut start = 0;
+        for (i, end) in ends.into_iter().enumerate() {
+            let left = start;
+            start = end;
+            if left < first
+                || left == end
+                || end > first + self.chars.len()
+                || self.title
+                    && words[i]
+                        .text
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '.')
+            {
+                continue;
+            }
+            let glyphs = &self.chars[left - first..end - first];
+            let a = &glyphs[0];
+            let b = glyphs.last().unwrap();
+            if a.run == b.run
+                && glyphs
+                    .windows(2)
+                    .all(|w| w[0].source.end == w[1].source.start)
+            {
+                visit(i, self.base + a.source.start..self.base + b.source.end);
+            }
+        }
+    }
+}
+
 pub fn locate(source: &str, line: usize, page: &Page, index: usize) -> Option<Range<usize>> {
-    let word = page.words.get(index)?;
-    let mut range = line_range(source, line)?;
-    if let Some(title) = crate::blocks::title(&source[range.clone()]) {
-        if word.text.chars().all(|c| c.is_ascii_digit() || c == '.') {
+    let block = page.words.get(index)?.block;
+    let lo = page.words.partition_point(|w| w.block < block);
+    let hi = page.words.partition_point(|w| w.block <= block);
+    let mut result = None;
+    SourceLine::new(source, line_range(source, line)?)?.visit(&page.words[lo..hi], |i, range| {
+        if lo + i == index {
+            result = Some(range);
+        }
+    });
+    result
+}
+
+pub fn edited_word(source: &str, edit: Range<usize>, page: &Page) -> Option<(usize, Range<usize>)> {
+    let lo = source[..edit.start].rfind('\n').map_or(0, |i| i + 1);
+    let hi = edit.start
+        + source[edit.start..]
+            .find(['\r', '\n'])
+            .unwrap_or(source.len() - edit.start);
+    if hi < edit.end {
+        return None;
+    }
+    let line = SourceLine::new(source, lo..hi)?;
+    let mut result = None;
+    let mut count = 0;
+    let mut offset = 0;
+    for block in page.words.chunk_by(|a, b| a.block == b.block) {
+        line.visit(block, |i, r| {
+            if r.start <= edit.start && edit.end <= r.end {
+                count += 1;
+                result = Some((offset + i, r));
+            }
+        });
+        if count > 1 {
             return None;
         }
-        range.end -= 1;
-        range.start = range.end - title.len();
+        offset += block.len();
     }
-    let chars = visible(&source[range.clone()])?;
-    let needle: String = chars.iter().map(|c| c.value).collect();
-    let mut block = String::new();
-    let mut hit = 0..0;
-    for (i, w) in page
-        .words
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| w.block == word.block)
-    {
-        let start = block.len();
-        block.push_str(&printed(&w.text));
-        if i == index {
-            hit = start..block.len();
-        }
-    }
-    // Consider overlapping occurrences too. A repeated phrase cannot choose its own occurrence.
-    let mut matches = block
-        .char_indices()
-        .map(|(i, _)| i)
-        .filter(|&i| block[i..].starts_with(&needle));
-    let start = matches.next()?;
-    if matches.next().is_some()
-        || hit.start < start
-        || hit.end > start + needle.len()
-        || hit.is_empty()
-    {
-        return None;
-    }
-    let left = block[start..hit.start].chars().count();
-    let right = left + block[hit].chars().count();
-    let slice = chars.get(left..right)?;
-    let (first, last) = (slice.first()?, slice.last()?);
-    if first.run != last.run
-        || slice
-            .windows(2)
-            .any(|c| c[0].source.end != c[1].source.start)
-    {
-        return None;
-    }
-    Some(range.start + first.source.start..range.start + last.source.end)
+    result
+}
+
+/// Smallest replacement with both ends on UTF-8 boundaries. Shared suffixes may
+/// begin in the middle of a code point (even when the two strings are valid).
+pub fn changed_bytes(before: &str, after: &str) -> (Range<usize>, Range<usize>) {
+    let prefix = before
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let start = before.floor_char_boundary(prefix);
+    let suffix = before[start..]
+        .bytes()
+        .rev()
+        .zip(after[start..].bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (
+        start..before.ceil_char_boundary(before.len() - suffix),
+        start..after.ceil_char_boundary(after.len() - suffix),
+    )
 }
 
 pub fn escape_text(text: &str) -> String {
