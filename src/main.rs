@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod draft;
 mod editor;
 mod live;
 mod mapping;
@@ -10,6 +11,8 @@ mod typeset;
 mod ui;
 #[cfg(windows)]
 mod windows;
+mod workspace;
+mod writing;
 
 fn main() -> eframe::Result<()> {
     let file = std::env::args_os().nth(1).map(std::path::PathBuf::from);

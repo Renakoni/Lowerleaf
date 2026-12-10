@@ -21,7 +21,8 @@ try {
     Expand-Archive -LiteralPath $EngineArchive -DestinationPath $cache -Force
     $engine = Join-Path $cache 'rtex-0.0.11-x86_64-pc-windows-msvc'
     $dist = Join-Path $project 'dist'
-    $bundle = Join-Path $dist 'Lowerleaf-0.1.0-windows-x64'
+    $version = ($meta.packages | Where-Object name -eq 'lowerleaf').version
+    $bundle = Join-Path $dist "Lowerleaf-$version-windows-x64"
     $bin = Join-Path $bundle 'engine/bin'
     $share = Join-Path $bundle 'engine/share/rtex/tex'
     New-Item -ItemType Directory -Path $bin,$share -Force | Out-Null

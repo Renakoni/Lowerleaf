@@ -1,27 +1,19 @@
-use crate::{editor::Editor, project};
-use anyhow::{Context, Result};
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, pos2, vec2};
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    time::Duration,
+pub use crate::workspace::App;
+use crate::{
+    editor::Editor,
+    workspace::{self, View},
+    writing::{self, Format},
 };
+use anyhow::Result;
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, pos2, vec2};
+use std::{fs, path::PathBuf, time::Duration};
 
 const INK: Color32 = Color32::from_rgb(35, 45, 42);
 const MUTED: Color32 = Color32::from_rgb(86, 99, 94);
-const GREEN: Color32 = Color32::from_rgb(30, 103, 83);
-const DESK: Color32 = Color32::from_rgb(228, 232, 228);
-const PANEL: Color32 = Color32::from_rgb(247, 249, 246);
+pub(crate) const GREEN: Color32 = Color32::from_rgb(30, 103, 83);
+const DESK: Color32 = Color32::from_rgb(239, 240, 235);
+pub(crate) const PANEL: Color32 = Color32::from_rgb(248, 249, 245);
 
-pub struct App {
-    editor: Option<Editor>,
-    show_source: bool,
-    chinese: bool,
-    zoom: f32,
-    message: Option<String>,
-    details: bool,
-}
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, entry: Option<PathBuf>) -> Self {
         let ctx = &cc.egui_ctx;
@@ -71,6 +63,8 @@ impl App {
         style.visuals = egui::Visuals::light();
         style.visuals.panel_fill = PANEL;
         style.visuals.override_text_color = Some(INK);
+        style.visuals.hyperlink_color = GREEN;
+        style.visuals.text_cursor.stroke.color = GREEN;
         style.visuals.selection.bg_fill = Color32::from_rgb(180, 218, 200);
         style.visuals.window_fill = PANEL;
         style.spacing.item_spacing = vec2(9., 7.);
@@ -82,171 +76,8 @@ impl App {
             .text_styles
             .insert(egui::TextStyle::Button, FontId::proportional(14.));
         ctx.set_style(style);
-        let mut app = Self {
-            editor: None,
-            show_source: true,
-            chinese: true,
-            zoom: 1.,
-            message: None,
-            details: false,
-        };
-        if let Some(path) = entry {
-            app.open(&path, ctx);
-        }
-        app
+        Self::start(ctx, entry)
     }
-    fn report(&mut self, result: Result<()>) {
-        if let Err(e) = result {
-            self.message = Some(format!("{e:#}"));
-        }
-    }
-    fn open(&mut self, path: &Path, ctx: &egui::Context) {
-        if let Some(e) = &mut self.editor
-            && let Err(err) = e.apply().and_then(|_| e.save())
-        {
-            self.message = Some(err.to_string());
-            return;
-        }
-        match Editor::open(path, ctx) {
-            Ok(e) => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                    "{}  ·  Lowerleaf",
-                    e.main.display()
-                )));
-                self.editor = Some(e);
-                self.message = None;
-                self.details = false;
-                self.zoom = 1.;
-            }
-            Err(err) => self.message = Some(format!("{err:#}")),
-        }
-    }
-    fn choose(&mut self, ctx: &egui::Context) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("LaTeX 源文件", &["tex", "ltx"])
-            .pick_file()
-        {
-            self.open(&path, ctx);
-        }
-    }
-    fn create(&mut self, ctx: &egui::Context) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("新建 LaTeX 稿件")
-            .set_file_name("main.tex")
-            .add_filter("LaTeX", &["tex"])
-            .save_file()
-        else {
-            return;
-        };
-        let result = (|| -> Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .context("请为新稿选择一个尚不存在的文件名")?;
-            file.write_all(
-                if self.chinese {
-                    project::CHINESE
-                } else {
-                    project::ARTICLE
-                }
-                .as_bytes(),
-            )?;
-            Ok(())
-        })();
-        if result.is_ok() {
-            self.open(&path, ctx);
-        } else {
-            self.report(result);
-        }
-    }
-    fn header(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("tools")
-            .exact_height(58.)
-            .frame(
-                egui::Frame::NONE
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(18, 8)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new("Lowerleaf").size(22.).strong().color(GREEN));
-                    ui.separator();
-                    if ui.button("打开…").clicked() {
-                        self.choose(ctx);
-                    }
-                    ui.menu_button("新建", |ui| {
-                        for (cn, name) in [(true, "中文论文"), (false, "英文文章")] {
-                            if ui.button(name).clicked() {
-                                ui.close_menu();
-                                self.chinese = cn;
-                                self.create(ctx);
-                            }
-                        }
-                    });
-                    if let Some(e) = &mut self.editor {
-                        ui.separator();
-                        ui.toggle_value(&mut self.show_source, "源码");
-                        if ui.button("重新排版").clicked()
-                            && let Err(err) = e.refresh()
-                        {
-                            self.message = Some(err.to_string());
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let ready = e.edition.is_some()
-                                && !e.pending
-                                && !e.dirty()
-                                && e.inline.is_none()
-                                && e.error.is_none()
-                                && !e.conflict;
-                            if ui.add_enabled(ready, primary("导出 PDF")).clicked()
-                                && let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name(e.main.with_extension("pdf").to_string_lossy())
-                                    .add_filter("PDF", &["pdf"])
-                                    .save_file()
-                            {
-                                match e.export(&path) {
-                                    Ok(()) => e.status = format!("已导出 {}", path.display()),
-                                    Err(err) => self.message = Some(err.to_string()),
-                                }
-                            }
-                        });
-                    }
-                });
-            });
-    }
-    fn welcome(&mut self, ui: &mut egui::Ui) {
-        let room = ui.available_size();
-        ui.add_space((room.y * 0.21).min(150.));
-        ui.horizontal(|ui| {
-            ui.add_space((room.x * 0.16).max(20.));
-            ui.vertical(|ui| {
-                ui.label(RichText::new("打开你的 LaTeX 稿件").size(32.).strong());
-                ui.add_space(4.);
-                ui.label(RichText::new("选择主文件，或把 .tex 文件拖到窗口中。").color(MUTED));
-                ui.add_space(15.);
-                if ui
-                    .add_sized([160., 38.], primary("打开本地稿件…"))
-                    .clicked()
-                {
-                    self.choose(ui.ctx());
-                }
-                ui.add_space(30.);
-                ui.label(RichText::new("从模板新建").strong());
-                ui.horizontal(|ui| {
-                    for (cn, name) in [(true, "中文论文"), (false, "英文文章")] {
-                        if ui.button(name).clicked() {
-                            self.chinese = cn;
-                            self.create(ui.ctx());
-                        }
-                    }
-                });
-            });
-        });
-    }
-}
-fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(GREEN)
 }
 
 fn place_cursor(
@@ -281,7 +112,12 @@ fn place_cursor(
     );
 }
 
-fn source_panel(ctx: &egui::Context, e: &mut Editor) -> Result<()> {
+fn source_panel(
+    ctx: &egui::Context,
+    e: &mut Editor,
+    focus: bool,
+    format: Option<Format>,
+) -> Result<()> {
     let mut switch = None;
     egui::SidePanel::left("source-pane")
         .resizable(true)
@@ -310,16 +146,18 @@ fn source_panel(ctx: &egui::Context, e: &mut Editor) -> Result<()> {
             egui::ScrollArea::vertical()
                 .id_salt(("source-scroll", &e.file))
                 .show(ui, |ui| {
-                    let mut out = egui::TextEdit::multiline(&mut e.draft)
-                        .id_salt(("source-text", &e.root, &e.file))
-                        .font(egui::TextStyle::Monospace)
-                        .desired_rows(30)
-                        .desired_width(f32::INFINITY)
-                        .frame(false)
-                        .interactive(e.inline.is_none())
-                        .show(ui);
+                    let id = workspace::editing_id(e, View::Split);
+                    let mut out = writing::widget(
+                        ui,
+                        &mut e.draft,
+                        id,
+                        false,
+                        focus,
+                        format,
+                        e.inline.is_none(),
+                    );
                     if out.response.changed() {
-                        e.edited();
+                        e.edited(true);
                     }
                     if let Some(range) = e.jump.take() {
                         place_cursor(&mut out, &e.draft, range, ui, e.inline.is_none());
@@ -391,12 +229,7 @@ impl PaperLine {
     }
 }
 
-fn page_view(
-    ui: &mut egui::Ui,
-    e: &mut Editor,
-    zoom: &mut f32,
-    show_source: &mut bool,
-) -> Result<()> {
+fn page_view(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32, view: &mut View) -> Result<()> {
     let Some(doc) = e.edition.clone() else {
         ui.add_space(35.);
         ui.vertical_centered(|ui| {
@@ -411,7 +244,7 @@ fn page_view(
     };
     let mut step = 0i32;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("排版稿").strong());
+        ui.label(RichText::new("排版页").color(MUTED));
         ui.separator();
         let editable = e.inline.is_none() && !e.pending && e.raster_ready;
         if ui
@@ -652,7 +485,7 @@ fn page_view(
         e.cancel_inline()?;
     } else if let Some((index, fraction)) = click {
         if !e.move_caret(index, fraction)? {
-            *show_source = true;
+            *view = View::Split;
         }
     } else if enter {
         e.apply()?;
@@ -663,26 +496,7 @@ fn page_view(
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(120));
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
-            self.choose(ctx);
-        }
-        if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
-            self.open(&path, ctx);
-        }
-        if let Some(e) = &mut self.editor {
-            e.tick(ctx);
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
-                && let Err(err) = e.apply().and_then(|_| e.save())
-            {
-                self.message = Some(err.to_string());
-            }
-            if ctx.input(|i| i.viewport().close_requested())
-                && let Err(err) = e.apply().and_then(|_| e.save())
-            {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.message = Some(err.to_string());
-            }
-        }
+        self.begin(ctx);
         self.header(ctx);
         if let Some(msg) = self.message.clone() {
             egui::TopBottomPanel::top("message").show(ctx, |ui| {
@@ -695,39 +509,55 @@ impl eframe::App for App {
             });
         }
         if let Some(e) = &mut self.editor {
-            egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if e.pending {
-                        ui.spinner();
-                    }
-                    ui.label(if e.conflict {
-                        "存在外部修改"
-                    } else if e.dirty() {
-                        "正在保存"
-                    } else if e.pending {
-                        "正在排版"
-                    } else if e.error.is_some() {
-                        "编译问题"
-                    } else {
-                        "已保存"
+            egui::TopBottomPanel::bottom("status")
+                .frame(
+                    egui::Frame::new()
+                        .fill(PANEL)
+                        .inner_margin(egui::Margin::symmetric(14, 5)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if e.pending {
+                            ui.spinner();
+                        }
+                        let state = if e.conflict {
+                            "存在外部修改"
+                        } else if e.error.is_some() {
+                            "排版问题"
+                        } else if e.untitled.is_some() {
+                            "未命名稿件"
+                        } else if e.dirty() {
+                            "正在保存"
+                        } else {
+                            "已保存"
+                        };
+                        ui.label(RichText::new(state).small().color(MUTED));
+                        let note = if e.pending {
+                            "正在排版"
+                        } else if e.untitled.is_some() && e.status.starts_with("已保存") {
+                            ""
+                        } else {
+                            &e.status
+                        };
+                        if !note.is_empty() && note != state {
+                            ui.separator();
+                            ui.label(RichText::new(note).small().color(MUTED));
+                        }
+                        if e.error.is_some() {
+                            ui.toggle_value(&mut self.details, "查看日志");
+                        }
                     });
-                    ui.separator();
-                    ui.label(RichText::new(&e.status).color(MUTED));
-                    if e.error.is_some() {
-                        ui.toggle_value(&mut self.details, "查看日志");
+                    if self.details
+                        && let Some(error) = &e.error
+                    {
+                        egui::ScrollArea::vertical()
+                            .max_height(140.)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.monospace(error);
+                            });
                     }
                 });
-                if self.details
-                    && let Some(error) = &e.error
-                {
-                    egui::ScrollArea::vertical()
-                        .max_height(140.)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.monospace(error);
-                        });
-                }
-            });
             if e.conflict {
                 egui::TopBottomPanel::top("conflict").show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -759,20 +589,37 @@ impl eframe::App for App {
                     });
                 });
             }
-            if self.show_source
-                && let Err(err) = source_panel(ctx, e)
+            let range = if self.view == View::Write {
+                writing::body(&e.draft, e.file != e.main)
+            } else {
+                None
+            };
+            if self.view == View::Write && range.is_none() {
+                self.view = View::Split;
+                self.focus = true;
+            }
+            let focus = self.focus && ctx.memory(|m| m.top_modal_layer().is_none());
+            if focus {
+                self.focus = false;
+            } else if self.focus {
+                ctx.request_repaint();
+            }
+            let format = self.format.take();
+            if self.view == View::Split
+                && let Err(err) = source_panel(ctx, e, focus, format)
             {
                 self.message = Some(err.to_string());
             }
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(DESK).inner_margin(12))
+                .frame(egui::Frame::new().fill(DESK).inner_margin(12))
                 .show(ctx, |ui| {
-                    if let Err(err) = page_view(ui, e, &mut self.zoom, &mut self.show_source) {
+                    if let Some(range) = range {
+                        writing::pane(ui, e, range, focus, format);
+                    } else if let Err(err) = page_view(ui, e, &mut self.zoom, &mut self.view) {
                         self.message = Some(err.to_string());
                     }
                 });
-        } else {
-            egui::CentralPanel::default().show(ctx, |ui| self.welcome(ui));
         }
+        self.dialogs(ctx);
     }
 }

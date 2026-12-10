@@ -1,4 +1,5 @@
 use crate::{
+    draft::{Draft, Template},
     live, mapping, project,
     project::Inputs,
     typeset::{Edition, Event, Hit, Worker},
@@ -115,14 +116,19 @@ pub struct Editor {
     pub raster_ready: bool,
     worker: Worker,
     changed: Option<Instant>,
+    composing: bool,
     disk_check: Instant,
     raster_gen: u64,
     raster_tx: mpsc::Sender<Raster>,
     raster_rx: mpsc::Receiver<Raster>,
+    pub untitled: Option<Draft>,
 }
 
 impl Editor {
     pub fn open(path: &Path, ctx: &Gui) -> Result<Self> {
+        Self::open_in(path, None, ctx)
+    }
+    pub fn open_in(path: &Path, project_root: Option<&Path>, ctx: &Gui) -> Result<Self> {
         let path = if path.is_dir() {
             path.join("main.tex")
         } else {
@@ -154,7 +160,9 @@ impl Editor {
         {
             entry = parent.canonicalize()?;
         }
-        let root = entry.parent().context("无工程目录")?.to_owned();
+        let root = project_root
+            .unwrap_or(entry.parent().context("无工程目录")?)
+            .canonicalize()?;
         let main = entry.strip_prefix(&root)?.to_owned();
         let file = path
             .strip_prefix(&root)
@@ -189,22 +197,43 @@ impl Editor {
             raster_ready: false,
             worker,
             changed: None,
+            composing: false,
             disk_check: Instant::now(),
             raster_gen: 0,
             raster_tx,
             raster_rx,
+            untitled: None,
         })
+    }
+    pub fn from_draft(draft: Draft, ctx: &Gui) -> Result<Self> {
+        let mut e = Self::open_in(&draft.entry, Some(&draft.root), ctx)?;
+        e.untitled = Some(draft);
+        Ok(e)
+    }
+    pub fn needs_name(&self) -> bool {
+        self.untitled
+            .as_ref()
+            .is_some_and(|d| !d.blank || self.draft != Template::Blank.source())
+    }
+    pub fn flush(&mut self) -> Result<()> {
+        self.apply()?;
+        ensure!(!self.conflict, "请先处理磁盘上的修改");
+        self.save()
     }
     pub fn dirty(&self) -> bool {
         self.base != self.draft
     }
-    pub fn edited(&mut self) {
+    pub fn edited(&mut self, preview_visible: bool) {
         self.next_caret = None;
         self.changed = Some(Instant::now());
         self.pending = true;
         self.inline = None;
-        self.echo = self.project_change(&self.file, &self.draft);
-        self.send_live(&self.file.clone(), &self.draft.clone());
+        if preview_visible {
+            self.echo = self.project_change(&self.file, &self.draft);
+            self.send_live(&self.file.clone(), &self.draft.clone());
+        } else {
+            self.echo = None;
+        }
     }
     fn send_live(&mut self, file: &Path, text: &str) {
         let Some(live) = self.live.as_mut() else {
@@ -349,6 +378,18 @@ impl Editor {
         Ok(())
     }
     pub fn tick(&mut self, ctx: &Gui) {
+        ctx.input(|i| {
+            for event in &i.events {
+                match event {
+                    egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
+                        self.composing = !text.is_empty()
+                    }
+                    egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled)
+                    | egui::Event::WindowFocused(false) => self.composing = false,
+                    _ => {}
+                }
+            }
+        });
         if self.disk_check.elapsed() >= Duration::from_millis(350) {
             self.disk_check = Instant::now();
             if let Ok(text) = fs::read_to_string(self.root.join(&self.file))
@@ -367,6 +408,7 @@ impl Editor {
             }
         }
         if !self.conflict
+            && !self.composing
             && self
                 .changed
                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(320))

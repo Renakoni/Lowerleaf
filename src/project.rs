@@ -145,6 +145,3 @@ pub fn save(path: &Path, previous: &str, next: &str) -> Result<()> {
         Ok(())
     }
 }
-
-pub const ARTICLE: &str = include_str!("../templates/article.tex");
-pub const CHINESE: &str = include_str!("../templates/chinese.tex");
