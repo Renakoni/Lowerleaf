@@ -6,6 +6,8 @@ use std::{fs, io::Write, path::PathBuf};
 #[serde(default)]
 pub struct Preferences {
     pub sidebar: bool,
+    pub outline_height: f32,
+    pub outline_collapsed: bool,
     pub numbers: bool,
     pub font_size: f32,
     pub zoom: f32,
@@ -14,6 +16,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             sidebar: false,
+            outline_height: 200.,
+            outline_collapsed: false,
             numbers: true,
             font_size: 14.,
             zoom: 1.,

@@ -154,16 +154,51 @@ impl Edition {
     }
 
     pub fn forward(&self, file: &Path, line: usize) -> Result<(usize, [f32; 4])> {
+        self.forward_candidates(file, line)?
+            .into_iter()
+            .next()
+            .context("此行没有可定位的排版结果")
+    }
+
+    pub fn forward_heading(
+        &self,
+        file: &Path,
+        line: usize,
+        title: &str,
+    ) -> Result<(usize, [f32; 4])> {
+        let candidates = self.forward_candidates(file, line)?;
+        let needle = title.split_whitespace().collect::<String>();
+        // A page break on the heading line can give both the old footer and the new title.
+        for &(page, [left, top, right, bottom]) in &candidates {
+            let words: Vec<_> = self.pages[page]
+                .words
+                .iter()
+                .filter(|w| {
+                    let [x, y, r, b] = w.bounds;
+                    x <= right + 1. && r >= left - 1. && y <= bottom + 1. && b >= top - 1.
+                })
+                .cloned()
+                .collect();
+            if let Some((_, bounds)) = mapping::paragraph_words(&words, &needle) {
+                return Ok((page, bounds));
+            }
+        }
+        candidates
+            .into_iter()
+            .next()
+            .context("此行没有可定位的排版结果")
+    }
+
+    fn forward_candidates(&self, file: &Path, line: usize) -> Result<Vec<(usize, [f32; 4])>> {
         let alias = self
             .sync
             .aliases
             .values()
             .find_map(|(k, p)| (p == file).then_some(k))
             .context("当前文件没有参与排版")?;
-        self.forward_boxes(line, alias)?
-            .into_iter()
-            .find(|(p, _)| *p < self.pages.len())
-            .context("此行没有可定位的排版结果")
+        let mut candidates = self.forward_boxes(line, alias)?;
+        candidates.retain(|(page, _)| *page < self.pages.len());
+        Ok(candidates)
     }
     pub(super) fn forward_boxes(&self, line: usize, alias: &str) -> Result<Vec<(usize, [f32; 4])>> {
         let out = command("synctex")

@@ -1,5 +1,6 @@
 mod dialogs;
 mod index;
+mod outline;
 
 use crate::{
     app::{editing::View, versions::Versions},
@@ -7,9 +8,10 @@ use crate::{
     project::{self, Inputs},
     tex::tex_group,
 };
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, RichText};
-use index::{Heading, Reference, outline, references};
+use index::{Reference, outline, references};
+use outline::Outline;
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -174,7 +176,8 @@ pub struct Navigator {
     refs: Vec<Reference>,
     snapshot: Option<Arc<Inputs>>,
     tree: Folder,
-    headings: Vec<Heading>,
+    outline: Outline,
+    outline_jump: Option<(egui::Id, View, usize)>,
     active: PathBuf,
     last_text: String,
 }
@@ -351,15 +354,16 @@ impl Navigator {
         if changed || self.active != e.file || self.last_text != e.draft {
             self.active = e.file.clone();
             self.last_text.clone_from(&e.draft);
-            self.headings.clear();
+            let mut headings = Vec::new();
             outline(
                 &e.main,
                 &inputs.texts,
                 &e.file,
                 &e.draft,
                 &mut HashSet::new(),
-                &mut self.headings,
+                &mut headings,
             );
+            self.outline.replace(headings, &e.root, &e.main);
             self.refs.clear();
             for (p, s) in &inputs.texts {
                 if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bib")) {
@@ -377,6 +381,7 @@ impl Navigator {
         file: &Path,
         range: Option<std::ops::Range<usize>>,
     ) -> Result<()> {
+        self.outline_jump = None;
         if e.inputs
             .as_ref()
             .is_some_and(|i| i.texts.contains_key(file))
@@ -427,6 +432,7 @@ impl Navigator {
         e: &mut Editor,
         view: &mut View,
         versions: &mut Versions,
+        prefs: &mut super::preferences::Preferences,
     ) -> Result<()> {
         self.update(e);
         match self.tab {
@@ -540,12 +546,11 @@ impl Navigator {
                     });
                 });
                 let mut open = None;
-                let h = ui.available_height();
+                let (mut files, outline) = self.outline.panes(ui, prefs)?;
                 egui::ScrollArea::vertical()
-                    .id_salt("files")
-                    .max_height((h * 0.55).max(65.))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
+                    .id_salt(("files", &e.root))
+                    .auto_shrink([false, false])
+                    .show(&mut files, |ui| {
                         if self.snapshot.is_none() {
                             ui.label(e.main.display().to_string());
                         } else {
@@ -555,37 +560,64 @@ impl Navigator {
                 if let Some(p) = open {
                     self.open(ui.ctx(), e, view, &p, None)?;
                 }
-                ui.separator();
-                ui.label(RichText::new("文档大纲").strong());
-                let mut dest = None;
-                let level = self.headings.iter().map(|h| h.level).min().unwrap_or(2);
-                egui::ScrollArea::vertical()
-                    .id_salt("outline")
-                    .show(ui, |ui| {
-                        for h in &self.headings {
-                            ui.horizontal(|ui| {
-                                ui.add_space((h.level - level) as f32 * 11.);
-                                if ui
-                                    .add(egui::Button::new(&h.title).frame(false).truncate())
-                                    .on_hover_text(format!("{}  ·  {}", h.file.display(), h.title))
-                                    .clicked()
-                                {
-                                    dest = Some(h.clone());
-                                }
-                            });
-                        }
-                        if self.headings.is_empty() {
-                            ui.small("尚无章节标题");
-                        }
-                    });
-                if let Some(h) = dest {
-                    self.open(ui.ctx(), e, view, &h.file, None)?;
-                    if e.draft.get(h.at..).is_some_and(|s| s.starts_with('\\')) {
+                if let Some(mut body) = outline
+                    && let Some((id, file)) = self.outline.rows(&mut body, &e.root)
+                {
+                    ensure!(
+                        !e.composing && !e.inline.as_ref().is_some_and(|edit| edit.composing),
+                        "请先完成当前输入"
+                    );
+                    e.flush()?;
+                    e.block = None;
+                    e.switch(file)?;
+                    self.update(e);
+                    let h = self.outline.heading(id).context("章节已更新，请重新选择")?;
+                    e.paper_cursor = *view == View::Proof;
+                    if *view != View::Proof {
                         e.jump = Some(h.at..h.at);
                     }
+                    self.outline.select(id);
+                    self.outline_jump =
+                        (*view != View::Source).then_some((id, *view, e.reading_page));
                 }
             }
         }
         Ok(())
+    }
+
+    pub fn follow_outline(&mut self, e: &mut Editor, view: View) -> Result<()> {
+        let Some((id, requested_view, page)) = self.outline_jump else {
+            return Ok(());
+        };
+        if view != requested_view
+            || self.tab != Tab::Files
+            || e.reading_page != page
+            || e.dirty()
+            || e.conflict
+        {
+            self.outline_jump = None;
+            return Ok(());
+        }
+        if e.pending && e.error.is_none() {
+            return Ok(());
+        }
+        self.outline_jump = None;
+        self.update(e);
+        let h = self.outline.heading(id).context("章节已更新，请重新选择")?;
+        if h.file != e.file {
+            return Ok(());
+        }
+        let doc = e
+            .edition
+            .as_ref()
+            .filter(|_| e.error.is_none())
+            .context("当前稿件尚未成功排版，无法定位章节")?;
+        ensure!(
+            doc.inputs.texts.get(&h.file) == Some(&e.draft) && *doc.inputs == e.current_inputs()?,
+            "工程已更新，请在排版完成后重新选择章节"
+        );
+        let line = e.draft[..h.at].bytes().filter(|b| *b == b'\n').count() + 1;
+        let (page, bounds) = doc.forward_heading(&h.file, line, &h.title)?;
+        e.reveal_page(page, Some(bounds))
     }
 }

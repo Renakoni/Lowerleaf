@@ -253,10 +253,19 @@ impl App {
                     .frame(egui::Frame::new().fill(PANEL).inner_margin(9))
                     .show(ctx, |ui| {
                         ui.set_width(ui.available_width());
-                        if let Err(err) = self.nav.pane(ui, e, &mut self.view, &mut self.versions) {
+                        if let Err(err) = self.nav.pane(
+                            ui,
+                            e,
+                            &mut self.view,
+                            &mut self.versions,
+                            &mut self.prefs,
+                        ) {
                             self.message = Some(err.to_string());
                         }
                     });
+            }
+            if let Err(err) = self.nav.follow_outline(e, self.view) {
+                self.message = Some(err.to_string());
             }
             if self.view != View::Proof {
                 self.blank_start = false;

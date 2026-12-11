@@ -4,7 +4,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone)]
 pub(super) struct Heading {
     pub(super) file: PathBuf,
     pub(super) level: usize,
