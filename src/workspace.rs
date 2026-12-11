@@ -78,6 +78,7 @@ struct Item(&'static str, Command, Option<(Modifiers, Key)>);
 const CTRL: Modifiers = Modifiers::COMMAND;
 const SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 const LINE: Item = Item("", Command::Separator, None);
+const FILE_MENU_PADDING: egui::Vec2 = egui::vec2(5., 2.);
 const FILE: &[Item] = &[
     Item("新建文稿", Command::New, Some((CTRL, Key::N))),
     Item("从模板新建…", Command::Gallery, Some((SHIFT, Key::N))),
@@ -1207,6 +1208,10 @@ impl App {
         self.form.is_some()
     }
     fn menu_items(&self, ui: &mut egui::Ui, name: &str, items: &[Item]) -> Option<Command> {
+        let file_menu = name == "文件";
+        if file_menu {
+            ui.spacing_mut().button_padding = FILE_MENU_PADDING;
+        }
         if name == "插入"
             && let Some(e) = &self.editor
         {
@@ -1229,7 +1234,7 @@ impl App {
                 Command::Submenu(children) => {
                     let menu = ui.menu_button(item.0, |ui| {
                         ui.set_min_width(210.);
-                        self.menu_items(ui, item.0, children)
+                        self.menu_items(ui, name, children)
                     });
                     if let Some(cmd) = menu.inner.flatten() {
                         ui.close_menu();
@@ -1239,10 +1244,11 @@ impl App {
                 }
                 Command::Recent => {
                     let menu = ui.menu_button(item.0, |ui| {
+                        ui.spacing_mut().button_padding = FILE_MENU_PADDING;
                         ui.set_min_width(230.);
                         ui.set_max_width(430.);
                         if self.recent.is_empty() {
-                            ui.weak("暂无最近打开记录");
+                            ui.add_enabled(false, egui::Button::new("暂无最近打开记录"));
                             return None;
                         }
                         for (i, path) in self.recent.iter().enumerate() {
@@ -1256,7 +1262,7 @@ impl App {
                                 .unwrap_or_default();
                             let label = format!("{name}   ·   {}", parent.to_string_lossy());
                             if ui
-                                .add(egui::Button::new(label).truncate().frame(false))
+                                .add(egui::Button::new(label).truncate())
                                 .on_hover_text(crate::project::display_path(path))
                                 .clicked()
                             {
@@ -1314,7 +1320,7 @@ impl App {
                 }
                 _ => item.0,
             };
-            let mut btn = egui::Button::new(label).frame(false).selected(
+            let mut btn = egui::Button::new(label).frame(file_menu).selected(
                 matches!(item.1,Command::View(v) if v==self.view)
                     || matches!(item.1, Command::ToggleReview)
                         && self.editor.as_ref().is_some_and(|e| e.reviewing)
