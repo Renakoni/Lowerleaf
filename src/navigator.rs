@@ -367,6 +367,12 @@ impl Navigator {
     pub fn history(&mut self) {
         self.tab = Tab::History;
     }
+    pub fn import_notes(&mut self, e: &mut Editor, root: &Path) -> Result<usize> {
+        self.reviews.import(e, root)
+    }
+    pub fn capture_note(&mut self, e: &mut Editor, range: std::ops::Range<usize>) -> Result<()> {
+        self.reviews.capture(e, range)
+    }
     pub fn review(&mut self) {
         self.tab = Tab::Review;
     }
@@ -778,6 +784,9 @@ impl Navigator {
                     next.untitled = e.untitled.take();
                     if let Some(d) = &mut next.untitled {
                         d.entry = entry;
+                    }
+                    if e.reviewing {
+                        next.set_review(true)?;
                     }
                     *e = next;
                     *self = Self::default();

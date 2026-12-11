@@ -520,7 +520,7 @@ pub fn pane(ui: &mut Ui, e: &mut Editor, range: Range<usize>, focus: bool, forma
     let width = available.x.clamp(100., 880.);
     let inset = (width * 0.105).clamp(22., 82.) as i8;
     egui::ScrollArea::vertical()
-        .id_salt(("writing-scroll", &e.root, &e.file))
+        .id_salt(("writing-scroll", &e.root, &e.file, e.edit_epoch))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.add_space(16.);
@@ -534,7 +534,7 @@ pub fn pane(ui: &mut Ui, e: &mut Editor, range: Range<usize>, focus: bool, forma
                     .show(ui, |ui| {
                         ui.set_width((width - 2. * inset as f32 - 2.).max(32.));
                         ui.set_min_height((available.y - 114.).max(240.));
-                        let id = Id::new(("writing", &e.root, &e.file));
+                        let id = Id::new(("writing", &e.root, &e.file, e.edit_epoch));
                         ui.spacing_mut().interact_size = vec2(16., 22.);
                         edit_block(
                             ui,

@@ -299,14 +299,14 @@ impl Versions {
                 e.flush()?;
                 let spec = format!("{}:{}", hash, e.file.to_string_lossy().replace('\\', "/"));
                 ensure!(
-                    &e.base == before && fs::read(e.root.join(&e.file))? == before.as_bytes(),
+                    &e.base == before && e.current_text(&e.file)? == *before,
                     "文件已更新，请重新查看差异"
                 );
                 let mut old = git(&e.root, &["show".as_ref(), spec.as_ref()])?;
                 if before.contains("\r\n") && !before.replace("\r\n", "").contains('\n') {
                     old = old.replace("\r\n", "\n").replace('\n', "\r\n");
                 }
-                crate::project::save(&e.root.join(&e.file), &e.base, &old)?;
+                e.write_text(&e.file.clone(), before, &old)?;
                 e.reload()?;
                 self.note = "已恢复到所选版本".into();
             }
@@ -382,26 +382,43 @@ impl Versions {
         if ui
             .add_enabled(
                 !self.message.trim().is_empty() && !e.conflict,
-                egui::Button::new("提交当前文件"),
+                egui::Button::new(if e.reviewing {
+                    "提交当前文件和审阅意见"
+                } else {
+                    "提交当前文件"
+                }),
             )
             .clicked()
         {
             e.flush()?;
             let msg = self.message.trim().to_owned();
-            let (r, f) = (root.clone(), file.clone());
+            let mut paths = vec![file.clone()];
+            if e.reviewing {
+                paths.extend(
+                    [
+                        crate::revisions::FILE,
+                        ".lowerleaf/reviews.json",
+                        ".lowerleaf/project-id",
+                    ]
+                    .iter()
+                    .map(PathBuf::from)
+                    .filter(|p| root.join(p).is_file()),
+                );
+            }
+            let r = root.clone();
             self.spawn(&ctx, move || {
-                git(&r, &["add".as_ref(), "--".as_ref(), f.as_os_str()])?;
-                git(
-                    &r,
-                    &[
-                        "commit".as_ref(),
-                        "--only".as_ref(),
-                        "-m".as_ref(),
-                        msg.as_ref(),
-                        "--".as_ref(),
-                        f.as_os_str(),
-                    ],
-                )?;
+                let mut add = vec!["add".as_ref(), "--".as_ref()];
+                add.extend(paths.iter().map(|p| p.as_os_str()));
+                git(&r, &add)?;
+                let mut commit = vec![
+                    "commit".as_ref(),
+                    "--only".as_ref(),
+                    "-m".as_ref(),
+                    msg.as_ref(),
+                    "--".as_ref(),
+                ];
+                commit.extend(paths.iter().map(|p| p.as_os_str()));
+                git(&r, &commit)?;
                 Ok(Reply::Changed)
             });
         }

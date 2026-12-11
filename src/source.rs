@@ -194,7 +194,17 @@ pub fn pane(
                     if changed {
                         e.edited(true);
                     }
-                    if !prefs.numbers {
+                    let marks = e
+                        .edition
+                        .as_ref()
+                        .filter(|doc| {
+                            e.reviewing
+                                && !e.pending
+                                && doc.inputs.texts.get(&e.file) == Some(&e.draft)
+                        })
+                        .map(|doc| doc.review_marks.as_slice())
+                        .unwrap_or_default();
+                    if !prefs.numbers && marks.is_empty() {
                         return;
                     }
                     let mut number = 1;
@@ -205,13 +215,40 @@ pub fn pane(
                             && y >= ui.clip_rect().top() - 12.
                             && y <= ui.clip_rect().bottom() + 12.
                         {
-                            ui.painter().text(
-                                egui::pos2(left + gutter - 2., y),
-                                egui::Align2::RIGHT_CENTER,
-                                number.to_string(),
-                                FontId::monospace(12.),
-                                Color32::from_rgb(139, 153, 170),
-                            );
+                            if let Some(mark) =
+                                marks.iter().find(|m| m.file == e.file && m.line == number)
+                            {
+                                let rect = egui::Rect::from_center_size(
+                                    egui::pos2(left + 1., y),
+                                    egui::vec2(3., 14.),
+                                );
+                                ui.painter().rect_filled(
+                                    rect,
+                                    1.,
+                                    Color32::from_rgb(117, 202, 165),
+                                );
+                                if ui
+                                    .interact(
+                                        rect.expand(3.),
+                                        ui.id().with(&mark.id),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_text("查看段落建议")
+                                    .clicked()
+                                {
+                                    e.selected_change = Some(mark.id.clone());
+                                    e.show_review_pane = true;
+                                }
+                            }
+                            if prefs.numbers {
+                                ui.painter().text(
+                                    egui::pos2(left + gutter - 2., y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    number.to_string(),
+                                    FontId::monospace(12.),
+                                    Color32::from_rgb(139, 153, 170),
+                                );
+                            }
                         }
                         start = row.ends_with_newline;
                         if start {

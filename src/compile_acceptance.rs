@@ -33,6 +33,132 @@ fn until(editor: &mut Editor, ctx: &Gui, mut done: impl FnMut(&Editor) -> bool) 
 fn ready(e: &Editor) -> bool {
     !e.pending && e.raster_ready && e.error.is_none() && e.edition.is_some()
 }
+
+#[test]
+fn review_source_and_proof_share_one_reopenable_paragraph() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let main = root.join("main.tex");
+    let file = Path::new("讨论.tex");
+    fs::write(
+        &main,
+        "\\documentclass[fontset=fandol]{ctexart}\n\\begin{document}\n\\input{讨论}\n\\end{document}\n",
+    )?;
+    let original =
+        "混合正文。\r\nThe amber sample was stable.\r\n\r\nControl readings matched.\r\n\r\n";
+    fs::write(root.join(file), original)?;
+    let outputs = tempfile::tempdir()?;
+    let student = outputs.path().join("student");
+    crate::draft::export_project(&root, Path::new("main.tex"), &student, false)?;
+    let ctx = Gui::default();
+    let mut e = Editor::open(&main, &ctx)?;
+    e.set_review(true)?;
+    e.switch(file)?;
+    e.draft = original
+        .replace("amber", "violet")
+        .replace("matched", "differed");
+    e.edited(true);
+    until(&mut e, &ctx, ready)?;
+    assert_eq!(e.revisions.pending.len(), 2);
+    let first = e
+        .revisions
+        .pending
+        .iter()
+        .find(|c| c.new.contains("violet"))
+        .unwrap()
+        .id
+        .clone();
+    let doc = e.edition.clone().unwrap();
+    let word = doc.pages[0]
+        .words
+        .iter()
+        .position(|w| w.text == "violet")
+        .context("missing proposed word")?;
+    assert!(e.select(word, 0.4)?);
+    let edit = e.inline.as_mut().unwrap();
+    edit.text = edit.text.replace("violet", "indigo");
+    e.inline_changed();
+    e.apply()?;
+    assert_eq!(
+        e.revisions
+            .pending
+            .iter()
+            .find(|c| c.new.contains("indigo"))
+            .unwrap()
+            .id,
+        first
+    );
+    assert_eq!(fs::read_to_string(root.join(file))?, original);
+    drop(e);
+    let zip = outputs.path().join("returned.zip");
+    crate::draft::export_project(&root, Path::new("main.tex"), &zip, true)?;
+    let returned = crate::draft::Draft::from_archive(&zip)?.unwrap();
+    assert_eq!(
+        crate::revisions::Revisions::load(&returned.root)?
+            .pending
+            .len(),
+        2
+    );
+    let later = format!("% 学生后来补写\r\n{original}");
+    fs::write(student.join(file), &later)?;
+    let mut app = crate::workspace::App::start(&ctx, Some(student.join("main.tex")));
+    app.import_review(&zip)?;
+    app.import_review(&zip)?;
+    let student_editor = app.editor.as_mut().unwrap();
+    assert!(student_editor.reviewing);
+    assert_eq!(student_editor.revisions.pending.len(), 2);
+    assert_eq!(fs::read_to_string(student.join(file))?, later);
+    let keep = student_editor
+        .revisions
+        .pending
+        .iter()
+        .find(|c| c.id == first)
+        .unwrap()
+        .clone();
+    student_editor.decide(&keep, true)?;
+    assert_eq!(
+        fs::read_to_string(student.join(file))?,
+        later.replace("amber", "indigo")
+    );
+    drop(app);
+    let mut e = Editor::open(&main, &ctx)?;
+    e.set_review(true)?;
+    e.switch(file)?;
+    until(&mut e, &ctx, ready)?;
+    assert_eq!(e.edition.as_ref().unwrap().review_marks.len(), 2);
+    let clean = outputs.path().join("accepted.pdf");
+    Editor::export_accepted(&root, Path::new("main.tex"), &clean)?;
+    let words = |p: &Path| -> Result<String> {
+        Ok(String::from_utf8(
+            typeset::command("pdftotext")
+                .arg(p)
+                .arg("-")
+                .output()?
+                .stdout,
+        )?)
+    };
+    assert!(words(&clean)?.contains("amber"));
+    let reject = e
+        .revisions
+        .pending
+        .iter()
+        .find(|c| c.id != first)
+        .unwrap()
+        .clone();
+    e.decide(&reject, false)?;
+    let accept = e.revisions.pending[0].clone();
+    e.decide(&accept, true)?;
+    e.set_review(false)?;
+    until(&mut e, &ctx, ready)?;
+    assert_eq!(
+        fs::read_to_string(root.join(file))?,
+        original.replace("amber", "indigo")
+    );
+    e.export(&clean)?;
+    let text = words(&clean)?;
+    assert!(text.contains("indigo") && text.contains("matched"));
+    Ok(())
+}
 fn native(root: &Path) -> Result<f64> {
     let start = Instant::now();
     let out = typeset::command("latexmk")

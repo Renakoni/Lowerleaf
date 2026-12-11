@@ -45,11 +45,11 @@ impl Kind {
 }
 pub fn widget_id(e: &Editor, blank: bool) -> egui::Id {
     if blank {
-        egui::Id::new(("writing", &e.root, &e.file))
+        egui::Id::new(("writing", &e.root, &e.file, e.edit_epoch))
     } else if let Some(b) = &e.block {
-        egui::Id::new(("proof-block", &e.root, &e.file, b.range.start))
+        egui::Id::new(("proof-block", &e.root, &e.file, e.edit_epoch, b.range.start))
     } else if e.inline.is_some() {
-        egui::Id::new(("paper-edit", &e.root, &e.file, e.page))
+        egui::Id::new(("paper-edit", &e.root, &e.file, e.edit_epoch, e.page))
     } else {
         editing_id(e, View::Source)
     }
@@ -290,7 +290,7 @@ impl Target {
                 && e.file == self.file
                 && e.draft == self.source
                 && !e.conflict
-                && fs::read(e.root.join(&e.file))? == e.base.as_bytes(),
+                && e.current_text(&e.file)? == e.base,
             "原文已更新，请关闭窗口并重新选择插入位置"
         );
         Ok(())
@@ -683,8 +683,7 @@ impl Form {
         });
         if add_package && let Some(p) = package {
             self.target.valid(e)?;
-            let path = e.root.join(&e.main);
-            let old = fs::read_to_string(&path)?;
+            let old = e.current_text(&e.main)?;
             let src = if e.main == e.file {
                 ensure!(old == e.base, "主文件已变更");
                 &e.draft
@@ -706,7 +705,7 @@ impl Form {
             );
             let mut next = src.clone();
             next.insert_str(pos, &add);
-            project::save(&path, &old, &next)?;
+            e.write_text(&e.main.clone(), &old, &next)?;
             if e.file == e.main {
                 if pos <= self.target.range.start {
                     self.target.range.start += add.len();

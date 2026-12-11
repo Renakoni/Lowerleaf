@@ -43,6 +43,8 @@ enum Command {
     Convert,
     History,
     Review,
+    ToggleReview,
+    ImportReview,
     Count,
     Shortcuts,
     Guide,
@@ -78,6 +80,7 @@ const FILE: &[Item] = &[
     Item("另存为…", Command::SaveAs, Some((SHIFT, Key::S))),
     Item("创建工程副本…", Command::CopyProject, None),
     Item("导出源码 ZIP…", Command::Archive, None),
+    Item("从工程 ZIP 导入审阅意见…", Command::ImportReview, None),
     Item("导出 PDF…", Command::Export, None),
     Item("导出 Word、Markdown、HTML…", Command::Convert, None),
     Item("版本历史", Command::History, None),
@@ -158,7 +161,11 @@ const INSERT: &[Item] = &[
     Item("标签…", Command::Insert(Kind::Label), None),
     Item("交叉引用…", Command::Insert(Kind::Reference), None),
     Item("超链接…", Command::Insert(Kind::Link), Some((CTRL, Key::K))),
-    Item("批注", Command::Review, None),
+    Item(
+        "批注",
+        Command::Review,
+        Some((CTRL.plus(Modifiers::ALT), Key::M)),
+    ),
 ];
 const HELP: &[Item] = &[
     Item(
@@ -184,6 +191,7 @@ const VIEW: &[Item] = &[
         Command::View(View::Proof),
         Some((CTRL, Key::Num3)),
     ),
+    Item("审阅视图", Command::ToggleReview, Some((SHIFT, Key::E))),
     Item(
         "显示侧栏",
         Command::Sidebar,
@@ -223,6 +231,7 @@ pub struct App {
     info: Option<Info>,
     edit_key: Option<(egui::Id, Key)>,
     proof_history: Option<(PathBuf, String)>,
+    formal_export: Option<std::sync::mpsc::Receiver<Result<PathBuf>>>,
     next: Option<Next>,
     gallery: bool,
     closing: bool,
@@ -250,6 +259,7 @@ impl App {
             info: None,
             edit_key: None,
             proof_history: None,
+            formal_export: None,
             next: None,
             gallery: false,
             closing: false,
@@ -278,7 +288,7 @@ impl App {
             Next::Open(path)
         }
     }
-    fn install(&mut self, e: Editor, view: View) {
+    fn install(&mut self, mut e: Editor, view: View) {
         self.blank_start = view == View::Proof && e.untitled.as_ref().is_some_and(|d| d.blank);
         self.nav = Default::default();
         self.versions = Default::default();
@@ -288,13 +298,26 @@ impl App {
         self.info = None;
         self.proof_history = None;
         self.edit_key = None;
+        self.message = None;
+        if !e.reviewing && e.root.join(crate::revisions::FILE).is_file() {
+            let result = crate::revisions::Revisions::load(&e.root).and_then(|set| {
+                if !set.pending.is_empty() {
+                    e.set_review(true)?;
+                }
+                Ok(())
+            });
+            self.record(result);
+        }
+        if e.reviewing {
+            self.nav.review();
+            self.prefs.sidebar = true;
+        }
         self.editor = Some(e);
         self.view = view;
         self.focus = true;
         self.zoom = self.prefs.zoom;
         self.details = false;
         self.format = None;
-        self.message = None;
     }
     fn perform(&mut self, action: Next, ctx: &Gui) -> Result<()> {
         match action {
@@ -346,6 +369,9 @@ impl App {
             e.flush()?;
             return Ok(true);
         }
+        if e.reviewing {
+            e.flush()?;
+        }
         let is_project = e.untitled.as_ref().and_then(|d| d.project_name.as_deref());
         let picker = rfd::FileDialog::new();
         let target = if let Some(name) = is_project {
@@ -385,9 +411,9 @@ impl App {
             && (self.blank_start || e.block.is_some());
         let id = if resume_blank {
             if let Some(b) = &e.block {
-                egui::Id::new(("proof-block", &e.root, &e.file, b.range.start))
+                egui::Id::new(("proof-block", &e.root, &e.file, e.edit_epoch, b.range.start))
             } else {
-                egui::Id::new(("writing", &e.root, &e.file))
+                egui::Id::new(("writing", &e.root, &e.file, e.edit_epoch))
             }
         } else {
             editing_id(e, self.view)
@@ -420,10 +446,13 @@ impl App {
                     .is_none_or(|p| !p.starts_with(&d.root))),
                 "请选择工作区以外的保存位置"
             );
-            let text = e
-                .inline
-                .as_ref()
-                .map_or_else(|| e.draft.clone(), |edit| edit.draft_source());
+            let text = if e.reviewing {
+                std::fs::read_to_string(e.root.join(&e.file))?
+            } else {
+                e.inline
+                    .as_ref()
+                    .map_or_else(|| e.draft.clone(), |edit| edit.draft_source())
+            };
             draft::write_source(&target, &text)?;
             if e.untitled.is_none() && e.file != e.main {
                 e.status = format!("已另存为 {}", target.display());
@@ -431,6 +460,9 @@ impl App {
             }
             Editor::open(&target, ctx)?
         };
+        if e.reviewing {
+            next.set_review(true)?;
+        }
         next.status = "已保存".into();
         let view = self.view;
         self.install(next, view);
@@ -439,13 +471,34 @@ impl App {
             state.store(
                 ctx,
                 if resume_blank {
-                    egui::Id::new(("writing", &e.root, &e.file))
+                    egui::Id::new(("writing", &e.root, &e.file, e.edit_epoch))
                 } else {
                     editing_id(e, view)
                 },
             );
         }
         Ok(true)
+    }
+    pub(crate) fn import_review(&mut self, zip: &std::path::Path) -> Result<()> {
+        let Some(package) = Draft::from_archive(zip)? else {
+            return Ok(());
+        };
+        let e = self.editor.as_mut().context("请先打开接收意见的工程")?;
+        e.flush()?;
+        ensure!(
+            package.root.join(".lowerleaf/project-id").is_file()
+                && e.root.join(".lowerleaf/project-id").is_file()
+                && draft::project_id(&e.root)? == draft::project_id(&package.root)?,
+            "工程标识不同。请选择从当前工程导出的审阅 ZIP"
+        );
+        let other = crate::revisions::Revisions::load(&package.root)?;
+        let changes = crate::revisions::Revisions::import(&e.root, &other)?;
+        let notes = self.nav.import_notes(e, &package.root)?;
+        e.set_review(true)?;
+        self.nav.review();
+        self.prefs.sidebar = true;
+        self.message = Some(format!("已导入 {changes} 条段落建议、{notes} 条批注"));
+        Ok(())
     }
     fn enabled(&self, cmd: Command) -> bool {
         let Some(e) = &self.editor else {
@@ -502,7 +555,11 @@ impl App {
                             .as_ref()
                             .is_some_and(|(f, s)| f == &e.file && s == &e.draft)
             }
+            Command::ToggleReview => {
+                !e.composing && !e.conflict && e.inline.as_ref().is_none_or(|i| !i.composing)
+            }
             Command::Count => e.edition.is_some() && !e.pending && !e.dirty() && e.error.is_none(),
+            Command::Export if e.reviewing => self.formal_export.is_none(),
             Command::Export => {
                 e.edition.is_some()
                     && !e.pending
@@ -555,17 +612,33 @@ impl App {
                 self.prefs.sidebar = true;
                 self.nav.history();
             }
+            Command::ImportReview => {
+                let Some(zip) = rfd::FileDialog::new()
+                    .set_title("选择导师返回的 Lowerleaf 工程 ZIP")
+                    .add_filter("工程 ZIP", &["zip"])
+                    .pick_file()
+                else {
+                    return Ok(());
+                };
+                self.import_review(&zip)?;
+            }
+            Command::ToggleReview => {
+                let e = self.editor.as_mut().unwrap();
+                e.set_review(!e.reviewing)?;
+                if e.reviewing {
+                    self.prefs.sidebar = true;
+                    self.nav.review();
+                } else {
+                    self.nav.files();
+                }
+                self.proof_history = None;
+                self.focus = true;
+            }
             Command::Review => {
                 let e = self.editor.as_mut().unwrap();
                 let t = Target::capture(ctx, e, self.view, self.blank_start)?;
-                e.flush()?;
-                e.block = None;
-                e.paper_cursor = false;
-                e.jump = Some(t.range);
-                if self.view == View::Proof {
-                    self.view = View::Split;
-                }
-                self.blank_start = false;
+                self.nav.capture_note(e, t.range)?;
+                self.focus = false;
                 self.prefs.sidebar = true;
                 self.nav.review();
             }
@@ -652,8 +725,7 @@ impl App {
                     .cloned()
                     {
                         ensure!(
-                            !e.conflict
-                                && std::fs::read(e.root.join(&e.file))? == e.base.as_bytes(),
+                            !e.conflict && e.current_text(&e.file)? == e.base,
                             "文件已在外部更新"
                         );
                         e.draft = if e.base.contains("\r\n") {
@@ -684,7 +756,7 @@ impl App {
                     + 1;
                 let doc = e.edition.as_ref().context("正在等待排版")?;
                 ensure!(
-                    crate::project::Inputs::read(&e.root, &e.main)? == *doc.inputs
+                    e.current_inputs()? == *doc.inputs
                         && doc.inputs.texts.get(&e.file) == Some(&e.draft),
                     "工程已更新，请等待当前排版"
                 );
@@ -722,13 +794,32 @@ impl App {
                     .add_filter("PDF", &["pdf"])
                     .save_file()
                 {
-                    e.export(&p)?;
-                    e.status = format!("已导出 {}", p.display());
+                    if e.reviewing {
+                        let root = e.root.clone();
+                        let main = e.main.clone();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.formal_export = Some(rx);
+                        std::thread::spawn(move || {
+                            let result = Editor::export_accepted(&root, &main, &p).map(|()| p);
+                            let _ = tx.send(result);
+                        });
+                        e.status = "正在导出已接受稿 PDF".into();
+                    } else {
+                        e.export(&p)?;
+                        e.status = format!("已导出 {}", p.display());
+                    }
                 }
             }
             Command::View(view) => {
-                self.editor.as_mut().unwrap().apply()?;
-                self.editor.as_mut().unwrap().block = None;
+                let e = self.editor.as_mut().unwrap();
+                let cursor = (view != View::Proof && (e.inline.is_some() || e.block.is_some()))
+                    .then(|| Target::capture(ctx, e, self.view, self.blank_start).ok())
+                    .flatten();
+                e.apply()?;
+                if let Some(target) = cursor {
+                    e.jump = Some(target.range);
+                }
+                e.block = None;
                 if self.view != view {
                     self.blank_start = false;
                 }
@@ -765,6 +856,22 @@ impl App {
         Ok(())
     }
     pub fn begin(&mut self, ctx: &Gui) {
+        if let Some(task) = &self.formal_export {
+            match task.try_recv() {
+                Ok(result) => {
+                    self.message = Some(match result {
+                        Ok(path) => format!("已导出已接受稿 PDF · {}", path.display()),
+                        Err(err) => format!("{err:#}"),
+                    });
+                    self.formal_export = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.message = Some("PDF 导出中断".into());
+                    self.formal_export = None;
+                }
+                _ => {}
+            }
+        }
         if let Some(path) = self.editor.as_mut().and_then(|e| self.versions.poll(e)) {
             let r = self.request(Next::Folder(path), ctx);
             self.record(r);
@@ -928,7 +1035,7 @@ impl App {
                     | Command::Insert(Kind::Figure | Kind::Citation)
                     | Command::Text(Key::A)
                     | Command::Format(Format::List)
-                    | Command::Sidebar
+                    | Command::ToggleReview
                     | Command::Save
                     | Command::Close
                     | Command::Compile
@@ -937,13 +1044,26 @@ impl App {
                 ui.separator();
             }
             let label = match item.1 {
+                Command::SaveAs
+                    if self
+                        .editor
+                        .as_ref()
+                        .is_some_and(|e| e.reviewing && e.untitled.is_none()) =>
+                {
+                    "已接受的源文件另存为…"
+                }
                 Command::SaveAs if self.editor.as_ref().is_some_and(|e| e.untitled.is_none()) => {
                     "当前源文件另存为…"
+                }
+                Command::Export if self.editor.as_ref().is_some_and(|e| e.reviewing) => {
+                    "导出已接受稿 PDF…"
                 }
                 _ => item.0,
             };
             let mut btn = egui::Button::new(label).frame(false).selected(
                 matches!(item.1,Command::View(v) if v==self.view)
+                    || matches!(item.1, Command::ToggleReview)
+                        && self.editor.as_ref().is_some_and(|e| e.reviewing)
                     || matches!(item.1, Command::Sidebar) && self.prefs.sidebar,
             );
             if let Some((mods, key)) = item.2.or(match item.1 {
@@ -1274,5 +1394,5 @@ fn dialog(ctx: &Gui, id: &'static str) -> egui::Modal {
     )
 }
 pub fn editing_id(e: &Editor, _view: View) -> egui::Id {
-    egui::Id::new(("source", &e.root, &e.file))
+    egui::Id::new(("source", &e.root, &e.file, e.edit_epoch))
 }

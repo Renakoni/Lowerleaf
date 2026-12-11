@@ -2,6 +2,7 @@ use crate::{
     draft::{Draft, Template},
     live, mapping, project,
     project::Inputs,
+    revisions::{Change, Revisions},
     typeset::{Edition, Event, Hit, Worker},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -194,6 +195,11 @@ struct NextCaret {
 }
 
 pub struct Editor {
+    pub reviewing: bool,
+    pub revisions: Revisions,
+    pub edit_epoch: u64,
+    pub selected_change: Option<String>,
+    pub show_review_pane: bool,
     pub root: PathBuf,
     pub main: PathBuf,
     pub file: PathBuf,
@@ -325,6 +331,11 @@ impl Editor {
             }
         });
         Ok(Self {
+            reviewing: false,
+            revisions: Revisions::default(),
+            edit_epoch: 0,
+            selected_change: None,
+            show_review_pane: false,
             root,
             main,
             file,
@@ -427,7 +438,7 @@ impl Editor {
             self.deferred = Some(doc);
             return;
         }
-        if !self.live_attempted && live::eligible(&doc.inputs, &self.main) {
+        if !self.reviewing && !self.live_attempted && live::eligible(&doc.inputs, &self.main) {
             self.live_attempted = true;
             self.live = live::Live::start(&self.root, &self.main, ctx.clone());
             if self.live.is_some() {
@@ -481,6 +492,87 @@ impl Editor {
         text.replace_range(old.start - range.start..old.end - range.start, &after[new]);
         (!text.contains(['\\', '{', '}', '\n', '\r', '$', '%'])).then_some((index..index + 1, text))
     }
+    pub fn current_text(&self, file: &Path) -> Result<String> {
+        let text = fs::read_to_string(self.root.join(file))?;
+        if self.reviewing {
+            Ok(Revisions::load(&self.root)?.project(file, text))
+        } else {
+            Ok(text)
+        }
+    }
+    pub fn current_inputs(&self) -> Result<Inputs> {
+        Revisions::inputs(&self.root, &self.main, self.reviewing)
+    }
+    pub fn write_text(&mut self, file: &Path, expected: &str, next: &str) -> Result<()> {
+        if self.reviewing {
+            self.revisions = Revisions::edit(&self.root, file, expected, next)?;
+            if let Some(d) = &mut self.untitled {
+                d.project_name.get_or_insert_with(|| "manuscript".into());
+                d.blank = false;
+            }
+            Ok(())
+        } else {
+            project::save(&self.root.join(file), expected, next)
+        }
+    }
+    pub fn set_review(&mut self, active: bool) -> Result<()> {
+        self.flush()?;
+        let set = if active {
+            Revisions::load(&self.root)?
+        } else {
+            Revisions::default()
+        };
+        let disk = fs::read_to_string(self.root.join(&self.file))?;
+        let text = set.project(&self.file, disk);
+        let keep_page = !self.pending
+            && self.error.is_none()
+            && self.raster_ready
+            && self.revisions.pending.is_empty()
+            && set.pending.is_empty()
+            && self.base == text;
+        self.reviewing = active;
+        self.revisions = set;
+        self.edit_epoch += 1;
+        self.selected_change = None;
+        self.jump = None;
+        self.next_caret = None;
+        self.deferred = None;
+        if !keep_page {
+            self.rendering = None;
+            self.inputs = None;
+            self.edition = None;
+            self.texture = None;
+            self.proof = None;
+            self.raster_gen += 1;
+            self.raster_ready = false;
+        }
+        self.block = None;
+        self.live = None;
+        self.live_attempted = false;
+        self.clear_preview();
+        self.base = text.clone();
+        self.draft = text;
+        self.error = None;
+        self.pending = !keep_page;
+        self.worker.set_review(active, !keep_page);
+        Ok(())
+    }
+    pub fn decide(&mut self, change: &Change, accept: bool) -> Result<()> {
+        self.flush()?;
+        self.revisions = Revisions::decide(&self.root, change, accept)?;
+        self.edit_epoch += 1;
+        self.selected_change = None;
+        self.next_caret = None;
+        self.jump = None;
+        self.reload()?;
+        self.status = if accept {
+            "已接受段落修改"
+        } else {
+            "已拒绝段落修改"
+        }
+        .into();
+        Ok(())
+    }
     pub fn save(&mut self) -> Result<()> {
         if !self.dirty() {
             if self.changed.take().is_some() && self.pending {
@@ -492,7 +584,11 @@ impl Editor {
         if self.base.contains("\r\n") && !self.base.replace("\r\n", "").contains('\n') {
             self.draft = self.draft.replace("\r\n", "\n").replace('\n', "\r\n");
         }
-        let result = project::save(&self.root.join(&self.file), &self.base, &self.draft);
+        let result = if self.reviewing {
+            self.write_text(&self.file.clone(), &self.base.clone(), &self.draft.clone())
+        } else {
+            project::save(&self.root.join(&self.file), &self.base, &self.draft)
+        };
         if let Err(err) = result {
             self.conflict = true;
             self.changed = None;
@@ -512,7 +608,7 @@ impl Editor {
         }
         ensure!(self.inline.is_none(), "请先提交或取消页面文字");
         self.save()?;
-        let text = fs::read_to_string(self.root.join(file))?;
+        let text = self.current_text(file)?;
         self.block = None;
         self.paper_cursor = false;
         self.clear_preview();
@@ -530,7 +626,7 @@ impl Editor {
         } else {
             self.file.clone()
         };
-        let text = fs::read_to_string(self.root.join(&file))?;
+        let text = self.current_text(&file)?;
         self.file = file;
         self.base = text.clone();
         self.draft = text;
@@ -560,7 +656,13 @@ impl Editor {
         });
         if self.disk_check.elapsed() >= Duration::from_millis(350) {
             self.disk_check = Instant::now();
-            if let Ok(text) = fs::read_to_string(self.root.join(&self.file))
+            if self.reviewing
+                && let Ok(set) = Revisions::load(&self.root)
+            {
+                self.revisions = set;
+            }
+            if let Ok(raw) = fs::read_to_string(self.root.join(&self.file))
+                && let text = self.revisions.project(&self.file, raw)
                 && text != self.base
             {
                 if self.dirty() || self.inline.is_some() || self.block.is_some() {
@@ -788,7 +890,7 @@ impl Editor {
             "正在等待与磁盘一致的排版"
         );
         ensure!(
-            Inputs::read(&self.root, &self.main)? == *doc.inputs,
+            self.current_inputs()? == *doc.inputs,
             "工程已在外部更新，请等待新版排版"
         );
         let Hit {
@@ -796,8 +898,7 @@ impl Editor {
         } = doc.hit(self.page, index)?;
         self.switch(&file)?;
         ensure!(
-            doc.inputs.texts[&file] == self.base
-                && fs::read(self.root.join(&file))? == self.base.as_bytes(),
+            doc.inputs.texts[&file] == self.base && self.current_text(&file)? == self.base,
             "源文件已变更，待页面更新后重新选择"
         );
         self.jump = range
@@ -850,7 +951,7 @@ impl Editor {
             return Ok(false);
         };
         let before = &doc.inputs.texts[&hit.file];
-        let source = fs::read_to_string(self.root.join(&hit.file))?;
+        let source = self.current_text(&hit.file)?;
         // Translate an unchanged prefix or suffix across the edit that just committed.
         // Recheck these bytes against the incoming PDF before restoring the cursor.
         let start = match (
@@ -909,7 +1010,7 @@ impl Editor {
     }
     pub fn cancel_inline(&mut self) -> Result<()> {
         ensure!(
-            !self.conflict && fs::read(self.root.join(&self.file))? == self.base.as_bytes(),
+            !self.conflict && self.current_text(&self.file)? == self.base,
             "磁盘内容已改变，已保留页面输入"
         );
         if let Some(edit) = &mut self.inline {
@@ -923,7 +1024,7 @@ impl Editor {
         let Some(edit) = self.inline.as_ref() else {
             return Ok(());
         };
-        if self.conflict || fs::read(self.root.join(&self.file))? != self.base.as_bytes() {
+        if self.conflict || self.current_text(&self.file)? != self.base {
             self.conflict = true;
             bail!("源码已改变。页面输入已保留，可复制后载入磁盘版本。");
         }
@@ -945,7 +1046,12 @@ impl Editor {
         }
         self.inline = None;
         self.send_live(&self.file.clone(), &self.draft.clone());
-        self.status = "页面修改已写回源文件".into();
+        self.status = if self.reviewing {
+            "页面修改已保存为建议"
+        } else {
+            "页面修改已写回源文件"
+        }
+        .into();
         Ok(())
     }
     pub fn refresh(&mut self) -> Result<()> {
@@ -974,6 +1080,28 @@ impl Editor {
             Inputs::read(&self.root, &self.main)? == *doc.inputs,
             "工程已改变，等待最新排版后再导出"
         );
+        Self::copy_pdf(doc, path)
+    }
+    pub fn export_accepted(root: &Path, main: &Path, path: &Path) -> Result<()> {
+        ensure!(
+            path.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("pdf")),
+            "请选择 .pdf 文件"
+        );
+        let inputs = Arc::new(Inputs::read(root, main)?);
+        let doc = crate::typeset::Compiler::new()?.compile(
+            root,
+            main,
+            inputs.clone(),
+            &AtomicBool::new(false),
+        )?;
+        ensure!(
+            Inputs::read(root, main)? == *inputs,
+            "正式稿在导出期间已更新，请重试"
+        );
+        Self::copy_pdf(&doc, path)
+    }
+    fn copy_pdf(doc: &Edition, path: &Path) -> Result<()> {
         let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("无输出目录")?)?;
         std::io::copy(&mut fs::File::open(&doc.pdf)?, &mut tmp)?;
         tmp.persist(path)?;

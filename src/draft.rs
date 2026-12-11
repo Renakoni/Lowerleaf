@@ -117,15 +117,49 @@ pub fn export_project(root: &Path, main: &Path, target: &Path, archive: bool) ->
         );
     }
     let entries = crate::project::Inputs::read(root, main)?;
-    let reviews = PathBuf::from(".lowerleaf/reviews.json");
-    let mut files: Vec<_> = entries.paths().cloned().collect();
-    if root.join(&reviews).is_file() {
-        ensure!(
-            root.join(&reviews).canonicalize()?.starts_with(root),
-            "批注位于工程外"
-        );
-        files.push(reviews);
+    let files: Vec<_> = entries.paths().cloned().collect();
+    let mut metadata = Vec::new();
+    for reviews in [
+        PathBuf::from(".lowerleaf/reviews.json"),
+        PathBuf::from(crate::revisions::FILE),
+    ] {
+        if root.join(&reviews).is_file() {
+            ensure!(
+                root.join(&reviews).canonicalize()?.starts_with(root),
+                "批注位于工程外"
+            );
+            let data = fs::read(root.join(&reviews))?;
+            metadata.push((reviews, Some(data)));
+        } else {
+            metadata.push((reviews, None));
+        }
     }
+    let unchanged = || -> Result<()> {
+        ensure!(
+            crate::project::Inputs::read(root, main)? == entries,
+            "工程在导出期间已更新，请重试"
+        );
+        for (file, data) in &metadata {
+            let now = match fs::read(root.join(file)) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(&now == data, "审阅意见在导出期间已更新，请重试");
+        }
+        Ok(())
+    };
+    let identity = match project_id(root) {
+        Ok(id) => id,
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            uuid::Uuid::new_v4().to_string()
+        }
+        Err(err) => return Err(err),
+    };
     let main_text = main.to_string_lossy().replace('\\', "/");
     let meta = ".lowerleaf/main";
     if archive {
@@ -138,11 +172,24 @@ pub fn export_project(root: &Path, main: &Path, target: &Path, archive: bool) ->
         }
         for p in files {
             zip.start_file(p.to_string_lossy().replace('\\', "/"), opts)?;
-            io::copy(&mut fs::File::open(root.join(p))?, &mut zip)?;
+            if let Some(text) = entries.texts.get(&p) {
+                zip.write_all(text.as_bytes())?;
+            } else {
+                io::copy(&mut fs::File::open(root.join(p))?, &mut zip)?;
+            }
         }
+        for (p, data) in &metadata {
+            if let Some(data) = data {
+                zip.start_file(p.to_string_lossy().replace('\\', "/"), opts)?;
+                zip.write_all(data)?;
+            }
+        }
+        zip.start_file(".lowerleaf/project-id", opts)?;
+        zip.write_all(identity.as_bytes())?;
         zip.start_file(meta, opts)?;
         zip.write_all(main_text.as_bytes())?;
         zip.finish()?;
+        unchanged()?;
         tmp.persist(target)?;
     } else {
         let stage = tempfile::tempdir_in(parent)?;
@@ -151,12 +198,44 @@ pub fn export_project(root: &Path, main: &Path, target: &Path, archive: bool) ->
         }
         fs::create_dir_all(stage.path().join(".lowerleaf"))?;
         for p in files {
-            fs::copy(root.join(&p), stage.path().join(p))?;
+            if let Some(text) = entries.texts.get(&p) {
+                fs::write(stage.path().join(p), text)?;
+            } else {
+                fs::copy(root.join(&p), stage.path().join(p))?;
+            }
         }
+        for (p, data) in &metadata {
+            if let Some(data) = data {
+                fs::write(stage.path().join(p), data)?;
+            }
+        }
+        fs::write(
+            stage.path().join(".lowerleaf/project-id"),
+            identity.as_bytes(),
+        )?;
         fs::write(stage.path().join(meta), main_text.as_bytes())?;
+        unchanged()?;
         fs::rename(stage.path(), target)?;
     }
     Ok(())
+}
+pub fn project_id(root: &Path) -> Result<String> {
+    let dir = root.join(".lowerleaf");
+    fs::create_dir_all(&dir)?;
+    ensure!(dir.canonicalize()?.starts_with(root), "工程标识位于工程外");
+    let path = dir.join("project-id");
+    if !path.try_exists()? {
+        let mut tmp = NamedTempFile::new_in(&dir)?;
+        tmp.write_all(uuid::Uuid::new_v4().to_string().as_bytes())?;
+        tmp.as_file().sync_all()?;
+        if let Err(err) = tmp.persist_noclobber(&path)
+            && err.error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(err.into());
+        }
+    }
+    ensure!(path.canonicalize()?.starts_with(root), "工程标识位于工程外");
+    Ok(uuid::Uuid::parse_str(fs::read_to_string(path)?.trim())?.to_string())
 }
 pub fn remember_main(root: &Path, main: &Path) -> Result<()> {
     let dir = root.join(".lowerleaf");

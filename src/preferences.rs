@@ -61,7 +61,7 @@ pub struct Settings {
 }
 impl Settings {
     pub fn new(p: &Preferences, e: &Editor) -> Result<Self> {
-        let original = fs::read_to_string(e.root.join(&e.main))?;
+        let original = e.current_text(&e.main)?;
         Ok(Self {
             prefs: p.clone(),
             engine: engine_name(&original).into(),
@@ -154,7 +154,7 @@ impl Settings {
             });
         });
         if self.changed_main {
-            self.original = fs::read_to_string(e.root.join(&self.main))?;
+            self.original = e.current_text(&self.main)?;
             self.engine = engine_name(&self.original).into();
             self.changed_main = false;
         }
@@ -162,7 +162,7 @@ impl Settings {
             let path = e.root.join(&self.main);
             if self.engine != engine_name(&self.original) {
                 ensure!(
-                    fs::read_to_string(&path)? == self.original,
+                    e.current_text(&self.main)? == self.original,
                     "主文件已在外部更新，请重新打开设置"
                 );
                 let mut lines: Vec<_> = self
@@ -198,7 +198,7 @@ impl Settings {
                     },
                     lines.concat()
                 );
-                project::save(&path, &self.original, &next)?;
+                e.write_text(&self.main, &self.original, &next)?;
                 self.original = next;
                 if self.main == e.file {
                     e.reload()?;
@@ -214,6 +214,9 @@ impl Settings {
                 next.untitled = e.untitled.take();
                 if let Some(d) = &mut next.untitled {
                     d.entry = path;
+                }
+                if e.reviewing {
+                    next.set_review(true)?;
                 }
                 *e = next;
             }

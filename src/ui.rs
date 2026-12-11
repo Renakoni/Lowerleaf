@@ -192,13 +192,18 @@ fn proof_toolbar(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32) -> Result<bo
                     .clicked();
                 export = ui
                     .add_enabled(
-                        !e.pending
-                            && !e.dirty()
-                            && e.error.is_none()
-                            && !e.conflict
-                            && e.inline.is_none()
-                            && pages > 0,
-                        egui::Button::new("导出 PDF"),
+                        e.reviewing
+                            || !e.pending
+                                && !e.dirty()
+                                && e.error.is_none()
+                                && !e.conflict
+                                && e.inline.is_none()
+                                && pages > 0,
+                        egui::Button::new(if e.reviewing {
+                            "导出已接受稿"
+                        } else {
+                            "导出 PDF"
+                        }),
                     )
                     .clicked();
                 ui.separator();
@@ -349,7 +354,7 @@ fn page_view(
     let mut enter = false;
     let mut escape = false;
     let mut changed = false;
-    let id = egui::Id::new(("paper-edit", &e.root, &e.file, e.page));
+    let id = egui::Id::new(("paper-edit", &e.root, &e.file, e.edit_epoch, e.page));
     if let Some(edit) = &mut e.inline
         && edit.docked
     {
@@ -395,6 +400,29 @@ fn page_view(
                     Color32::WHITE,
                 );
                 let scale = size.x / page.size[0];
+                if e.reviewing && !e.pending {
+                    for (index, b) in doc.review_boxes(e.page) {
+                        let mark = &doc.review_marks[*index];
+                        if !e.revisions.pending.iter().any(|c| c.id == mark.id) {
+                            continue;
+                        }
+                        let y = rect.top() + b[1] * scale;
+                        let x = rect.left() + 8.;
+                        let bar = Rect::from_min_size(
+                            pos2(x, y),
+                            vec2(3., ((b[3] - b[1]) * scale).max(13.)),
+                        );
+                        ui.painter().rect_filled(bar, 2., GREEN);
+                        if ui
+                            .interact(bar.expand(5.), ui.id().with(&mark.id), Sense::click())
+                            .on_hover_text("查看段落建议")
+                            .clicked()
+                        {
+                            e.selected_change = Some(mark.id.clone());
+                            e.show_review_pane = true;
+                        }
+                    }
+                }
                 if let Some((p, b, time)) = e.highlight
                     && p == e.page
                     && time.elapsed() < Duration::from_secs(4)
@@ -425,7 +453,13 @@ fn page_view(
                     let tail = ui.painter().add(egui::Shape::Noop);
                     let bounds = Rect::from_min_size(pos - vec2(3., 2.), vec2(width, 20.));
                     let opening = b.caret.take();
-                    let id = egui::Id::new(("proof-block", &e.root, &e.file, b.range.start));
+                    let id = egui::Id::new((
+                        "proof-block",
+                        &e.root,
+                        &e.file,
+                        e.edit_epoch,
+                        b.range.start,
+                    ));
                     let panel = ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
                         egui::Frame::new()
                             .fill(Color32::WHITE)
@@ -711,6 +745,14 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
+                        if e.reviewing {
+                            ui.label(
+                                RichText::new("审阅中")
+                                    .strong()
+                                    .color(Color32::from_rgb(119, 205, 175)),
+                            );
+                            ui.separator();
+                        }
                         if e.pending {
                             ui.spinner();
                         }
@@ -785,15 +827,19 @@ impl eframe::App for App {
             }
             let w = ctx.available_rect().width();
             if self.prefs.sidebar {
-                egui::SidePanel::left("project-navigation")
-                    .default_width(206.)
-                    .width_range(147.0..=(w * 0.34).max(147.))
-                    .frame(egui::Frame::new().fill(PANEL).inner_margin(9))
-                    .show(ctx, |ui| {
-                        if let Err(err) = self.nav.pane(ui, e, &mut self.view, &mut self.versions) {
-                            self.message = Some(err.to_string());
-                        }
-                    });
+                egui::SidePanel::left(if e.reviewing {
+                    "review-navigation"
+                } else {
+                    "project-navigation"
+                })
+                .default_width(if e.reviewing { 285. } else { 206. })
+                .width_range(147.0..=(w * 0.34).max(147.))
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(9))
+                .show(ctx, |ui| {
+                    if let Err(err) = self.nav.pane(ui, e, &mut self.view, &mut self.versions) {
+                        self.message = Some(err.to_string());
+                    }
+                });
             }
             if self.view != View::Proof {
                 self.blank_start = false;
@@ -854,7 +900,7 @@ impl eframe::App for App {
                         {
                             let caret = egui::TextEdit::load_state(
                                 ctx,
-                                egui::Id::new(("writing", &e.root, &e.file)),
+                                egui::Id::new(("writing", &e.root, &e.file, e.edit_epoch)),
                             )
                             .and_then(|s| s.cursor.char_range())
                             .map_or(0, |c| c.primary.index);
@@ -888,6 +934,10 @@ impl eframe::App for App {
                             self.message = Some(err.to_string());
                         }
                     });
+            }
+            if std::mem::take(&mut e.show_review_pane) {
+                self.prefs.sidebar = true;
+                self.nav.review();
             }
             if locate {
                 self.locate(ctx);

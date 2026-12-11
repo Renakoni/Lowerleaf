@@ -88,7 +88,18 @@ pub fn engine(source: &str) -> &'static str {
     "-lualatex"
 }
 
+pub struct ReviewMark {
+    pub id: String,
+    pub file: PathBuf,
+    pub span: Range<usize>,
+    pub line: usize,
+    last_line: usize,
+}
+type ReviewBox = (usize, [f32; 4]);
+
 pub struct Edition {
+    pub review_marks: Vec<ReviewMark>,
+    review_pages: Vec<std::sync::OnceLock<Vec<ReviewBox>>>,
     pub inputs: Arc<Inputs>,
     pub pages: Vec<Page>,
     pub pdf: PathBuf,
@@ -97,7 +108,75 @@ pub struct Edition {
 }
 
 impl Edition {
+    fn mark_changes(&mut self, root: &Path, stop: &AtomicBool) -> Result<()> {
+        let set = crate::revisions::Revisions::load(root)?;
+        for file in set.pending.iter().map(|c| &c.file).collect::<BTreeSet<_>>() {
+            let Some(source) = self.inputs.texts.get(file) else {
+                continue;
+            };
+            let disk = fs::read_to_string(root.join(file))?;
+            if set.project(file, disk.clone()) != *source {
+                continue;
+            }
+            for (change, span) in set.spans(file, &disk) {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let first = source[..span.start].bytes().filter(|b| *b == b'\n').count() + 1;
+                let (_, changed) = mapping::changed_bytes(&change.old, &change.new);
+                let line = first + change.new[..changed.start].matches('\n').count();
+                let last_line =
+                    line.max(first + source[span.clone()].trim_end().matches('\n').count());
+                self.review_marks.push(ReviewMark {
+                    id: change.id.clone(),
+                    file: file.clone(),
+                    span,
+                    line,
+                    last_line,
+                });
+            }
+        }
+        if !self.review_marks.is_empty() {
+            self.review_pages
+                .resize_with(self.pages.len(), Default::default);
+        }
+        Ok(())
+    }
+    pub fn review_boxes(&self, page: usize) -> &[ReviewBox] {
+        self.review_pages
+            .get(page)
+            .and_then(|p| p.get())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
     pub fn inspect_paint(&self, page: usize) {
+        if let Some(slot) = self.review_pages.get(page) {
+            slot.get_or_init(|| {
+                self.review_marks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| {
+                        let (tag, (alias, _)) = self
+                            .sync
+                            .aliases
+                            .iter()
+                            .find(|(_, (_, file))| *file == m.file)?;
+                        let (_, line) = self
+                            .sync
+                            .page_lines
+                            .get(&(page + 1))?
+                            .range((*tag, m.line)..=(*tag, m.last_line))
+                            .next()?;
+                        let (_, b) = self
+                            .forward_boxes(*line, alias)
+                            .ok()?
+                            .into_iter()
+                            .find(|(p, _)| *p == page)?;
+                        Some((i, b))
+                    })
+                    .collect()
+            });
+        }
         let p = &self.pages[page];
         p.paint
             .get_or_init(|| crate::proof::Paint::read(&self.pdf, page, p.size));
@@ -473,6 +552,8 @@ impl Compiler {
             .arg(&xml);
         check(cmd, stop, 40)?;
         Ok(Edition {
+            review_marks: Vec::new(),
+            review_pages: Vec::new(),
             pages: mapping::pages(&fs::read_to_string(xml)?)?,
             inputs,
             pdf,
@@ -494,6 +575,7 @@ pub struct Worker {
     revision: Arc<AtomicU64>,
     edited: Arc<Mutex<Option<Instant>>>,
     stop: Arc<AtomicBool>,
+    review: Arc<AtomicBool>,
 }
 impl Worker {
     pub fn start(root: PathBuf, main: PathBuf, ctx: eframe::egui::Context) -> Self {
@@ -501,6 +583,8 @@ impl Worker {
         let (wake, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
+        let review = Arc::new(AtomicBool::new(false));
+        let mode = review.clone();
         let revision = Arc::new(AtomicU64::new(0));
         let latest = revision.clone();
         let edited = Arc::new(Mutex::new(None::<Instant>));
@@ -532,7 +616,9 @@ impl Worker {
                     continue;
                 }
                 let rev = latest.load(Ordering::Acquire);
-                match Inputs::read(&root, &main) {
+                let reviewing = mode.load(Ordering::Acquire);
+                let read = || crate::revisions::Revisions::inputs(&root, &main, reviewing);
+                match read() {
                     Ok(input)
                         if previous_revision != rev || Some(&input) != observed.as_deref() =>
                     {
@@ -540,14 +626,21 @@ impl Worker {
                         observed = Some(input.clone());
                         previous_revision = rev;
                         publish(rev, Event::Changed(input.clone()));
-                        let result = compiler.compile(&root, &main, input.clone(), &cancelled);
+                        let result = compiler
+                            .compile(&root, &main, input.clone(), &cancelled)
+                            .and_then(|mut doc| {
+                                if reviewing && latest.load(Ordering::Acquire) == rev {
+                                    doc.mark_changes(&root, &cancelled)?;
+                                }
+                                Ok(doc)
+                            });
                         if cancelled.load(Ordering::Relaxed) {
                             break;
                         }
                         // Keep latexmk's completed auxiliary files for the next pass, but never
                         // publish a superseded PDF or an error from a superseded revision.
                         if latest.load(Ordering::Acquire) != rev
-                            || !Inputs::read(&root, &main).is_ok_and(|now| now == *input)
+                            || !read().is_ok_and(|now| now == *input)
                         {
                             observed = None;
                             continue;
@@ -576,6 +669,13 @@ impl Worker {
             revision,
             edited,
             stop,
+            review,
+        }
+    }
+    pub fn set_review(&self, active: bool, rebuild: bool) {
+        self.review.store(active, Ordering::Release);
+        if rebuild {
+            self.refresh();
         }
     }
     pub fn revision(&self) -> u64 {

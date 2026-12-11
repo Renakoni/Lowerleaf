@@ -1,6 +1,6 @@
 [package]
 name = "lowerleaf"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 
 [dependencies]
@@ -16,6 +16,9 @@ serde_json = "1"
 tempfile = "3"
 walkdir = "2"
 zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+similar = { version = "2.7", features = ["unicode"] }
+sha2 = "0.10"
+uuid = { version = "1.29.3", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem","Win32_System_JobObjects","Win32_System_Threading","Win32_Security"] }
