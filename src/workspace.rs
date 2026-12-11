@@ -47,6 +47,12 @@ enum Command {
     Clone,
     Find,
     Insert(Kind),
+    Image,
+    TableMenu,
+    InsertTable {
+        rows: usize,
+        cols: usize,
+    },
     Settings,
     Sidebar,
     FileNew,
@@ -243,8 +249,8 @@ const INSERT: &[Item] = &[
         Some((SHIFT, Key::J)),
     ),
     LINE,
-    Item("图片…", Command::Insert(Kind::Figure), None),
-    Item("表格…", Command::Insert(Kind::Table), None),
+    Item("图片…", Command::Image, None),
+    Item("表格", Command::TableMenu, None),
     LINE,
     Item(
         "批注",
@@ -282,6 +288,66 @@ const MENUS: &[(&str, &[Item])] = &[
     ("视图", VIEW),
     ("帮助", HELP),
 ];
+fn table_size_menu(ui: &mut egui::Ui) -> Option<Command> {
+    const CELL: f32 = 20.;
+    let side = 10;
+    let (grid, _) =
+        ui.allocate_exact_size(egui::Vec2::splat(CELL * side as f32), egui::Sense::hover());
+    let mut hovered = None;
+    let mut focused = None;
+    let mut cells = Vec::with_capacity(side * side);
+    for row in 1..=side {
+        for col in 1..=side {
+            let origin = grid.min + egui::vec2((col - 1) as f32, (row - 1) as f32) * CELL;
+            let rect = egui::Rect::from_min_size(origin, egui::Vec2::splat(CELL));
+            let response = ui.interact(rect, ui.id().with((row, col)), egui::Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    format!("{row} 行 × {col} 列"),
+                )
+            });
+            if response.clicked() {
+                ui.close_menu();
+                return Some(Command::InsertTable {
+                    rows: row,
+                    cols: col,
+                });
+            }
+            if response.hovered() {
+                hovered = Some((row, col));
+            }
+            if response.has_focus() {
+                focused = Some((row, col));
+            }
+            cells.push((row, col, rect));
+        }
+    }
+    let size = hovered.or(focused);
+    let visuals = ui.visuals();
+    for (row, col, rect) in cells {
+        let active = size.is_some_and(|(rows, cols)| row <= rows && col <= cols);
+        let (fill, edge) = if active {
+            (visuals.selection.bg_fill, visuals.hyperlink_color)
+        } else {
+            (
+                visuals.extreme_bg_color,
+                visuals.widgets.noninteractive.bg_stroke.color,
+            )
+        };
+        ui.painter().rect(
+            rect.shrink(1.),
+            2.,
+            fill,
+            egui::Stroke::new(1.0_f32, edge),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.small(size.map_or_else(|| "选择行列数".into(), |(r, c)| format!("{r} 行 × {c} 列")));
+    None
+}
+
 fn menu_commands(items: &[Item]) -> impl Iterator<Item = &Item> {
     let mut levels = vec![items.iter()];
     std::iter::from_fn(move || {
@@ -657,7 +723,11 @@ impl App {
                     && e.error.is_none()
                     && !e.conflict
             }
-            Command::Insert(_) | Command::Review => {
+            Command::Insert(_)
+            | Command::Image
+            | Command::TableMenu
+            | Command::InsertTable { .. }
+            | Command::Review => {
                 crate::project::is_tex(&e.file)
                     && !e.conflict
                     && !e.composing
@@ -732,7 +802,9 @@ impl App {
                     self.request(Next::Import(zip), ctx)?;
                 }
             }
-            Command::Submenu(_) | Command::Recent | Command::Separator => return Ok(()),
+            Command::Submenu(_) | Command::TableMenu | Command::Recent | Command::Separator => {
+                return Ok(());
+            }
             Command::Gallery => self.gallery = true,
             Command::OpenFolder => {
                 if let Some(p) = rfd::FileDialog::new()
@@ -809,6 +881,19 @@ impl App {
                     Vec::new()
                 };
                 self.form = Some(insert::Form::new(kind, target, e, refs)?);
+            }
+            Command::Image | Command::InsertTable { .. } => {
+                let e = self.editor.as_mut().unwrap();
+                let target = Target::capture(ctx, e, self.view, self.blank_start)?;
+                if let Command::InsertTable { rows, cols } = cmd {
+                    target.insert_table(ctx, e, rows, cols)?;
+                } else if !target.insert_image(ctx, e)? {
+                    ctx.memory_mut(|m| m.request_focus(insert::widget_id(e, self.blank_start)));
+                    return Ok(());
+                }
+                self.blank_start = false;
+                self.proof_history = e.paper_cursor.then(|| (e.file.clone(), e.draft.clone()));
+                self.focus = !e.paper_cursor;
             }
             Command::Convert(format) => {
                 self.convert =
@@ -1251,6 +1336,19 @@ impl App {
         }
         for item in items {
             match item.1 {
+                Command::Insert(Kind::Label | Kind::Reference)
+                    if self.view == View::Proof
+                        || self.editor.as_ref().is_some_and(|e| e.paper_cursor) =>
+                {
+                    continue;
+                }
+                Command::TableMenu if self.enabled(item.1) => {
+                    if let Some(size) = ui.menu_button(item.0, table_size_menu).inner.flatten() {
+                        ui.close_menu();
+                        return Some(size);
+                    }
+                    continue;
+                }
                 Command::Separator => {
                     ui.separator();
                     continue;

@@ -21,8 +21,6 @@ pub enum Kind {
     Math,
     Display,
     Symbol,
-    Figure,
-    Table,
     Citation,
     Label,
     Reference,
@@ -34,8 +32,6 @@ impl Kind {
             Self::Math => "行内公式",
             Self::Display => "独立公式",
             Self::Symbol => "数学符号",
-            Self::Figure => "图片",
-            Self::Table => "表格",
             Self::Citation => "文献引用",
             Self::Label => "标签",
             Self::Reference => "交叉引用",
@@ -368,7 +364,7 @@ impl Target {
         }
         let id = widget_id(e, blank);
         let mut block = e.block.take();
-        self.splice(ctx, e, range.clone(), &text);
+        self.splice(ctx, e, range.clone(), &text, None);
         e.jump = Some(selection.clone());
         if let Some(mut field) = field
             && field.start <= range.start
@@ -487,7 +483,7 @@ impl Target {
             inner = Some(left.len()..left.len() + selected.len());
             format!("{left}{selected}{right}")
         };
-        self.replace(ctx, e, &out, false);
+        self.insert_snippet(ctx, e, self.range.clone(), &out, None)?;
         if !self.paper
             && let Some(inner) = inner
         {
@@ -503,6 +499,157 @@ impl Target {
         }
         Ok(())
     }
+    fn object_paragraph(&self, e: &Editor) -> Result<Range<usize>> {
+        self.paragraph(e, self.body(e)?)
+            .context("请点选单个普通正文段落；标题、表格或复杂环境内的插入点可在源码视图指定")
+    }
+
+    pub fn insert_table(
+        &self,
+        ctx: &egui::Context,
+        e: &mut Editor,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        self.valid(e)?;
+        let at = self.block_insertion(e)?;
+        let columns = format!("|{}", "l|".repeat(cols));
+        let mut table =
+            format!("\n\n\\begin{{center}}\n\\begin{{tabular}}{{{columns}}}\n\\hline\n");
+        let first_cell = table.len();
+        let row = format!("{} \\\\\n\\hline\n", " & ".repeat(cols - 1));
+        table.push_str(&row.repeat(rows));
+        table.push_str("\\end{tabular}\n\\end{center}\n\n");
+        let table = if self.source.contains("\r\n") {
+            table.replace('\n', "\r\n")
+        } else {
+            table
+        };
+        let caret = at + source::disk_offset(&table, first_cell);
+        self.splice(ctx, e, at..at, &table, None);
+        e.jump = Some(caret..caret);
+        Ok(())
+    }
+
+    fn block_insertion(&self, e: &Editor) -> Result<usize> {
+        if self.paper {
+            Ok(self.object_paragraph(e)?.end)
+        } else {
+            Ok(self.range.end)
+        }
+    }
+
+    pub fn insert_image(&self, ctx: &egui::Context, e: &mut Editor) -> Result<bool> {
+        let at = self.block_insertion(e)?;
+        let Some(file) = rfd::FileDialog::new()
+            .set_title("插入图片")
+            .set_directory(&e.root)
+            .add_filter("图片", &["png", "jpg", "jpeg", "pdf"])
+            .pick_file()
+        else {
+            return Ok(false);
+        };
+        self.valid(e)?;
+        let file = file.canonicalize().context("找不到所选图片")?;
+        ensure!(
+            file.is_file() && image_file(&file),
+            "请选择 PNG、JPEG 或 PDF 图片"
+        );
+        let relative = match file.strip_prefix(&e.root) {
+            Ok(path) => path.to_owned(),
+            Err(_) => Path::new("figures").join(file.file_name().context("缺少图片文件名")?),
+        };
+        let path = relative
+            .to_str()
+            .context("图片路径不是有效的 UTF-8")?
+            .replace('\\', "/");
+        ensure!(
+            !path.contains(['{', '}', '%', '#', '\n', '\r', '~', '^', '"']),
+            "图片路径含有 LaTeX 特殊字符，请先重命名"
+        );
+        let dest = e.root.join(&relative);
+        if file != dest {
+            let parent = dest.parent().context("缺少图片目录")?;
+            fs::create_dir_all(parent)?;
+            ensure!(
+                parent.canonicalize()?.starts_with(&e.root),
+                "图片目录位于工程外"
+            );
+            if dest.exists() {
+                ensure!(
+                    fs::read(&file)? == fs::read(&dest)?,
+                    "工程中已有同名图片，请先重命名"
+                );
+            } else {
+                let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                std::io::copy(&mut fs::File::open(&file)?, &mut tmp)?;
+                tmp.persist_noclobber(&dest)?;
+            }
+            if let Some(d) = &mut e.untitled {
+                d.project_name.get_or_insert_with(|| "manuscript".into());
+                d.blank = false;
+            }
+        }
+        let text = format!(
+            "\n\n\\begin{{figure}}[htbp]\n\\centering\n\\includegraphics[width=0.75\\linewidth]{{{path}}}\n\\end{{figure}}\n\n"
+        );
+        self.insert_snippet(ctx, e, at..at, &text, Some("graphicx"))?;
+        Ok(true)
+    }
+
+    fn insert_snippet(
+        &self,
+        ctx: &egui::Context,
+        e: &mut Editor,
+        range: Range<usize>,
+        text: &str,
+        package: Option<&str>,
+    ) -> Result<()> {
+        let mut preamble = None;
+        if let Some(package) = package {
+            let disk;
+            let master = if e.main == e.file {
+                &self.source
+            } else {
+                disk = e.current_text(&e.main)?;
+                &disk
+            };
+            if let Some(pos) = package_position(master, package)? {
+                let line = format!(
+                    "\\usepackage{{{package}}}{}",
+                    if master.contains("\r\n") {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    }
+                );
+                if e.main == e.file {
+                    ensure!(
+                        pos <= range.start || range.end <= pos,
+                        "选区跨越了导言区和正文"
+                    );
+                    preamble = Some((pos, line));
+                } else {
+                    let mut next = master.clone();
+                    next.insert_str(pos, &line);
+                    e.write_text(&e.main.clone(), master, &next)?;
+                }
+            }
+        }
+        if e.draft.contains("\r\n") {
+            self.splice(
+                ctx,
+                e,
+                range,
+                &text.replace("\r\n", "\n").replace('\n', "\r\n"),
+                preamble,
+            );
+        } else {
+            self.splice(ctx, e, range, text, preamble);
+        }
+        Ok(())
+    }
+
     fn valid(&self, e: &Editor) -> Result<()> {
         ensure!(
             e.root == self.root
@@ -510,26 +657,21 @@ impl Target {
                 && e.draft == self.source
                 && !e.conflict
                 && e.current_text(&e.file)? == e.base,
-            "原文已更新，请关闭窗口并重新选择插入位置"
+            "原文已更新，请重新选择插入位置"
         );
         Ok(())
     }
     fn selected(&self) -> &str {
         &self.source[self.range.clone()]
     }
-    fn replace(&self, ctx: &egui::Context, e: &mut Editor, text: &str, after: bool) {
-        let r = if after {
-            self.range.end..self.range.end
-        } else {
-            self.range.clone()
-        };
-        if e.draft.contains("\r\n") {
-            self.splice(ctx, e, r, &text.replace("\r\n", "\n").replace('\n', "\r\n"));
-        } else {
-            self.splice(ctx, e, r, text);
-        }
-    }
-    fn splice(&self, ctx: &egui::Context, e: &mut Editor, r: Range<usize>, text: &str) {
+    fn splice(
+        &self,
+        ctx: &egui::Context,
+        e: &mut Editor,
+        mut r: Range<usize>,
+        text: &str,
+        preamble: Option<(usize, String)>,
+    ) {
         let cursor = |s: &str, n: usize| CCursor::new(s[..n].replace("\r\n", "\n").chars().count());
         let id = editing_id(e, View::Source);
         let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -541,6 +683,12 @@ impl Target {
             ),
             e.draft.replace("\r\n", "\n"),
         ));
+        if let Some((pos, line)) = preamble {
+            e.draft.insert_str(pos, &line);
+            if pos <= r.start {
+                r = r.start + line.len()..r.end + line.len();
+            }
+        }
         let end = r.start + text.len();
         e.draft.replace_range(r, text);
         let caret = CCursorRange::one(cursor(&e.draft, end));
@@ -554,16 +702,12 @@ impl Target {
         e.paper_cursor = self.paper;
     }
 }
+
 pub struct Form {
     kind: Kind,
     target: Target,
     value: String,
     caption: String,
-    label: String,
-    rows: usize,
-    cols: usize,
-    cells: Vec<String>,
-    image: Option<PathBuf>,
     reference: Vec<(String, String)>,
     symbol: &'static str,
     first_frame: bool,
@@ -576,12 +720,10 @@ impl Form {
         e: &Editor,
         refs: Vec<(String, String)>,
     ) -> Result<Self> {
-        if target.paper && matches!(kind, Kind::Table | Kind::Figure | Kind::Display) {
-            let body = target.body(e)?;
-            let paragraph = target.paragraph(e, body.clone()).context(
-                "请点选单个普通正文段落；标题、表格或复杂环境内的插入点可在源码视图指定",
-            )?;
-            if kind == Kind::Display && !target.range.is_empty() {
+        if target.paper && kind == Kind::Display {
+            let paragraph = target.object_paragraph(e)?;
+            if !target.range.is_empty() {
+                let body = target.body(e)?;
                 let chapter = e.file != e.main;
                 ensure!(
                     BlockContext::at(&target.source, target.range.start, body.clone(), chapter)
@@ -634,47 +776,14 @@ impl Form {
             } else {
                 String::new()
             },
-            rows: 2,
-            label: String::new(),
-            cols: 2,
-            cells: vec![String::new(); 64],
-            image: None,
             reference,
             symbol: r"\alpha",
             first_frame: true,
             error: None,
         })
     }
-    fn package(&self) -> Option<&'static str> {
-        match self.kind {
-            Kind::Figure => Some("graphicx"),
-            Kind::Link => Some("hyperref"),
-            _ => None,
-        }
-    }
     fn snippet(&self) -> Result<(String, bool)> {
         let v = self.value.trim();
-        let float_caption = if matches!(self.kind, Kind::Table | Kind::Figure) {
-            let mut lines = String::new();
-            if !self.caption.trim().is_empty() {
-                lines.push_str(&format!(
-                    "\\caption{{{}}}\n",
-                    mapping::escape_text(self.caption.trim())
-                ));
-            }
-            let key = self.label.trim();
-            if !key.is_empty() {
-                ensure!(
-                    !lines.is_empty(),
-                    "请填写题注，LaTeX 将为这条交叉引用分配编号"
-                );
-                ensure!(valid_key(key), "请输入有效的交叉引用标签");
-                lines.push_str(&format!("\\label{{{key}}}\n"));
-            }
-            lines
-        } else {
-            String::new()
-        };
         Ok(match self.kind {
             Kind::Math | Kind::Display => {
                 ensure!(!v.is_empty(), "请输入公式");
@@ -715,54 +824,11 @@ impl Form {
                 let url = v.replace('%', r"\%").replace('#', r"\#");
                 (format!("\\href{{{url}}}{{{label}}}"), false)
             }
-            Kind::Figure => {
-                ensure!(
-                    !v.is_empty() && !v.contains(['{', '}', '%', '#', '\n', '\r', '~', '^', '"']),
-                    "请选择可用于 LaTeX 的图片文件名"
-                );
-                (
-                    format!(
-                        "\n\n\\begin{{figure}}[htbp]\n\\centering\n\\includegraphics[width=0.75\\linewidth]{{{v}}}\n{float_caption}\\end{{figure}}\n\n"
-                    ),
-                    true,
-                )
-            }
-            Kind::Table => {
-                let (open, close) = if float_caption.is_empty() {
-                    (r"\begin{center}", r"\end{center}")
-                } else {
-                    ("\\begin{table}[htbp]\n\\centering", r"\end{table}")
-                };
-                let mut t = format!(
-                    "\n\n{open}\n{float_caption}\\begin{{tabular}}{{{}}}\n\\hline\n",
-                    "l".repeat(self.cols)
-                );
-                for row in 0..self.rows {
-                    t.push_str(
-                        &(0..self.cols)
-                            .map(|col| mapping::escape_text(&self.cells[row * 8 + col]))
-                            .collect::<Vec<_>>()
-                            .join(" & "),
-                    );
-                    t.push_str(" \\\\\n");
-                }
-                t.push_str(&format!("\\hline\n\\end{{tabular}}\n{close}\n\n"));
-                (t, true)
-            }
         })
     }
     pub fn show(&mut self, ctx: &egui::Context, e: &mut Editor) -> Result<(bool, bool)> {
         let mut submit = false;
         let mut close = false;
-        let mut add_package = false;
-        let master = if e.file == e.main {
-            Some(&e.draft)
-        } else {
-            e.inputs.as_ref().and_then(|i| i.texts.get(&e.main))
-        };
-        let package = self
-            .package()
-            .filter(|p| master.is_some_and(|s| !has_package(s, p)));
         let modal = egui::Modal::new("insert-object".into()).show(ctx, |ui| {
             let layer = ui.layer_id();
             let focus = !ui.is_sizing_pass()
@@ -770,10 +836,7 @@ impl Form {
                 && std::mem::take(&mut self.first_frame);
             ui.set_width(440.);
             ui.heading(format!("插入{}", self.kind.title()));
-            let anchor = if matches!(
-                self.kind,
-                Kind::Figure | Kind::Table | Kind::Citation | Kind::Label | Kind::Reference
-            ) {
+            let anchor = if matches!(self.kind, Kind::Citation | Kind::Label | Kind::Reference) {
                 self.target.range.end
             } else {
                 self.target.range.start
@@ -785,10 +848,7 @@ impl Form {
                 + 1;
             ui.small(format!(
                 "{}  ·  {}  ·  第 {} 行",
-                if self.target.paper
-                    && (matches!(self.kind, Kind::Figure | Kind::Table)
-                        || self.kind == Kind::Display && self.target.range.is_empty())
-                {
+                if self.target.paper && self.kind == Kind::Display && self.target.range.is_empty() {
                     "排版正文 · 段落之后"
                 } else if self.target.paper {
                     "排版正文"
@@ -884,164 +944,31 @@ impl Form {
                     ui.label("显示文字");
                     ui.text_edit_singleline(&mut self.caption);
                 }
-                Kind::Figure => {
-                    egui::ComboBox::from_id_salt("project-images")
-                        .selected_text(if self.value.is_empty() {
-                            "选择工程图片"
-                        } else {
-                            &self.value
-                        })
-                        .show_ui(ui, |ui| {
-                            if let Some(i) = &e.inputs {
-                                for p in i.paths().filter(|p| image_file(p)) {
-                                    if ui
-                                        .selectable_label(false, p.display().to_string())
-                                        .clicked()
-                                    {
-                                        self.value = p.to_string_lossy().replace('\\', "/");
-                                        self.image = None;
-                                    }
-                                }
-                            }
-                        });
-                    if ui.button("从电脑导入…").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("图片", &["png", "jpg", "jpeg", "pdf"])
-                            .pick_file()
-                    {
-                        if let Ok(p) = path.canonicalize()
-                            && let Ok(rel) = p.strip_prefix(&e.root)
-                        {
-                            self.value = rel.to_string_lossy().replace('\\', "/");
-                            self.image = None;
-                        } else {
-                            self.value = format!(
-                                "figures/{}",
-                                path.file_name().unwrap_or_default().to_string_lossy()
-                            );
-                            self.image = Some(path);
-                        }
-                    }
-                }
-                Kind::Table => {
-                    ui.horizontal(|ui| {
-                        ui.label("行");
-                        ui.add(egui::DragValue::new(&mut self.rows).range(1..=8));
-                        ui.label("列");
-                        ui.add(egui::DragValue::new(&mut self.cols).range(1..=8));
-                    });
-                    egui::ScrollArea::horizontal().show(ui, |ui| {
-                        egui::Grid::new("table-cells").show(ui, |ui| {
-                            for r in 0..self.rows {
-                                for c in 0..self.cols {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.cells[r * 8 + c])
-                                            .desired_width(65.),
-                                    );
-                                }
-                                ui.end_row();
-                            }
-                        });
-                    });
-                }
-            }
-            if matches!(self.kind, Kind::Table | Kind::Figure) {
-                ui.label(if self.kind == Kind::Table {
-                    "表题"
-                } else {
-                    "图题"
-                });
-                ui.text_edit_singleline(&mut self.caption);
-                ui.label("交叉引用标签");
-                ui.add(egui::TextEdit::singleline(&mut self.label).hint_text(
-                    if self.kind == Kind::Table {
-                        "例如 tab:results（可选）"
-                    } else {
-                        "例如 fig:method（可选）"
-                    },
-                ));
-            }
-            if let Some(p) = package {
-                add_package = ui.button(format!("在主文件中加载 {p} 宏包")).clicked();
             }
             if let Some(err) = &self.error {
                 ui.label(err);
             }
             ui.separator();
             ui.horizontal(|ui| {
-                submit |= ui
-                    .add_enabled(package.is_none(), egui::Button::new("插入"))
-                    .clicked();
+                submit |= ui.button("插入").clicked();
                 close = ui.button("取消").clicked();
             });
         });
-        if add_package && let Some(p) = package {
-            self.target.valid(e)?;
-            let old = e.current_text(&e.main)?;
-            let src = if e.main == e.file {
-                ensure!(old == e.base, "主文件已变更");
-                &e.draft
-            } else {
-                &old
-            };
-            let pos = src
-                .split_inclusive('\n')
-                .scan(0, |n, l| {
-                    let p = *n;
-                    *n += l.len();
-                    Some((p, l))
-                })
-                .find_map(|(i, l)| l.trim_start().starts_with(r"\begin{document}").then_some(i))
-                .context("请在主文件导言区加载宏包")?;
-            let add = format!(
-                "\\usepackage{{{p}}}{}",
-                if src.contains("\r\n") { "\r\n" } else { "\n" }
-            );
-            let mut next = src.clone();
-            next.insert_str(pos, &add);
-            e.write_text(&e.main.clone(), &old, &next)?;
-            if e.file == e.main {
-                if pos <= self.target.range.start {
-                    self.target.range.start += add.len();
-                    self.target.range.end += add.len();
-                }
-                self.target.source = next;
-                e.reload()?;
-            } else {
-                e.refresh()?;
-            }
-        }
         if submit {
             self.target.valid(e)?;
             let (text, after) = self.snippet()?;
-            if self.kind == Kind::Figure {
-                let dest = e.root.join(&self.value);
-                if let Some(src) = &self.image {
-                    let parent = dest.parent().unwrap();
-                    fs::create_dir_all(parent)?;
-                    ensure!(
-                        parent.canonicalize()?.starts_with(&e.root),
-                        "图片目录位于工程外"
-                    );
-                    if dest.exists() {
-                        ensure!(
-                            fs::read(src)? == fs::read(&dest)?,
-                            "工程中已有同名图片，请重新命名后导入"
-                        );
-                    } else {
-                        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-                        std::io::copy(&mut fs::File::open(src)?, &mut tmp)?;
-                        tmp.persist_noclobber(&dest)?;
-                    }
-                    if let Some(d) = &mut e.untitled {
-                        d.project_name.get_or_insert_with(|| "manuscript".into());
-                        d.blank = false;
-                    }
-                } else {
-                    ensure!(dest.is_file(), "所选图片已移走");
-                }
-            }
-            self.target.replace(ctx, e, &text, after);
+            let range = if after {
+                self.target.range.end..self.target.range.end
+            } else {
+                self.target.range.clone()
+            };
+            self.target.insert_snippet(
+                ctx,
+                e,
+                range,
+                &text,
+                (self.kind == Kind::Link).then_some("hyperref"),
+            )?;
             return Ok((true, true));
         }
         Ok((close || modal.should_close(), false))
@@ -1059,18 +986,39 @@ fn valid_key(v: &str) -> bool {
         && v.chars()
             .all(|c| c.is_alphanumeric() || ":._-/+".contains(c))
 }
-fn has_package(s: &str, name: &str) -> bool {
-    s.lines()
-        .take_while(|l| !l.trim_start().starts_with(r"\begin{document}"))
-        .any(|l| {
-            let l = l.split('%').next().unwrap_or("");
-            (l.contains(r"\usepackage") || l.contains(r"\RequirePackage"))
-                && l.split('{').skip(1).any(|s| {
-                    s.split('}')
-                        .next()
-                        .unwrap_or("")
-                        .split(',')
-                        .any(|p| p.trim() == name)
-                })
-        })
+fn package_position(source: &str, name: &str) -> Result<Option<usize>> {
+    let mut depth = 0usize;
+    let mut comment = false;
+    for (at, token, _) in writing::tokens(source) {
+        if comment {
+            comment = token != "\n";
+            continue;
+        }
+        match token {
+            "%" => comment = true,
+            "{" => depth += 1,
+            "}" => depth = depth.saturating_sub(1),
+            "\\" if depth == 0 => {
+                let tail = &source[at + 1..];
+                if let Some(args) = tail.strip_prefix("begin")
+                    && tex_group(args, false).is_some_and(|(env, _)| env == "document")
+                {
+                    return Ok(Some(at));
+                }
+                if let Some(args) = tail
+                    .strip_prefix("usepackage")
+                    .or_else(|| tail.strip_prefix("RequirePackage"))
+                {
+                    let args = tex_group(args, true).map_or(args, |(_, tail)| tail);
+                    if tex_group(args, false)
+                        .is_some_and(|(list, _)| list.split(',').any(|p| p.trim() == name))
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    anyhow::bail!("未能定位主文件导言区，请在源码中加载 {name} 宏包")
 }
