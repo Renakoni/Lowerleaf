@@ -1,5 +1,5 @@
 //! End-to-end acceptance. Run the ignored release tests serially with the bundled rtex on LOWERLEAF_RTEX.
-use crate::{editor::Editor, typeset};
+use crate::{editor::Editor, platform::command};
 use anyhow::{Context, Result, ensure};
 use eframe::egui::Context as Gui;
 use std::{
@@ -49,7 +49,7 @@ fn review_source_and_proof_share_one_reopenable_paragraph() -> Result<()> {
     fs::write(root.join(file), original)?;
     let outputs = tempfile::tempdir()?;
     let student = outputs.path().join("student");
-    crate::draft::export_project(&root, Path::new("main.tex"), &student, false)?;
+    crate::project::draft::export_project(&root, Path::new("main.tex"), &student, false)?;
     let ctx = Gui::default();
     let mut e = Editor::open(&main, &ctx)?;
     e.set_review(true)?;
@@ -91,17 +91,17 @@ fn review_source_and_proof_share_one_reopenable_paragraph() -> Result<()> {
     assert_eq!(fs::read_to_string(root.join(file))?, original);
     drop(e);
     let zip = outputs.path().join("returned.zip");
-    crate::draft::export_project(&root, Path::new("main.tex"), &zip, true)?;
-    let returned = crate::draft::Draft::from_archive(&zip)?.unwrap();
+    crate::project::draft::export_project(&root, Path::new("main.tex"), &zip, true)?;
+    let returned = crate::project::draft::Draft::from_archive(&zip)?.unwrap();
     assert_eq!(
-        crate::revisions::Revisions::load(&returned.root)?
+        crate::project::revisions::Revisions::load(&returned.root)?
             .pending
             .len(),
         2
     );
     let later = format!("% 学生后来补写\r\n{original}");
     fs::write(student.join(file), &later)?;
-    let mut app = crate::workspace::App::start(&ctx, Some(student.join("main.tex")));
+    let mut app = crate::app::App::start(&ctx, Some(student.join("main.tex")));
     app.import_review(&zip)?;
     app.import_review(&zip)?;
     let student_editor = app.editor.as_mut().unwrap();
@@ -130,11 +130,7 @@ fn review_source_and_proof_share_one_reopenable_paragraph() -> Result<()> {
     Editor::export_accepted(&root, Path::new("main.tex"), &clean)?;
     let words = |p: &Path| -> Result<String> {
         Ok(String::from_utf8(
-            typeset::command("pdftotext")
-                .arg(p)
-                .arg("-")
-                .output()?
-                .stdout,
+            command("pdftotext").arg(p).arg("-").output()?.stdout,
         )?)
     };
     assert!(words(&clean)?.contains("amber"));
@@ -161,7 +157,7 @@ fn review_source_and_proof_share_one_reopenable_paragraph() -> Result<()> {
 }
 fn native(root: &Path) -> Result<f64> {
     let start = Instant::now();
-    let out = typeset::command("latexmk")
+    let out = command("latexmk")
         .current_dir(root)
         .args([
             "-norc",
@@ -182,7 +178,7 @@ fn native(root: &Path) -> Result<f64> {
 }
 fn compare(pdf: &Path, reference: &Path, pages: &[usize]) -> Result<()> {
     let bbox = |p: &Path| -> Result<String> {
-        let out = typeset::command("pdftotext")
+        let out = command("pdftotext")
             .args(["-bbox-layout", "-enc", "UTF-8"])
             .arg(p)
             .arg("-")
@@ -202,7 +198,7 @@ fn compare(pdf: &Path, reference: &Path, pages: &[usize]) -> Result<()> {
     for page in pages {
         let render = |p: &Path| -> Result<Vec<u8>> {
             let n = page.to_string();
-            let out = typeset::command("pdftoppm")
+            let out = command("pdftoppm")
                 .args(["-f", &n, "-l", &n, "-r", "96", "-singlefile"])
                 .arg(p)
                 .output()?;
@@ -558,7 +554,7 @@ fn preview_agreement(
 ) -> Result<f64> {
     let raster = |pdf: &Path| -> Result<image::RgbImage> {
         let n = page.to_string();
-        let out = typeset::command("pdftoppm")
+        let out = command("pdftoppm")
             .args(["-singlefile", "-png", "-f", &n, "-l", &n, "-r", "180"])
             .arg(pdf)
             .output()?;
@@ -961,7 +957,7 @@ fn native_band(before: &Path, after: &Path, page: usize, source: &str) -> Result
     ];
     for pdf in [before, after] {
         let n = page.to_string();
-        let out = typeset::command("pdftotext")
+        let out = command("pdftotext")
             .args(["-raw", "-bbox", "-f", &n, "-l", &n])
             .arg(pdf)
             .arg("-")

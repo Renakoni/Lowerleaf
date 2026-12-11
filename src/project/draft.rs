@@ -1,0 +1,362 @@
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+};
+use tempfile::{NamedTempFile, TempDir};
+use walkdir::WalkDir;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Template {
+    Blank,
+    Article,
+    Notes,
+}
+
+impl Template {
+    pub fn source(self) -> &'static str {
+        match self {
+            Self::Blank => include_str!("../../templates/blank.tex"),
+            Self::Article => include_str!("../../templates/article.tex"),
+            Self::Notes => include_str!("../../templates/notes.tex"),
+        }
+    }
+}
+
+// The compiler can use a real directory before the author has named their document.
+pub struct Draft {
+    _storage: TempDir,
+    pub root: PathBuf,
+    pub entry: PathBuf,
+    pub project_name: Option<String>,
+    pub blank: bool,
+}
+
+impl Draft {
+    pub fn new(template: Template) -> Result<Self> {
+        let storage = tempfile::tempdir()?;
+        let root = storage.path().canonicalize()?;
+        let entry = root.join("main.tex");
+        fs::write(&entry, template.source())?;
+        Ok(Self {
+            _storage: storage,
+            root,
+            entry,
+            project_name: None,
+            blank: template == Template::Blank,
+        })
+    }
+
+    pub fn from_archive(path: &Path) -> Result<Option<Self>> {
+        let storage = tempfile::tempdir()?;
+        unpack(path, storage.path())?;
+        let mut root = storage.path().canonicalize()?;
+        // Repositories and downloaded templates often wrap the entire project in a folder.
+        loop {
+            let entries = fs::read_dir(&root)?.collect::<io::Result<Vec<_>>>()?;
+            if entries.len() == 1 && entries[0].file_type()?.is_dir() {
+                root = entries[0].path();
+            } else {
+                break;
+            }
+        }
+        let Some(entry) = choose_main(&root)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            _storage: storage,
+            root,
+            entry,
+            project_name: Some(
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            blank: false,
+        }))
+    }
+
+    pub fn save_project(&self, to: &Path) -> Result<PathBuf> {
+        ensure!(!to.exists(), "请选择新的文件夹名称，已有文件夹会保留");
+        let parent = to.parent().context("缺少目标目录")?.canonicalize()?;
+        ensure!(
+            !parent.starts_with(&self.root),
+            "请选择模板工作区以外的位置"
+        );
+        let staging = tempfile::tempdir_in(parent)?;
+        for e in WalkDir::new(&self.root).min_depth(1) {
+            let e = e?;
+            let dest = staging.path().join(e.path().strip_prefix(&self.root)?);
+            if e.file_type().is_dir() {
+                fs::create_dir(&dest)?;
+            } else if e.file_type().is_file() {
+                fs::copy(e.path(), dest)?;
+            }
+        }
+        fs::rename(staging.path(), to).context("无法保存模板工程")?;
+        Ok(to.join(self.entry.strip_prefix(&self.root)?))
+    }
+}
+
+pub fn export_project(root: &Path, main: &Path, target: &Path, archive: bool) -> Result<()> {
+    use zip::write::SimpleFileOptions;
+    let parent = target.parent().context("缺少目标目录")?.canonicalize()?;
+    if archive {
+        ensure!(
+            target
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("zip")),
+            "请选择 .zip 文件"
+        );
+    } else {
+        ensure!(
+            !target.exists() && !parent.starts_with(root),
+            "请选择工程外尚不存在的文件夹"
+        );
+    }
+    let entries = crate::project::Inputs::read(root, main)?;
+    let files: Vec<_> = entries.paths().cloned().collect();
+    let mut metadata = Vec::new();
+    for reviews in [
+        PathBuf::from(".lowerleaf/reviews.json"),
+        PathBuf::from(crate::project::revisions::FILE),
+    ] {
+        if root.join(&reviews).is_file() {
+            ensure!(
+                root.join(&reviews).canonicalize()?.starts_with(root),
+                "批注位于工程外"
+            );
+            let data = fs::read(root.join(&reviews))?;
+            metadata.push((reviews, Some(data)));
+        } else {
+            metadata.push((reviews, None));
+        }
+    }
+    let unchanged = || -> Result<()> {
+        ensure!(
+            crate::project::Inputs::read(root, main)? == entries,
+            "工程在导出期间已更新，请重试"
+        );
+        for (file, data) in &metadata {
+            let now = match fs::read(root.join(file)) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(&now == data, "审阅意见在导出期间已更新，请重试");
+        }
+        Ok(())
+    };
+    let identity = match project_id(root) {
+        Ok(id) => id,
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            uuid::Uuid::new_v4().to_string()
+        }
+        Err(err) => return Err(err),
+    };
+    let main_text = main.to_string_lossy().replace('\\', "/");
+    let meta = ".lowerleaf/main";
+    if archive {
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut zip = zip::ZipWriter::new(&mut tmp);
+        for p in &entries.dirs {
+            zip.add_directory(format!("{}/", p.to_string_lossy().replace('\\', "/")), opts)?;
+        }
+        for p in files {
+            zip.start_file(p.to_string_lossy().replace('\\', "/"), opts)?;
+            if let Some(text) = entries.texts.get(&p) {
+                zip.write_all(text.as_bytes())?;
+            } else {
+                io::copy(&mut fs::File::open(root.join(p))?, &mut zip)?;
+            }
+        }
+        for (p, data) in &metadata {
+            if let Some(data) = data {
+                zip.start_file(p.to_string_lossy().replace('\\', "/"), opts)?;
+                zip.write_all(data)?;
+            }
+        }
+        zip.start_file(".lowerleaf/project-id", opts)?;
+        zip.write_all(identity.as_bytes())?;
+        zip.start_file(meta, opts)?;
+        zip.write_all(main_text.as_bytes())?;
+        zip.finish()?;
+        unchanged()?;
+        tmp.persist(target)?;
+    } else {
+        let stage = tempfile::tempdir_in(parent)?;
+        for p in &entries.dirs {
+            fs::create_dir_all(stage.path().join(p))?;
+        }
+        fs::create_dir_all(stage.path().join(".lowerleaf"))?;
+        for p in files {
+            if let Some(text) = entries.texts.get(&p) {
+                fs::write(stage.path().join(p), text)?;
+            } else {
+                fs::copy(root.join(&p), stage.path().join(p))?;
+            }
+        }
+        for (p, data) in &metadata {
+            if let Some(data) = data {
+                fs::write(stage.path().join(p), data)?;
+            }
+        }
+        fs::write(
+            stage.path().join(".lowerleaf/project-id"),
+            identity.as_bytes(),
+        )?;
+        fs::write(stage.path().join(meta), main_text.as_bytes())?;
+        unchanged()?;
+        fs::rename(stage.path(), target)?;
+    }
+    Ok(())
+}
+pub fn project_id(root: &Path) -> Result<String> {
+    let dir = root.join(".lowerleaf");
+    fs::create_dir_all(&dir)?;
+    ensure!(dir.canonicalize()?.starts_with(root), "工程标识位于工程外");
+    let path = dir.join("project-id");
+    if !path.try_exists()? {
+        let mut tmp = NamedTempFile::new_in(&dir)?;
+        tmp.write_all(uuid::Uuid::new_v4().to_string().as_bytes())?;
+        tmp.as_file().sync_all()?;
+        if let Err(err) = tmp.persist_noclobber(&path)
+            && err.error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(err.into());
+        }
+    }
+    ensure!(path.canonicalize()?.starts_with(root), "工程标识位于工程外");
+    Ok(uuid::Uuid::parse_str(fs::read_to_string(path)?.trim())?.to_string())
+}
+pub fn remember_main(root: &Path, main: &Path) -> Result<()> {
+    let dir = root.join(".lowerleaf");
+    fs::create_dir_all(&dir)?;
+    ensure!(dir.canonicalize()?.starts_with(root), "设置目录位于工程外");
+    let mut tmp = NamedTempFile::new_in(&dir)?;
+    tmp.write_all(main.to_string_lossy().as_bytes())?;
+    tmp.persist(dir.join("main"))?;
+    Ok(())
+}
+pub fn choose_main(root: &Path) -> Result<Option<PathBuf>> {
+    if let Ok(rel) = fs::read_to_string(root.join(".lowerleaf/main")) {
+        let rel = Path::new(rel.trim());
+        if rel.components().all(|c| matches!(c, Component::Normal(_)))
+            && crate::project::is_tex(rel)
+            && let Ok(p) = root.join(rel).canonicalize()
+            && p.starts_with(root)
+            && p.is_file()
+        {
+            return Ok(Some(p));
+        }
+    }
+    let mut mains = Vec::new();
+    for entry in WalkDir::new(root).into_iter().filter_entry(|e| {
+        !matches!(
+            e.file_name().to_str(),
+            Some(".git" | "target" | "node_modules" | ".lowerleaf")
+        )
+    }) {
+        let entry = entry?;
+        let p = entry.path();
+        if entry.file_type().is_file()
+            && crate::project::is_tex(p)
+            && fs::read_to_string(p).is_ok_and(|s| {
+                s.lines()
+                    .any(|l| l.trim_start().starts_with("\\documentclass"))
+            })
+        {
+            mains.push(p.to_owned());
+        }
+    }
+    let conventional = root.join("main.tex");
+    let entry = if mains.contains(&conventional) {
+        conventional
+    } else if mains.len() == 1 {
+        mains.remove(0)
+    } else {
+        ensure!(
+            !mains.is_empty(),
+            "模板中没有找到带有 \\documentclass 的 UTF-8 主文件"
+        );
+        let Some(p) = rfd::FileDialog::new()
+            .set_title("选择编译主文件")
+            .set_directory(root)
+            .add_filter("LaTeX", &["tex", "ltx"])
+            .pick_file()
+        else {
+            return Ok(None);
+        };
+        let p = p.canonicalize()?;
+        ensure!(mains.contains(&p), "请选择此模板内的主文件");
+        p
+    };
+    Ok(Some(entry))
+}
+
+pub fn write_source(path: &Path, source: &str) -> Result<()> {
+    if path.exists() {
+        let previous = fs::read_to_string(path).context("已有文件不是可覆盖的 UTF-8 源稿")?;
+        return crate::project::save(path, &previous, source);
+    }
+    let mut temp = NamedTempFile::new_in(path.parent().context("缺少保存目录")?)?;
+    temp.write_all(source.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path).context("无法保存源稿")?;
+    Ok(())
+}
+
+fn unpack(path: &Path, root: &Path) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(fs::File::open(path)?).context("无法读取 ZIP 模板")?;
+    ensure!(archive.len() <= 10_000, "模板文件数超过 10000");
+    let mut remaining = 256_u64 << 20;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let relative = entry.enclosed_name().context("ZIP 中含有不安全的路径")?;
+        if relative
+            .components()
+            .any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "__MACOSX")))
+        {
+            continue;
+        }
+        for c in relative.components() {
+            let Component::Normal(name) = c else {
+                bail!("无效的模板文件名")
+            };
+            let name = name.to_string_lossy();
+            let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+            ensure!(
+                !name.contains(':')
+                    && !name.ends_with(['.', ' '])
+                    && !matches!(
+                        stem.as_str(),
+                        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                    )
+                    && !((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4),
+                "模板文件名无法安全保存"
+            );
+        }
+        ensure!(!entry.is_symlink(), "模板中含有符号链接");
+        let target = root.join(relative);
+        if entry.is_dir() {
+            fs::create_dir_all(target)?;
+            continue;
+        }
+        ensure!(entry.size() <= remaining, "模板解压后超过 256 MiB");
+        fs::create_dir_all(target.parent().context("缺少文件夹")?)?;
+        let mut out = fs::File::create_new(&target)?;
+        let size = io::copy(&mut (&mut entry).take(remaining + 1), &mut out)?;
+        remaining = remaining
+            .checked_sub(size)
+            .context("模板解压后超过 256 MiB")?;
+    }
+    Ok(())
+}

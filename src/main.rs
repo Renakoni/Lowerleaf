@@ -1,34 +1,16 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-mod blocks;
+mod app;
+mod editor;
+mod platform;
+mod project;
+mod tex;
+mod typeset;
+
 #[cfg(test)]
 mod compile_acceptance;
-mod convert;
-mod draft;
-mod editor;
-mod insert;
-mod lists;
-mod live;
-mod mapping;
 #[cfg(test)]
 mod mapping_tests;
-mod navigator;
-mod preferences;
-mod project;
-mod proof;
-mod recent;
-mod review;
-mod review_paper;
-mod revisions;
-mod source;
-mod symbols;
-mod typeset;
-mod ui;
-mod versions;
-#[cfg(windows)]
-mod windows;
-mod workspace;
-mod writing;
 
 fn main() -> eframe::Result<()> {
     let file = std::env::args_os().nth(1).map(std::path::PathBuf::from);
@@ -50,6 +32,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Lowerleaf",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, file)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, file)))),
     )
 }

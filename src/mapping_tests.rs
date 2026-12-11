@@ -1,7 +1,7 @@
 use crate::{
-    mapping,
     project::{self, Inputs},
     typeset::Compiler,
+    typeset::mapping,
 };
 use anyhow::{Context, Result};
 use std::{
@@ -129,12 +129,12 @@ fn ambiguous_or_cross_markup_hits_have_no_writable_range() {
 #[test]
 fn outline_labels_round_trip_through_tex_and_only_the_title_is_writable() -> Result<()> {
     use crate::{
-        blocks::{Action, Blocks, Context as Outline},
-        draft::Template,
-        writing,
+        project::draft::Template,
+        tex,
+        tex::blocks::{Action, Blocks, Context as Outline},
     };
     let initial = Template::Blank.source();
-    let body = writing::body(initial, false).unwrap();
+    let body = tex::body(initial, false).unwrap();
     let context = Outline::at(initial, body.start, body.clone(), false);
     let blank = Blocks::new("", context);
     let mut shown = "1.1 ".to_owned();
@@ -182,9 +182,9 @@ fn outline_labels_round_trip_through_tex_and_only_the_title_is_writable() -> Res
 
 #[test]
 fn paper_insert_selection_maps_to_original_bytes() {
-    use crate::insert::block_range;
+    use crate::app::insert::block_range;
     let src = "\\documentclass{article}\r\n\\begin{document}\r\n\\section{实验\\&结果}\r\n正文 50\\% complete.\r\n\\end{document}\r\n";
-    let body = crate::writing::body(src, false).unwrap();
+    let body = crate::tex::body(src, false).unwrap();
     let first = mapping::line_range(src, 3).unwrap();
     let raw = block_range(src, false, first.clone(), 2..5).unwrap();
     assert_eq!(&src[raw], "实验\\&");
