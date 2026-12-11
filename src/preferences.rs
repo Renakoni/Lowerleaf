@@ -15,7 +15,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            sidebar: true,
+            sidebar: false,
             numbers: true,
             font_size: 14.,
             zoom: 1.,

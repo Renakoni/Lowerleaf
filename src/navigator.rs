@@ -14,13 +14,56 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 enum Tab {
     #[default]
     Files,
     Search,
     History,
     Review,
+}
+
+impl Tab {
+    fn icon(self, painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+        let p = |x, y| center + egui::vec2(x, y);
+        let stroke = egui::Stroke::new(1.6_f32, color);
+        let line = |points: &[egui::Pos2]| painter.add(egui::Shape::line(points.to_vec(), stroke));
+        match self {
+            Self::Files => {
+                line(&[p(-6., -6.), p(-8., -6.), p(-8., 8.), p(3., 8.)]);
+                line(&[
+                    p(-4., -9.),
+                    p(3., -9.),
+                    p(8., -4.),
+                    p(8., 5.),
+                    p(-4., 5.),
+                    p(-4., -9.),
+                ]);
+                line(&[p(3., -9.), p(3., -4.), p(8., -4.)]);
+            }
+            Self::Search => {
+                painter.circle_stroke(p(-2., -2.), 6.2, stroke);
+                painter.line_segment([p(2.5, 2.5), p(8., 8.)], stroke);
+            }
+            Self::History => {
+                painter.circle_stroke(center, 8., stroke);
+                line(&[p(0., -5.), center, p(4., 2.5)]);
+            }
+            Self::Review => {
+                line(&[
+                    p(-8., -7.),
+                    p(8., -7.),
+                    p(8., 4.),
+                    p(-1., 4.),
+                    p(-6., 8.),
+                    p(-6., 4.),
+                    p(-8., 4.),
+                    p(-8., -7.),
+                ]);
+                painter.line_segment([p(-4., -2.), p(4., -2.)], stroke);
+            }
+        }
+    }
 }
 #[derive(Default)]
 struct Folder {
@@ -360,6 +403,75 @@ fn destination(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(target)
 }
 impl Navigator {
+    pub fn focus_panel(&mut self) {
+        self.focus_query = self.tab == Tab::Search;
+    }
+
+    pub fn rail(&mut self, ctx: &egui::Context, expanded: bool) -> Option<bool> {
+        egui::SidePanel::left("activity-bar")
+            .exact_width(42.)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(crate::ui::CHROME)
+                    .inner_margin(egui::Margin::symmetric(4, 5)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.;
+                let mut visibility = None;
+                for (tab, label) in [
+                    (Tab::Files, "工程文件"),
+                    (Tab::Search, "搜索"),
+                    (Tab::History, "版本历史"),
+                    (Tab::Review, "批注"),
+                ] {
+                    let selected = expanded && self.tab == tab;
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(34., 34.), egui::Sense::click());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
+                    });
+                    let visuals = ui.style().interact(&response);
+                    if selected || response.hovered() || response.has_focus() {
+                        ui.painter().rect_filled(
+                            rect,
+                            5.,
+                            if selected {
+                                ui.visuals().selection.bg_fill
+                            } else {
+                                visuals.weak_bg_fill
+                            },
+                        );
+                    }
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(
+                            rect.shrink(0.5),
+                            5.,
+                            visuals.fg_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    tab.icon(
+                        ui.painter(),
+                        rect.center(),
+                        if selected {
+                            ui.visuals().hyperlink_color
+                        } else if response.hovered() || response.has_focus() {
+                            visuals.fg_stroke.color
+                        } else {
+                            ui.visuals().weak_text_color()
+                        },
+                    );
+                    if response.on_hover_text(label).clicked() {
+                        self.tab = tab;
+                        visibility = Some(!selected);
+                    }
+                }
+                visibility
+            })
+            .inner
+    }
+
     pub fn modal_open(&self) -> bool {
         self.dialog.is_some()
     }
@@ -538,45 +650,27 @@ impl Navigator {
         versions: &mut Versions,
     ) -> Result<()> {
         self.update(e);
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 6.) / 4.;
-            ui.spacing_mut().item_spacing.x = 2.;
-            ui.spacing_mut().button_padding.x = 1.;
-            for (tab, name) in [
-                (Tab::Files, "工程"),
-                (Tab::Search, "搜索"),
-                (Tab::History, "历史"),
-                (Tab::Review, "批注"),
-            ] {
-                if ui
-                    .add_sized(
-                        [width, 25.],
-                        egui::Button::new(name)
-                            .frame(false)
-                            .selected(self.tab == tab),
-                    )
-                    .clicked()
-                {
-                    self.tab = tab;
-                    if self.tab == Tab::Search {
-                        self.focus_query = true;
-                    }
-                }
-            }
-        });
-        ui.separator();
         match self.tab {
             Tab::Review => self.reviews.pane(ui, e, view)?,
             Tab::History => versions.pane(ui, e)?,
             Tab::Search => {
+                ui.strong("搜索");
                 if let Some(p) = &self.search_file {
                     ui.small(p.display().to_string());
                     if ui.small_button("搜索整个工程").clicked() {
                         self.search_file = None;
                     }
                 }
-                let search =
-                    ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("搜索工程文本"));
+                let hint = if self.search_file.is_some() {
+                    "搜索当前文件"
+                } else {
+                    "搜索工程文本"
+                };
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text(hint)
+                        .desired_width(f32::INFINITY),
+                );
                 if self.focus_query {
                     search.request_focus();
                     self.focus_query = false;
@@ -638,7 +732,7 @@ impl Navigator {
             }
             Tab::Files => {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("文件树").strong());
+                    ui.strong("工程文件");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("＋", |ui| {
                             if ui.button("新建文件…").clicked() {
@@ -671,7 +765,7 @@ impl Navigator {
                 egui::ScrollArea::vertical()
                     .id_salt("files")
                     .max_height((h * 0.55).max(65.))
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         if self.snapshot.is_none() {
                             ui.label(e.main.display().to_string());

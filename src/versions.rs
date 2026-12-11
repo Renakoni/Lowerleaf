@@ -337,7 +337,7 @@ impl Versions {
             let (r, f) = (root.clone(), file.clone());
             self.spawn(&ctx, move || Ok(Reply::List(history(&r, &f)?)));
         }
-        ui.heading("版本历史");
+        ui.strong("版本历史");
         ui.small(e.file.display().to_string());
         ui.separator();
         if !self.note.is_empty() {

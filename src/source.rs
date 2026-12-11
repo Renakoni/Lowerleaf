@@ -273,6 +273,7 @@ pub fn pane(
     );
     let mut forward = false;
     ui.horizontal(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(6., 2.);
         ui.label(RichText::new(e.file.to_string_lossy()).strong())
             .on_hover_text(e.root.join(&e.file).display().to_string());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

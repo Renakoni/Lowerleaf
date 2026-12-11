@@ -542,6 +542,32 @@ impl App {
             self.message = Some(format!("{err:#}"));
         }
     }
+    fn set_sidebar(&mut self, ctx: &Gui, open: bool) -> Result<()> {
+        if open {
+            self.nav.focus_panel();
+        } else if let Some(e) = &self.editor
+            && (!Target::on_paper(e, self.view, self.blank_start)
+                || self.blank_start
+                || e.inline.is_some()
+                || e.block.is_some())
+        {
+            ctx.memory_mut(|m| m.request_focus(insert::widget_id(e, self.blank_start)));
+        }
+        if self.prefs.sidebar != open {
+            self.prefs.sidebar = open;
+            self.prefs.save()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn activity_bar(&mut self, ctx: &Gui) {
+        if self.editor.is_some()
+            && let Some(open) = self.nav.rail(ctx, self.prefs.sidebar)
+        {
+            let result = self.set_sidebar(ctx, open);
+            self.record(result);
+        }
+    }
     fn save(&mut self, ctx: &Gui, as_new: bool) -> Result<bool> {
         let e = self.editor.as_mut().context("没有可保存的稿件")?;
         if !as_new && e.untitled.is_none() {
@@ -838,8 +864,7 @@ impl App {
                 });
             }
             Command::Sidebar => {
-                self.prefs.sidebar = !self.prefs.sidebar;
-                self.prefs.save()?;
+                self.set_sidebar(ctx, !self.prefs.sidebar)?;
             }
             Command::FileNew | Command::FolderNew | Command::ImportFile => {
                 self.prefs.sidebar = true;
@@ -1563,50 +1588,19 @@ impl App {
         let mut cmd = None;
         self.menu_open = false;
         egui::TopBottomPanel::top("menu")
-            .exact_height(42.)
+            .exact_height(28.)
             .frame(
                 egui::Frame::new()
-                    .fill(super::ui::PANEL)
-                    .inner_margin(egui::Margin::symmetric(14, 7)),
+                    .fill(super::ui::CHROME)
+                    .inner_margin(egui::Margin::symmetric(5, 2)),
             )
             .show(ctx, |ui| {
+                ui.spacing_mut().interact_size.y = 24.;
                 egui::menu::bar(ui, |ui| {
-                    ui.spacing_mut().button_padding = egui::vec2(7., 4.);
-                    ui.spacing_mut().item_spacing.x = 4.;
-                    let (rect, toggle) =
-                        ui.allocate_exact_size(egui::vec2(29., 25.), egui::Sense::click());
-                    let expanded = self.prefs.sidebar;
-                    let action = if expanded {
-                        "收起侧栏"
-                    } else {
-                        "展开侧栏"
-                    };
-                    toggle.widget_info(|| {
-                        egui::WidgetInfo::selected(egui::WidgetType::Button, true, expanded, action)
-                    });
-                    let style = ui.style().interact(&toggle);
-                    if toggle.hovered() || toggle.has_focus() {
-                        ui.painter().rect_filled(rect, 3., style.weak_bg_fill);
-                    }
-                    let icon = egui::Rect::from_center_size(rect.center(), egui::vec2(17., 13.));
-                    let stroke = egui::Stroke::new(1.4_f32, style.fg_stroke.color);
-                    ui.painter()
-                        .rect_stroke(icon, 2., stroke, egui::StrokeKind::Inside);
-                    let rail = egui::Rect::from_min_max(
-                        icon.min + egui::vec2(2., 2.),
-                        egui::pos2(icon.left() + 6., icon.bottom() - 2.),
-                    );
-                    if expanded {
-                        ui.painter().rect_filled(rail, 1., stroke.color);
-                    } else {
-                        ui.painter().vline(rail.right(), rail.y_range(), stroke);
-                    }
-                    if toggle.on_hover_text(format!("{action} · F9")).clicked() {
-                        cmd = Some(Command::Sidebar);
-                    }
-                    ui.separator();
+                    ui.spacing_mut().button_padding = egui::vec2(8., 2.);
+                    ui.spacing_mut().item_spacing.x = 1.;
                     for &(name, items) in MENUS {
-                        let menu = ui.menu_button(RichText::new(name).size(15.), |ui| {
+                        let menu = ui.menu_button(RichText::new(name).size(14.), |ui| {
                             if name == "文件" && !self.file_menu_open {
                                 self.recent = crate::recent::load();
                             }
@@ -1627,19 +1621,6 @@ impl App {
                         if name == "文件" {
                             self.file_menu_open = menu.inner.is_some();
                         }
-                    }
-                    if let Some(e) = &self.editor {
-                        ui.separator();
-                        let name = if let Some(draft) = &e.untitled {
-                            draft.project_name.as_deref().unwrap_or("未命名稿件")
-                        } else {
-                            e.root
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("工程")
-                        };
-                        ui.label(RichText::new(name).size(14.))
-                            .on_hover_text(e.root.display().to_string());
                     }
                 });
             });

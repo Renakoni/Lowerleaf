@@ -12,7 +12,8 @@ const INK: Color32 = Color32::from_rgb(35, 45, 42);
 const MUTED: Color32 = Color32::from_rgb(166, 181, 192);
 pub(crate) const GREEN: Color32 = Color32::from_rgb(30, 109, 87);
 const DESK: Color32 = Color32::from_rgb(208, 214, 218);
-pub(crate) const PANEL: Color32 = Color32::from_rgb(33, 44, 56);
+pub(crate) const CHROME: Color32 = Color32::from_rgb(33, 37, 41);
+pub(crate) const PANEL: Color32 = Color32::from_rgb(40, 45, 49);
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, entry: Option<PathBuf>) -> Self {
@@ -64,10 +65,10 @@ impl App {
         style.visuals.panel_fill = PANEL;
         style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(213, 223, 231);
         style.visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(225, 232, 237);
-        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(53, 68, 81);
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(63, 82, 95);
-        style.visuals.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(65, 79, 91);
-        style.visuals.extreme_bg_color = Color32::from_rgb(24, 33, 43);
+        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(53, 59, 64);
+        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(65, 73, 79);
+        style.visuals.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(65, 72, 78);
+        style.visuals.extreme_bg_color = Color32::from_rgb(27, 31, 35);
         style.visuals.hyperlink_color = Color32::from_rgb(134, 215, 192);
         style.visuals.text_cursor.stroke.color = Color32::from_rgb(141, 226, 199);
         style.visuals.selection.bg_fill = Color32::from_rgb(50, 99, 93);
@@ -178,11 +179,12 @@ fn proof_toolbar(ui: &mut egui::Ui, e: &mut Editor, zoom: &mut f32) -> Result<bo
     let pages = e.edition.as_ref().map_or(0, |d| d.pages.len());
     egui::Frame::new()
         .fill(PANEL)
-        .inner_margin(egui::Margin::symmetric(9, 5))
+        .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().button_padding = vec2(7., 3.);
+                ui.spacing_mut().button_padding = vec2(6., 2.);
+                ui.spacing_mut().item_spacing.x = 4.;
                 refresh = ui
                     .add(
                         egui::Button::new(RichText::new("重新排版").color(Color32::WHITE))
@@ -930,6 +932,9 @@ impl eframe::App for App {
             {
                 self.message = Some(err.to_string());
             }
+        }
+        self.activity_bar(ctx);
+        if let Some(e) = &mut self.editor {
             let w = ctx.available_rect().width();
             if self.prefs.sidebar {
                 egui::SidePanel::left("project-navigation")
@@ -937,6 +942,7 @@ impl eframe::App for App {
                     .width_range(147.0..=(w * 0.34).max(147.))
                     .frame(egui::Frame::new().fill(PANEL).inner_margin(9))
                     .show(ctx, |ui| {
+                        ui.set_width(ui.available_width());
                         if let Err(err) = self.nav.pane(ui, e, &mut self.view, &mut self.versions) {
                             self.message = Some(err.to_string());
                         }
@@ -953,8 +959,8 @@ impl eframe::App for App {
             }
             let format = self.format.take();
             let source_frame = egui::Frame::new()
-                .fill(Color32::from_rgb(26, 35, 46))
-                .inner_margin(egui::Margin::symmetric(10, 7));
+                .fill(Color32::from_rgb(29, 33, 37))
+                .inner_margin(egui::Margin::symmetric(10, 3));
             let mut locate = false;
             let mut export = false;
             let mut source = |ui: &mut egui::Ui, e: &mut Editor| {
