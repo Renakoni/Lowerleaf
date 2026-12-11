@@ -305,7 +305,7 @@ enum Dialog {
 #[derive(Default)]
 pub struct Navigator {
     tab: Tab,
-    reviews: crate::review::Review,
+    pub reviews: crate::review::Review,
     query: String,
     search_file: Option<PathBuf>,
     focus_query: bool,

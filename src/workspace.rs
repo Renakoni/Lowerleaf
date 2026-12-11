@@ -310,7 +310,6 @@ impl App {
         }
         if e.reviewing {
             self.nav.review();
-            self.prefs.sidebar = true;
         }
         self.editor = Some(e);
         self.view = view;
@@ -496,7 +495,6 @@ impl App {
         let notes = self.nav.import_notes(e, &package.root)?;
         e.set_review(true)?;
         self.nav.review();
-        self.prefs.sidebar = true;
         self.message = Some(format!("已导入 {changes} 条段落建议、{notes} 条批注"));
         Ok(())
     }
@@ -626,7 +624,6 @@ impl App {
                 let e = self.editor.as_mut().unwrap();
                 e.set_review(!e.reviewing)?;
                 if e.reviewing {
-                    self.prefs.sidebar = true;
                     self.nav.review();
                 } else {
                     self.nav.files();
@@ -639,8 +636,6 @@ impl App {
                 let t = Target::capture(ctx, e, self.view, self.blank_start)?;
                 self.nav.capture_note(e, t.range)?;
                 self.focus = false;
-                self.prefs.sidebar = true;
-                self.nav.review();
             }
             Command::Settings => {
                 let e = self.editor.as_mut().unwrap();

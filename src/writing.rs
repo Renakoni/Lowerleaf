@@ -94,11 +94,15 @@ pub fn body(source: &str, chapter: bool) -> Option<Range<usize>> {
     Some(start..start + content.len())
 }
 
+pub enum WidgetLayout<'a> {
+    Paper(FontId, usize),
+    Source(&'a mut dyn FnMut(&Ui, &str, f32) -> std::sync::Arc<egui::Galley>),
+}
 pub fn widget(
     ui: &mut Ui,
     text: &mut String,
     id: Id,
-    font: Option<(FontId, usize)>,
+    layout: WidgetLayout<'_>,
     focus: bool,
     format: Option<Format>,
     interactive: bool,
@@ -138,38 +142,43 @@ pub fn widget(
         .frame(false)
         .interactive(interactive)
         .desired_width(f32::INFINITY)
-        .desired_rows(font.as_ref().map_or(30, |(_, rows)| *rows));
-    let mut out = if let Some((font, _)) = font {
-        let mut layout = |ui: &Ui, text: &str, width: f32| {
-            let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = width;
-            for line in text.split_inclusive('\n') {
-                let mut style = egui::TextFormat::simple(font.clone(), ui.visuals().text_color());
-                style.font_id.size *= crate::blocks::heading_scale(line);
-                // Preserve character indices while drawing layout marks with a
-                // normal space that every paper font contains.
-                job.append(&crate::blocks::typeset_line(line), 0., style);
-            }
-            if text.is_empty() {
-                job.append(
-                    "",
-                    0.,
-                    egui::TextFormat::simple(font.clone(), ui.visuals().text_color()),
-                );
-            }
-            ui.fonts(|f| f.layout_job(job))
-        };
-        editor
-            .hint_text("开始写作…")
-            .font(font.clone())
-            .margin(egui::Margin::ZERO)
-            .layouter(&mut layout)
-            .show(ui)
-    } else {
-        editor
+        .desired_rows(match &layout {
+            WidgetLayout::Source(_) => 30,
+            WidgetLayout::Paper(_, rows) => *rows,
+        });
+    let mut out = match layout {
+        WidgetLayout::Paper(font, _) => {
+            let mut layout = |ui: &Ui, text: &str, width: f32| {
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = width;
+                for line in text.split_inclusive('\n') {
+                    let mut style =
+                        egui::TextFormat::simple(font.clone(), ui.visuals().text_color());
+                    style.font_id.size *= crate::blocks::heading_scale(line);
+                    // Preserve character indices while drawing layout marks with a
+                    // normal space that every paper font contains.
+                    job.append(&crate::blocks::typeset_line(line), 0., style);
+                }
+                if text.is_empty() {
+                    job.append(
+                        "",
+                        0.,
+                        egui::TextFormat::simple(font.clone(), ui.visuals().text_color()),
+                    );
+                }
+                ui.fonts(|f| f.layout_job(job))
+            };
+            editor
+                .hint_text("开始写作…")
+                .font(font.clone())
+                .margin(egui::Margin::ZERO)
+                .layouter(&mut layout)
+                .show(ui)
+        }
+        WidgetLayout::Source(layout) => editor
             .font(egui::TextStyle::Monospace)
-            .layouter(&mut crate::source::highlight)
-            .show(ui)
+            .layouter(layout)
+            .show(ui),
     };
     if let Some(r) = inner {
         out.state.cursor.set_char_range(Some(CCursorRange::two(
@@ -451,7 +460,15 @@ pub fn edit_block(ui: &mut Ui, e: &mut Editor, range: Range<usize>, field: Block
         || (FontId::new(19., egui::FontFamily::Name("paper".into())), 16),
         |font| (font, 1),
     );
-    let out = widget(ui, &mut text, id, Some(style), focus, format, true);
+    let out = widget(
+        ui,
+        &mut text,
+        id,
+        WidgetLayout::Paper(style.0, style.1),
+        focus,
+        format,
+        true,
+    );
     changed |= out.response.changed();
     if !changed {
         return range.end;

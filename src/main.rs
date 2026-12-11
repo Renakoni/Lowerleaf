@@ -16,6 +16,7 @@ mod preferences;
 mod project;
 mod proof;
 mod review;
+mod review_paper;
 mod revisions;
 mod source;
 mod typeset;

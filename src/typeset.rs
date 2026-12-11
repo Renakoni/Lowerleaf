@@ -88,18 +88,23 @@ pub fn engine(source: &str) -> &'static str {
     "-lualatex"
 }
 
-pub struct ReviewMark {
-    pub id: String,
-    pub file: PathBuf,
-    pub span: Range<usize>,
-    pub line: usize,
-    last_line: usize,
+pub struct Passage {
+    pub page: usize,
+    pub bounds: [f32; 4],
+    pub emphasis: Vec<[f32; 4]>,
 }
-type ReviewBox = (usize, [f32; 4]);
+
+pub struct ReviewMark {
+    pub change: crate::revisions::Change,
+    pub line: usize,
+    pub old: Vec<Passage>,
+    pub new: Vec<Passage>,
+}
 
 pub struct Edition {
     pub review_marks: Vec<ReviewMark>,
-    review_pages: Vec<std::sync::OnceLock<Vec<ReviewBox>>>,
+    pub original: Option<Arc<Edition>>,
+    review_textures: Mutex<HashMap<usize, Option<eframe::egui::TextureHandle>>>,
     pub inputs: Arc<Inputs>,
     pub pages: Vec<Page>,
     pub pdf: PathBuf,
@@ -108,75 +113,199 @@ pub struct Edition {
 }
 
 impl Edition {
-    fn mark_changes(&mut self, root: &Path, stop: &AtomicBool) -> Result<()> {
-        let set = crate::revisions::Revisions::load(root)?;
-        for file in set.pending.iter().map(|c| &c.file).collect::<BTreeSet<_>>() {
-            let Some(source) = self.inputs.texts.get(file) else {
-                continue;
-            };
-            let disk = fs::read_to_string(root.join(file))?;
-            if set.project(file, disk.clone()) != *source {
+    /// Capture native typeset regions, including math, under the SyncTeX identity
+    /// for this file. A uniquely matched literal paragraph also includes soft wraps.
+    fn passages(&self, file: &Path, span: Range<usize>, changed: &[Range<usize>]) -> Vec<Passage> {
+        let source = &self.inputs.texts[file];
+        let text = source[span.clone()].trim_end();
+        if let Some(body) = source.find(r"\begin{document}")
+            && span.end <= body
+        {
+            return vec![];
+        }
+        let first = source[..span.start].matches('\n').count() + 1;
+        let last = first + text.matches('\n').count();
+        let Some((alias, _)) = self.sync.aliases.values().find(|(_, p)| p == file) else {
+            return vec![];
+        };
+        let needle = crate::blocks::title(text)
+            .unwrap_or(text)
+            .split_whitespace()
+            .collect::<String>();
+        let mut areas = std::collections::BTreeMap::<usize, Vec<[f32; 4]>>::new();
+        for line in first..=last {
+            if !text.is_empty()
+                && mapping::line_range(source, line).is_some_and(|r| source[r].trim().is_empty())
+            {
                 continue;
             }
-            for (change, span) in set.spans(file, &disk) {
+            for (p, b) in self.forward_boxes(line, alias).unwrap_or_default() {
+                if let Some(page) = self.pages.get(p)
+                    && (span.is_empty()
+                        || self.contains_source_line(p, file, line)
+                        || self.contains_source_line(p, file, line + 1))
+                    && b.iter().all(|v| v.is_finite())
+                    && b[0] < b[2]
+                    && b[1] < b[3]
+                    && b[1] < page.size[1]
+                    && b[3] > 0.
+                {
+                    areas.entry(p).or_default().push(b);
+                }
+            }
+        }
+        let mut result = Vec::new();
+        for (p, boxes) in areas {
+            let page = &self.pages[p];
+            let touches = |a: [f32; 4], b: [f32; 4]| {
+                a[0] <= b[2] + 1. && a[2] >= b[0] - 1. && a[1] <= b[3] + 1. && a[3] >= b[1] - 1.
+            };
+            let matched = (!needle.is_empty())
+                .then(|| mapping::paragraph_words(&page.words, &needle))
+                .flatten()
+                .filter(|(_, r)| boxes.iter().any(|b| touches(*b, *r)));
+            let mut rect = matched.map(|(_, b)| b).unwrap_or_else(|| {
+                boxes
+                    .into_iter()
+                    .reduce(|a, b| {
+                        [
+                            a[0].min(b[0]),
+                            a[1].min(b[1]),
+                            a[2].max(b[2]),
+                            a[3].max(b[3]),
+                        ]
+                    })
+                    .unwrap()
+            });
+            rect = [
+                (rect[0] - 1.).clamp(0., page.size[0]),
+                (rect[1] - 1.).clamp(0., page.size[1]),
+                (rect[2] + 1.).clamp(0., page.size[0]),
+                (rect[3] + 1.).clamp(0., page.size[1]),
+            ];
+            if rect[0] >= rect[2] || rect[1] >= rect[3] {
+                continue;
+            }
+            let mut emphasis = Vec::new();
+            for (i, w) in page
+                .words
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| touches(w.bounds, rect))
+            {
+                if (first..=last).any(|n| {
+                    mapping::locate(source, n, page, i).is_some_and(|r| {
+                        changed
+                            .iter()
+                            .any(|c| span.start + c.start < r.end && span.start + c.end > r.start)
+                    })
+                }) {
+                    emphasis.push(w.bounds);
+                }
+            }
+            result.push(Passage {
+                page: p,
+                bounds: rect,
+                emphasis,
+            });
+        }
+        result
+    }
+    fn mark_changes(
+        &mut self,
+        root: &Path,
+        disk: &Inputs,
+        original: Option<Arc<Edition>>,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        let set = crate::revisions::Revisions::load(root)?;
+        for file in set.pending.iter().map(|c| &c.file).collect::<BTreeSet<_>>() {
+            let (Some(proposed), Some(accepted)) =
+                (self.inputs.texts.get(file), disk.texts.get(file))
+            else {
+                continue;
+            };
+            if set.project(file, accepted.clone()) != *proposed {
+                continue;
+            }
+            let mut delta = 0isize;
+            for (change, span) in set.spans(file, accepted) {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                let first = source[..span.start].bytes().filter(|b| *b == b'\n').count() + 1;
-                let (_, changed) = mapping::changed_bytes(&change.old, &change.new);
-                let line = first + change.new[..changed.start].matches('\n').count();
-                let last_line =
-                    line.max(first + source[span.clone()].trim_end().matches('\n').count());
+                let old_start = span
+                    .start
+                    .checked_add_signed(-delta)
+                    .context("原段位置已更新")?;
+                delta += change.new.len() as isize - change.old.len() as isize;
+                let old_range = old_start..old_start + change.old.len();
+                let [removed, added] = crate::review::word_changes(&change.old, &change.new);
+                let old = original
+                    .as_ref()
+                    .filter(|_| !old_range.is_empty())
+                    .map_or_else(Vec::new, |doc| doc.passages(file, old_range, &removed));
+                let new = self.passages(file, span.clone(), &added);
                 self.review_marks.push(ReviewMark {
-                    id: change.id.clone(),
-                    file: file.clone(),
-                    span,
-                    line,
-                    last_line,
+                    change: change.clone(),
+                    line: proposed[..span.start].matches('\n').count() + 1,
+                    old,
+                    new,
                 });
             }
         }
-        if !self.review_marks.is_empty() {
-            self.review_pages
-                .resize_with(self.pages.len(), Default::default);
-        }
+        self.original = original;
         Ok(())
     }
-    pub fn review_boxes(&self, page: usize) -> &[ReviewBox] {
-        self.review_pages
-            .get(page)
-            .and_then(|p| p.get())
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+    pub fn original_texture(&self, page: usize) -> Option<eframe::egui::TextureHandle> {
+        self.original
+            .as_ref()?
+            .review_textures
+            .lock()
+            .ok()?
+            .get(&page)
+            .cloned()
+            .flatten()
+    }
+    pub fn excerpt_failed(&self, page: usize) -> bool {
+        self.original
+            .as_ref()
+            .is_some_and(|d| matches!(d.review_textures.lock().unwrap().get(&page), Some(None)))
+    }
+    pub fn prepare_excerpts(&self, page: usize, ctx: &eframe::egui::Context) {
+        let Some(original) = &self.original else {
+            return;
+        };
+        for mark in &self.review_marks {
+            if mark.new.first().is_some_and(|new| new.page == page) {
+                for old in &mark.old {
+                    if original
+                        .review_textures
+                        .lock()
+                        .unwrap()
+                        .contains_key(&old.page)
+                    {
+                        continue;
+                    }
+                    let tex = original
+                        .raster_named(old.page, &AtomicBool::new(false), "original")
+                        .ok()
+                        .map(|image| {
+                            ctx.load_texture(
+                                "original-proof",
+                                image,
+                                eframe::egui::TextureOptions::LINEAR,
+                            )
+                        });
+                    original
+                        .review_textures
+                        .lock()
+                        .unwrap()
+                        .insert(old.page, tex);
+                }
+            }
+        }
     }
     pub fn inspect_paint(&self, page: usize) {
-        if let Some(slot) = self.review_pages.get(page) {
-            slot.get_or_init(|| {
-                self.review_marks
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, m)| {
-                        let (tag, (alias, _)) = self
-                            .sync
-                            .aliases
-                            .iter()
-                            .find(|(_, (_, file))| *file == m.file)?;
-                        let (_, line) = self
-                            .sync
-                            .page_lines
-                            .get(&(page + 1))?
-                            .range((*tag, m.line)..=(*tag, m.last_line))
-                            .next()?;
-                        let (_, b) = self
-                            .forward_boxes(*line, alias)
-                            .ok()?
-                            .into_iter()
-                            .find(|(p, _)| *p == page)?;
-                        Some((i, b))
-                    })
-                    .collect()
-            });
-        }
         let p = &self.pages[page];
         p.paint
             .get_or_init(|| crate::proof::Paint::read(&self.pdf, page, p.size));
@@ -192,7 +321,15 @@ impl Edition {
     }
 
     pub fn raster(&self, page: usize, stop: &AtomicBool) -> Result<eframe::egui::ColorImage> {
-        let prefix = self.dir.path().join(format!("page-{}", page + 1));
+        self.raster_named(page, stop, "page")
+    }
+    fn raster_named(
+        &self,
+        page: usize,
+        stop: &AtomicBool,
+        name: &str,
+    ) -> Result<eframe::egui::ColorImage> {
+        let prefix = self.dir.path().join(format!("{name}-{}", page + 1));
         let png = prefix.with_extension("png");
         if !png.is_file() {
             let mut cmd = command("pdftoppm");
@@ -553,7 +690,8 @@ impl Compiler {
         check(cmd, stop, 40)?;
         Ok(Edition {
             review_marks: Vec::new(),
-            review_pages: Vec::new(),
+            review_textures: Default::default(),
+            original: None,
             pages: mapping::pages(&fs::read_to_string(xml)?)?,
             inputs,
             pdf,
@@ -601,6 +739,7 @@ impl Worker {
                     return;
                 }
             };
+            let mut accepted_edition: Option<Arc<Edition>> = None;
             let mut observed = None;
             let mut previous_revision = 0;
             while !cancelled.load(Ordering::Relaxed) {
@@ -630,7 +769,24 @@ impl Worker {
                             .compile(&root, &main, input.clone(), &cancelled)
                             .and_then(|mut doc| {
                                 if reviewing && latest.load(Ordering::Acquire) == rev {
-                                    doc.mark_changes(&root, &cancelled)?;
+                                    let disk = Arc::new(Inputs::read(&root, &main)?);
+                                    if *disk != *input
+                                        && !accepted_edition
+                                            .as_ref()
+                                            .is_some_and(|d| d.inputs == disk)
+                                    {
+                                        accepted_edition = Compiler::new()
+                                            .and_then(|mut c| {
+                                                c.compile(&root, &main, disk.clone(), &cancelled)
+                                            })
+                                            .ok()
+                                            .map(Arc::new);
+                                    }
+                                    let original = accepted_edition
+                                        .as_ref()
+                                        .filter(|d| d.inputs == disk)
+                                        .cloned();
+                                    doc.mark_changes(&root, &disk, original, &cancelled)?;
                                 }
                                 Ok(doc)
                             });
@@ -646,7 +802,13 @@ impl Worker {
                             continue;
                         }
                         match result {
-                            Ok(edition) => publish(rev, Event::Built(Arc::new(edition))),
+                            Ok(edition) => {
+                                let edition = Arc::new(edition);
+                                if !reviewing {
+                                    accepted_edition = Some(edition.clone());
+                                }
+                                publish(rev, Event::Built(edition));
+                            }
                             Err(e) => publish(rev, Event::Error(format!("{e:#}"))),
                         }
                     }

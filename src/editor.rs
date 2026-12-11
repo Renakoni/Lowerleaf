@@ -199,7 +199,7 @@ pub struct Editor {
     pub revisions: Revisions,
     pub edit_epoch: u64,
     pub selected_change: Option<String>,
-    pub show_review_pane: bool,
+    pub accepted_text: String,
     pub root: PathBuf,
     pub main: PathBuf,
     pub file: PathBuf,
@@ -291,6 +291,7 @@ impl Editor {
             while let Ok(first) = pending_inspections.recv() {
                 let (doc, page) = pending_inspections.try_iter().last().unwrap_or(first);
                 doc.inspect_paint(page);
+                doc.prepare_excerpts(page, &repaint);
                 repaint.request_repaint();
             }
         });
@@ -312,7 +313,8 @@ impl Editor {
                 if result.is_ok() && editing_on_page {
                     doc.inspect_paint(page);
                 }
-                let inspect = result.is_ok() && doc.pages[page].paint.get().is_none();
+                let inspect = result.is_ok()
+                    && (doc.pages[page].paint.get().is_none() || !doc.review_marks.is_empty());
                 if raster_tx
                     .send(Raster {
                         revision,
@@ -335,7 +337,7 @@ impl Editor {
             revisions: Revisions::default(),
             edit_epoch: 0,
             selected_change: None,
-            show_review_pane: false,
+            accepted_text: String::new(),
             root,
             main,
             file,
@@ -500,6 +502,16 @@ impl Editor {
             Ok(text)
         }
     }
+    fn load_file(&mut self, file: &Path) -> Result<String> {
+        let raw = fs::read_to_string(self.root.join(file))?;
+        if self.reviewing {
+            self.revisions = Revisions::load(&self.root)?;
+            self.accepted_text.clone_from(&raw);
+            Ok(self.revisions.project(file, raw))
+        } else {
+            Ok(raw)
+        }
+    }
     pub fn current_inputs(&self) -> Result<Inputs> {
         Revisions::inputs(&self.root, &self.main, self.reviewing)
     }
@@ -523,6 +535,7 @@ impl Editor {
             Revisions::default()
         };
         let disk = fs::read_to_string(self.root.join(&self.file))?;
+        self.accepted_text = if active { disk.clone() } else { String::new() };
         let text = set.project(&self.file, disk);
         let keep_page = !self.pending
             && self.error.is_none()
@@ -608,7 +621,7 @@ impl Editor {
         }
         ensure!(self.inline.is_none(), "请先提交或取消页面文字");
         self.save()?;
-        let text = self.current_text(file)?;
+        let text = self.load_file(file)?;
         self.block = None;
         self.paper_cursor = false;
         self.clear_preview();
@@ -626,7 +639,7 @@ impl Editor {
         } else {
             self.file.clone()
         };
-        let text = self.current_text(&file)?;
+        let text = self.load_file(&file)?;
         self.file = file;
         self.base = text.clone();
         self.draft = text;
@@ -662,7 +675,12 @@ impl Editor {
                 self.revisions = set;
             }
             if let Ok(raw) = fs::read_to_string(self.root.join(&self.file))
-                && let text = self.revisions.project(&self.file, raw)
+                && let text = {
+                    if self.reviewing {
+                        self.accepted_text.clone_from(&raw);
+                    }
+                    self.revisions.project(&self.file, raw)
+                }
                 && text != self.base
             {
                 if self.dirty() || self.inline.is_some() || self.block.is_some() {

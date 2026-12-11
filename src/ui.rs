@@ -334,7 +334,57 @@ fn page_view(
     zoom: &mut f32,
     view: &mut View,
     format: Option<Format>,
+    notes: &mut crate::review::Review,
 ) -> Result<()> {
+    if e.reviewing {
+        let mut jump = None;
+        let mut decision = None;
+        for c in &e.revisions.pending {
+            let unplaced = e
+                .edition
+                .as_ref()
+                .and_then(|d| d.review_marks.iter().find(|m| &m.change == c))
+                .map_or(!e.pending, |m| m.new.is_empty());
+            if !unplaced {
+                continue;
+            }
+            ui.push_id(&c.id, |ui| {
+                ui.collapsing(format!("源码修订 · {}", c.file.display()), |ui| {
+                    if !c.old.is_empty() {
+                        ui.monospace(format!("− {}", c.old.trim_end()));
+                    }
+                    if !c.new.is_empty() {
+                        ui.monospace(format!("+ {}", c.new.trim_end()));
+                    }
+                    if let Some(accept) =
+                        crate::review::decisions(ui, !e.composing && !e.conflict && !e.dirty())
+                    {
+                        decision = Some((c.clone(), accept));
+                    }
+                    if ui.small_button("在源码中查看").clicked() {
+                        jump = Some(c.clone());
+                    }
+                })
+            });
+        }
+        if let Some((c, accept)) = decision {
+            e.decide(&c, accept)?;
+            return Ok(());
+        }
+        if let Some(c) = jump {
+            e.flush()?;
+            e.block = None;
+            e.switch(&c.file)?;
+            e.jump = e
+                .revisions
+                .spans(&e.file, &e.accepted_text)
+                .into_iter()
+                .find(|(ch, _)| ch.id == c.id)
+                .map(|(_, r)| r);
+            *view = View::Split;
+            return Ok(());
+        }
+    }
     let Some(doc) = e.edition.clone() else {
         ui.add_space(35.);
         ui.vertical_centered(|ui| {
@@ -355,7 +405,8 @@ fn page_view(
     let mut escape = false;
     let mut changed = false;
     let id = egui::Id::new(("paper-edit", &e.root, &e.file, e.edit_epoch, e.page));
-    if let Some(edit) = &mut e.inline
+    if !e.reviewing
+        && let Some(edit) = &mut e.inline
         && edit.docked
     {
         ui.horizontal(|ui| {
@@ -367,6 +418,13 @@ fn page_view(
                 .clicked();
         });
     }
+    let annotations = if e.reviewing {
+        notes.paper_notes(&doc, e.page)
+    } else {
+        Vec::new()
+    };
+    let sheet = crate::review_paper::Sheet::new(ui, &doc, e, size.x);
+    let mut decision = None;
     let mut paper = Rect::NOTHING;
     egui::ScrollArea::both()
         .id_salt(("paper-scroll", e.page))
@@ -375,14 +433,19 @@ fn page_view(
             ui.add_space(12.);
             ui.horizontal_top(|ui| {
                 ui.add_space(((ui.available_width() - size.x) * 0.5 - 5.).max(5.));
-                let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                let (whole, response) =
+                    ui.allocate_exact_size(size + vec2(0., sheet.extra()), Sense::click());
+                let rect = Rect::from_min_size(whole.min, size);
                 paper = rect;
                 if response.clicked() {
                     e.paper_cursor = true;
                 }
-                ui.painter()
-                    .rect_filled(rect.translate(vec2(1., 2.)), 0., Color32::from_gray(195));
-                ui.painter().rect_filled(rect, 0., Color32::WHITE);
+                ui.painter().rect_filled(
+                    whole.translate(vec2(1., 2.)),
+                    0.,
+                    Color32::from_gray(195),
+                );
+                ui.painter().rect_filled(whole, 0., Color32::WHITE);
                 let Some(texture) = &e.texture else {
                     ui.painter().text(
                         rect.center(),
@@ -393,40 +456,13 @@ fn page_view(
                     );
                     return;
                 };
-                ui.painter().image(
-                    texture.id(),
-                    rect,
-                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                    Color32::WHITE,
-                );
+                decision = sheet.paint(ui, e, &doc, rect, texture.id());
                 let scale = size.x / page.size[0];
-                if e.reviewing && !e.pending {
-                    for (index, b) in doc.review_boxes(e.page) {
-                        let mark = &doc.review_marks[*index];
-                        if !e.revisions.pending.iter().any(|c| c.id == mark.id) {
-                            continue;
-                        }
-                        let y = rect.top() + b[1] * scale;
-                        let x = rect.left() + 8.;
-                        let bar = Rect::from_min_size(
-                            pos2(x, y),
-                            vec2(3., ((b[3] - b[1]) * scale).max(13.)),
-                        );
-                        ui.painter().rect_filled(bar, 2., GREEN);
-                        if ui
-                            .interact(bar.expand(5.), ui.id().with(&mark.id), Sense::click())
-                            .on_hover_text("查看段落建议")
-                            .clicked()
-                        {
-                            e.selected_change = Some(mark.id.clone());
-                            e.show_review_pane = true;
-                        }
-                    }
-                }
                 if let Some((p, b, time)) = e.highlight
                     && p == e.page
                     && time.elapsed() < Duration::from_secs(4)
                 {
+                    let rect = sheet.paper_at(rect, b[1]);
                     let area = Rect::from_min_max(
                         rect.min + vec2(b[0], b[1]) * scale,
                         rect.min + vec2(b[2], b[3]) * scale,
@@ -440,13 +476,35 @@ fn page_view(
                         ui.scroll_to_rect(area, Some(egui::Align::Center));
                     }
                 }
-                let pointer_on_page = ui.rect_contains_pointer(rect);
+                for (index, b) in &annotations {
+                    let origin = sheet.paper_at(rect, b[1]).min;
+                    notes.underline(
+                        ui,
+                        *index,
+                        Rect::from_min_max(
+                            origin + vec2(b[0], b[1]) * scale,
+                            origin + vec2(b[2], b[3]) * scale,
+                        ),
+                    );
+                }
+                if response.clicked() {
+                    notes.caret_screen = response.interact_pointer_pos();
+                }
+                let pointer_on_page = ui.rect_contains_pointer(whole);
                 if let Some(mut b) = e.block.take() {
+                    let rect = sheet.paper_at(rect, b.anchor[1]);
                     let pos = rect.min + vec2(b.anchor[0], b.anchor[1]) * scale;
                     let width = (rect.right() - pos.x - rect.width() * 0.11).max(80.);
                     let texture_id = texture.id();
                     ui.painter().rect_filled(
-                        Rect::from_min_max(pos2(rect.left(), pos.y - 3.), rect.right_bottom()),
+                        Rect::from_min_max(
+                            pos2(rect.left(), pos.y - 3.),
+                            if sheet.extra() > 0. {
+                                pos2(rect.right(), rect.top() + b.anchor[2] * scale + 2.)
+                            } else {
+                                rect.right_bottom()
+                            },
+                        ),
                         0.,
                         Color32::WHITE,
                     );
@@ -484,7 +542,7 @@ fn page_view(
                     let old_bottom = (rect.top() + b.anchor[2] * scale + 1.).min(rect.bottom());
                     let new_bottom = panel.response.rect.bottom() + 1.;
                     let height = (rect.bottom() - old_bottom).min(rect.bottom() - new_bottom);
-                    if height > 0. {
+                    if height > 0. && sheet.extra() == 0. {
                         let target = Rect::from_min_size(
                             pos2(rect.left(), new_bottom),
                             vec2(rect.width(), height),
@@ -524,6 +582,7 @@ fn page_view(
                 }
                 let box_for = |w: &crate::mapping::Word| {
                     let [x, y, r, b] = w.bounds;
+                    let rect = sheet.paper_at(rect, y);
                     Rect::from_min_max(
                         rect.min + vec2(x * scale, y * scale),
                         rect.min + vec2(r * scale, b * scale),
@@ -557,10 +616,17 @@ fn page_view(
                             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
                             Color32::WHITE,
                         );
-                    } else if let Some((words, t)) = &e.echo
+                    } else if sheet.extra() == 0.
+                        && let Some((words, t)) = &e.echo
                         && page.words.get(words.clone()).is_some()
                     {
-                        let line = PaperLine::new(ui, page, words.clone(), rect, scale);
+                        let line = PaperLine::new(
+                            ui,
+                            page,
+                            words.clone(),
+                            sheet.paper_at(rect, page.words[words.start].bounds[1]),
+                            scale,
+                        );
                         let galley =
                             ui.painter()
                                 .layout_no_wrap(t.clone(), line.font, Color32::BLACK);
@@ -613,14 +679,26 @@ fn page_view(
                         });
                     }
                 } else if let Some(edit) = &mut e.inline {
-                    if edit.docked {
+                    if edit.docked && !e.reviewing {
                         if response.clicked() && !edit.composing {
                             enter = true;
                             click = response.interact_pointer_pos().and_then(word_at);
                         }
                         return;
                     }
-                    let line = PaperLine::new(ui, page, edit.words.clone(), rect, scale);
+                    let mut line = PaperLine::new(
+                        ui,
+                        page,
+                        edit.words.clone(),
+                        sheet.paper_at(rect, page.words[edit.words.start].bounds[1]),
+                        scale,
+                    );
+                    if edit.docked {
+                        line.field.max.x = (line.ink.right() + 20.)
+                            .max(line.field.left() + 75.)
+                            .min(rect.right());
+                        ui.painter().rect_filled(line.field, 2., Color32::WHITE);
+                    }
                     let mask = ui.painter().add(egui::Shape::Noop);
                     ui.scope_builder(
                         egui::UiBuilder::new()
@@ -642,7 +720,7 @@ fn page_view(
                                 && ui.input(|i| {
                                     i.pointer.primary_clicked()
                                         && i.pointer.interact_pos().is_some_and(|p| {
-                                            rect.contains(p)
+                                            whole.contains(p)
                                                 && pointer_on_page
                                                 && !line.field.contains(p)
                                         })
@@ -659,6 +737,10 @@ fn page_view(
             });
             ui.add_space(16.);
         });
+    if let Some((c, accept)) = decision {
+        e.decide(&c, accept)?;
+        return Ok(());
+    }
     if changed {
         e.inline_changed();
     }
@@ -667,7 +749,8 @@ fn page_view(
     } else if let Some((index, fraction)) = click {
         if !e.move_caret(index, fraction)? {
             *view = View::Split;
-        } else if let Some(edit) = &e.inline
+        } else if !e.reviewing
+            && let Some(edit) = &e.inline
             && !edit.docked
             && let Some(token) = e.jump.as_ref()
             && let Some((_, count, _)) = edit.caret
@@ -825,21 +908,22 @@ impl eframe::App for App {
                     });
                 });
             }
+            if e.reviewing
+                && let Err(err) = self.nav.reviews.sync(e)
+            {
+                self.message = Some(err.to_string());
+            }
             let w = ctx.available_rect().width();
             if self.prefs.sidebar {
-                egui::SidePanel::left(if e.reviewing {
-                    "review-navigation"
-                } else {
-                    "project-navigation"
-                })
-                .default_width(if e.reviewing { 285. } else { 206. })
-                .width_range(147.0..=(w * 0.34).max(147.))
-                .frame(egui::Frame::new().fill(PANEL).inner_margin(9))
-                .show(ctx, |ui| {
-                    if let Err(err) = self.nav.pane(ui, e, &mut self.view, &mut self.versions) {
-                        self.message = Some(err.to_string());
-                    }
-                });
+                egui::SidePanel::left("project-navigation")
+                    .default_width(206.)
+                    .width_range(147.0..=(w * 0.34).max(147.))
+                    .frame(egui::Frame::new().fill(PANEL).inner_margin(9))
+                    .show(ctx, |ui| {
+                        if let Err(err) = self.nav.pane(ui, e, &mut self.view, &mut self.versions) {
+                            self.message = Some(err.to_string());
+                        }
+                    });
             }
             if self.view != View::Proof {
                 self.blank_start = false;
@@ -863,6 +947,7 @@ impl eframe::App for App {
                     focus && e.block.is_none(),
                     if e.block.is_none() { format } else { None },
                     &self.prefs,
+                    &mut self.nav.reviews,
                 );
             };
             if self.view == View::Split {
@@ -928,16 +1013,20 @@ impl eframe::App for App {
                             && let Some(range) = writing::body(&e.draft, e.file != e.main)
                         {
                             writing::pane(ui, e, range, focus, format);
-                        } else if let Err(err) =
-                            page_view(ui, e, &mut self.zoom, &mut self.view, format)
-                        {
+                        } else if let Err(err) = page_view(
+                            ui,
+                            e,
+                            &mut self.zoom,
+                            &mut self.view,
+                            format,
+                            &mut self.nav.reviews,
+                        ) {
                             self.message = Some(err.to_string());
                         }
                     });
             }
-            if std::mem::take(&mut e.show_review_pane) {
-                self.prefs.sidebar = true;
-                self.nav.review();
+            if let Err(err) = self.nav.reviews.popup(ctx, e) {
+                self.message = Some(err.to_string());
             }
             if locate {
                 self.locate(ctx);

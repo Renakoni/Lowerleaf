@@ -1,7 +1,7 @@
 use crate::{
     editor::Editor,
     mapping, project,
-    revisions::{Anchor, Change, digest},
+    revisions::{Anchor, digest},
     workspace::View,
 };
 use anyhow::{Context, Result, ensure};
@@ -31,11 +31,18 @@ pub struct Review {
     notes: Vec<Note>,
     target: Option<Note>,
     focus_note: bool,
-    diff: Option<DiffCard>,
+    pub caret_screen: Option<egui::Pos2>,
+    open_note: Option<Note>,
+    paper_notes: Option<PaperNotes>,
     disk: Option<String>,
     checked: Option<Instant>,
     comment: String,
     resolved: bool,
+}
+struct PaperNotes {
+    edition: std::sync::Weak<crate::typeset::Edition>,
+    page: usize,
+    boxes: Vec<(usize, [f32; 4])>,
 }
 fn location(note: &Note, text: &str) -> Option<(usize, std::ops::Range<usize>)> {
     if let Some(anchor) = &note.anchor {
@@ -52,209 +59,106 @@ fn location(note: &Note, text: &str) -> Option<(usize, std::ops::Range<usize>)> 
     }
     Some((n, mapping::line_range(text, n)?))
 }
-struct DiffCard {
-    change: Change,
-    source: bool,
-    rows: [egui::text::LayoutJob; 2],
-}
-fn diff_job(ui: &egui::Ui, change: &Change, added: bool, source: bool) -> egui::text::LayoutJob {
-    use egui::{Color32, FontId, TextFormat, text::LayoutJob};
-    let accent = if added {
-        Color32::from_rgb(156, 230, 198)
-    } else {
-        Color32::from_rgb(243, 183, 178)
-    };
-    let strong = if added {
-        Color32::from_rgb(43, 98, 78)
-    } else {
-        Color32::from_rgb(113, 63, 69)
-    };
-    let font = if source {
-        FontId::monospace(13.)
-    } else {
-        FontId::proportional(14.)
-    };
-    let mut job = LayoutJob::default();
-    let (old_range, new_range) = mapping::changed_bytes(&change.old, &change.new);
-    let excerpt = |s: &str, r: std::ops::Range<usize>| {
-        if source {
-            s.to_owned()
-        } else {
-            let prose = if crate::writing::raw_markup(s, true) {
-                let start = s[..r.start].rfind('\n').map_or(0, |i| i + 1);
-                let end = r.end + s[r.end..].find('\n').unwrap_or(s.len() - r.end);
-                &s[start..end]
-            } else {
-                s
-            };
-            crate::writing::displayed(crate::blocks::title(prose.trim_end()).unwrap_or(prose)).0
+pub fn decisions(ui: &mut egui::Ui, enabled: bool) -> Option<bool> {
+    let mut decision = None;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                enabled,
+                egui::Button::new("接受").small().fill(crate::ui::GREEN),
+            )
+            .clicked()
+        {
+            decision = Some(true);
         }
-    };
-    let (mut before, mut after) = (
-        excerpt(&change.old, old_range),
-        excerpt(&change.new, new_range),
-    );
-    if before == after {
-        before.clone_from(&change.old);
-        after.clone_from(&change.new);
-    }
-    let display = |s: &str| {
-        if change.old.trim_end() == change.new.trim_end() {
-            s.replace("\r\n", "\n")
-                .replace('\n', "↵\n")
-                .replace(' ', "·")
-        } else {
-            s.trim_end().to_owned()
+        if ui
+            .add_enabled(enabled, egui::Button::new("拒绝").small())
+            .clicked()
+        {
+            decision = Some(false);
         }
-    };
-    let (before, after) = (display(&before), display(&after));
-    let diff = similar::TextDiff::configure()
-        .timeout(Duration::from_millis(8))
-        .diff_unicode_words(&before, &after);
-    for piece in diff.iter_all_changes() {
-        use similar::ChangeTag::*;
-        if (added && piece.tag() == Delete) || (!added && piece.tag() == Insert) {
-            continue;
-        }
-        let mut fmt = TextFormat::simple(font.clone(), ui.visuals().text_color());
-        if piece.tag() != Equal {
-            fmt.background = strong;
-            fmt.color = accent;
-        }
-        job.append(piece.value(), 0., fmt);
-    }
-    job
-}
-fn diff_row(ui: &mut egui::Ui, job: &egui::text::LayoutJob, added: bool) {
-    use egui::{Color32, RichText};
-    let accent = if added {
-        Color32::from_rgb(156, 230, 198)
-    } else {
-        Color32::from_rgb(243, 183, 178)
-    };
-    let fill = if added {
-        Color32::from_rgb(37, 66, 60)
-    } else {
-        Color32::from_rgb(68, 49, 55)
-    };
-    egui::Frame::new()
-        .fill(fill)
-        .corner_radius(3)
-        .inner_margin(6)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                ui.label(
-                    RichText::new(if added { "+" } else { "−" })
-                        .color(accent)
-                        .strong(),
-                );
-                ui.add(egui::Label::new(job.clone()).wrap().selectable(true));
-            });
-        });
+    });
+    decision
 }
 
-fn change_list(
-    ui: &mut egui::Ui,
-    e: &mut Editor,
-    view: View,
-    cache: &mut Option<DiffCard>,
-) -> Result<()> {
-    ui.horizontal(|ui| {
-        ui.strong("段落建议");
-        ui.small(e.revisions.pending.len().to_string());
-    });
-    if e.revisions.pending.is_empty() {
-        ui.weak("在源码或排版页改写，建议会出现在这里。");
-        return Ok(());
+/// Byte ranges within each version, on Unicode word boundaries.
+pub fn word_changes(old: &str, new: &str) -> [Vec<std::ops::Range<usize>>; 2] {
+    let diff = similar::TextDiff::configure()
+        .timeout(Duration::from_millis(15))
+        .diff_unicode_words(old, new);
+    let mut ranges = [Vec::new(), Vec::new()];
+    let mut offsets = [0; 2];
+    for piece in diff.iter_all_changes() {
+        for side in 0..2 {
+            if (side == 0 && piece.tag() == similar::ChangeTag::Insert)
+                || (side == 1 && piece.tag() == similar::ChangeTag::Delete)
+            {
+                continue;
+            }
+            let start = offsets[side];
+            offsets[side] += piece.value().len();
+            if piece.tag() != similar::ChangeTag::Equal {
+                ranges[side].push(start..offsets[side]);
+            }
+        }
     }
-    let mut action = None;
-    let mut navigate = None;
-    for (i, c) in e.revisions.pending.iter().enumerate() {
+    ranges
+}
+
+fn change_list(ui: &mut egui::Ui, e: &mut Editor, view: &mut View) -> Result<()> {
+    ui.strong(format!("段落建议 · {}", e.revisions.pending.len()));
+    let mut go = None;
+    for c in &e.revisions.pending {
         let mark = e
             .edition
             .as_ref()
-            .and_then(|doc| doc.review_marks.iter().find(|m| m.id == c.id));
-        let selected = e.selected_change.as_ref().map_or(i == 0, |id| id == &c.id);
-        let pos = mark.map_or_else(
+            .and_then(|d| d.review_marks.iter().find(|m| &m.change == c));
+        let name = mark.map_or_else(
             || c.file.display().to_string(),
             |m| format!("{} · L{}", c.file.display(), m.line),
         );
-        if ui.selectable_label(selected, &pos).clicked() {
-            e.selected_change = Some(c.id.clone());
-            if let Some(m) = mark {
-                navigate = Some((c.file.clone(), m.span.clone(), m.line));
-            }
-        }
-        if selected {
-            if !e.pending && e.error.is_none() && mark.is_none() {
-                ui.small("原文有变动或建议重叠，请核对");
-            }
-            let source = view != View::Proof;
-            if cache
-                .as_ref()
-                .is_none_or(|d| &d.change != c || d.source != source)
-            {
-                *cache = Some(DiffCard {
-                    change: c.clone(),
-                    source,
-                    rows: [
-                        diff_job(ui, c, false, source),
-                        diff_job(ui, c, true, source),
-                    ],
-                });
-            }
-            let rows = &cache.as_ref().unwrap().rows;
-            if !c.old.is_empty() {
-                diff_row(ui, &rows[0], false);
-            }
-            if !c.new.is_empty() {
-                diff_row(ui, &rows[1], true);
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !e.composing && !e.conflict,
-                        egui::Button::new("接受").fill(crate::ui::GREEN),
-                    )
-                    .clicked()
-                {
-                    action = Some((c.clone(), true));
-                }
-                if ui
-                    .add_enabled(!e.composing && !e.conflict, egui::Button::new("拒绝"))
-                    .clicked()
-                {
-                    action = Some((c.clone(), false));
-                }
-            });
+        let text = if c.new.trim().is_empty() {
+            &c.old
         } else {
-            let line = if c.new.is_empty() { &c.old } else { &c.new };
-            ui.add(egui::Label::new(egui::RichText::new(line.trim()).weak()).truncate());
+            &c.new
+        };
+        if ui
+            .add(egui::Button::new(name).frame(false))
+            .on_hover_text(text.trim())
+            .clicked()
+        {
+            go = Some(c.clone());
         }
-        ui.separator();
     }
-    if let Some((c, accept)) = action {
-        e.decide(&c, accept)?;
-    } else if let Some((file, span, line)) = navigate {
+    if let Some(c) = go {
         e.flush()?;
         e.block = None;
-        e.switch(&file)?;
-        if !e.pending
-            && e.edition
-                .as_ref()
-                .is_some_and(|d| d.inputs.texts.get(&file) == Some(&e.draft))
-        {
-            e.jump = Some(span);
-            if view != View::Source
-                && let Ok((p, b)) = e.edition.as_ref().unwrap().forward(&file, line)
+        e.switch(&c.file)?;
+        e.selected_change = Some(c.id.clone());
+        let span = e
+            .revisions
+            .spans(&e.file, &e.accepted_text)
+            .into_iter()
+            .find(|(ch, _)| ch.id == c.id)
+            .map(|(_, r)| r);
+        if let Some(r) = span {
+            let line = e.draft[..r.start].matches('\n').count() + 1;
+            e.jump = Some(r);
+            if *view != View::Source
+                && !e.pending
+                && let Some(doc) = &e.edition
+                && let Ok((p, b)) = doc.forward(&e.file, line)
             {
-                if e.page != p {
+                if p != e.page {
                     e.page = p;
                     e.load_page();
                 }
                 e.highlight = Some((p, b, Instant::now()));
+            } else if *view == View::Proof {
+                *view = View::Split;
             }
+        } else {
+            *view = View::Source;
         }
     }
     Ok(())
@@ -286,6 +190,7 @@ impl Review {
         e.flush()?;
         e.block = None;
         e.jump = Some(selected);
+        self.open_note = None;
         self.target = Some(note);
         self.focus_note = true;
         Ok(())
@@ -331,6 +236,7 @@ impl Review {
                 .context("无法读取工程批注")?
                 .unwrap_or_default();
             self.notes = notes;
+            self.paper_notes = None;
             self.disk = raw;
         }
         self.checked = Some(Instant::now());
@@ -354,32 +260,199 @@ impl Review {
                 .context("批注文件已更新，请重试")?;
         }
         self.disk = Some(update);
+        self.paper_notes = None;
         if let Some(d) = &mut e.untitled {
             d.project_name.get_or_insert_with(|| "manuscript".into());
             d.blank = false;
         }
         Ok(())
     }
-    pub fn pane(&mut self, ui: &mut egui::Ui, e: &mut Editor, view: &mut View) -> Result<()> {
-        let path = e.root.join(".lowerleaf").join("reviews.json");
+    pub fn sync(&mut self, e: &Editor) -> Result<()> {
+        if self
+            .checked
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(600))
+        {
+            return Ok(());
+        }
+        let path = e.root.join(".lowerleaf/reviews.json");
         if path.exists() {
             ensure!(
                 path.canonicalize()?.starts_with(&e.root),
                 "批注文件位于工程外"
             );
         }
-        if self
-            .checked
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(600))
+        self.load(&path)
+    }
+    pub fn source_notes(&self, file: &Path, text: &str) -> Vec<(usize, std::ops::Range<usize>)> {
+        self.notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !n.resolved && n.file == file)
+            .filter_map(|(i, n)| Some((i, location(n, text)?.1)))
+            .collect()
+    }
+    pub fn paper_notes(
+        &mut self,
+        doc: &std::sync::Arc<crate::typeset::Edition>,
+        page: usize,
+    ) -> Vec<(usize, [f32; 4])> {
+        if let Some(cache) = &self.paper_notes
+            && cache.page == page
+            && cache.edition.ptr_eq(&std::sync::Arc::downgrade(doc))
         {
-            self.load(&path)?;
+            return cache.boxes.clone();
         }
+        let mut boxes = Vec::new();
+        for (index, note) in self.notes.iter().enumerate().filter(|(_, n)| !n.resolved) {
+            let Some(text) = doc.inputs.texts.get(&note.file) else {
+                continue;
+            };
+            let Some((first, r)) = location(note, text) else {
+                continue;
+            };
+            let last = first + text[r.clone()].matches('\n').count();
+            let page_data = &doc.pages[page];
+            for n in first..=last {
+                if !doc.contains_source_line(page, &note.file, n)
+                    && !doc.contains_source_line(page, &note.file, n + 1)
+                {
+                    continue;
+                }
+                for (i, w) in page_data.words.iter().enumerate() {
+                    if crate::mapping::locate(text, n, page_data, i)
+                        .is_some_and(|word| word.start < r.end && word.end > r.start)
+                    {
+                        boxes.push((index, w.bounds));
+                    }
+                }
+            }
+        }
+        self.paper_notes = Some(PaperNotes {
+            edition: std::sync::Arc::downgrade(doc),
+            page,
+            boxes: boxes.clone(),
+        });
+        boxes
+    }
+    pub fn underline(&mut self, ui: &mut egui::Ui, index: usize, rect: egui::Rect) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let note = &self.notes[index];
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom(),
+            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(202, 146, 41)),
+        );
+        let target = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.bottom() - 2.),
+            rect.right_bottom() + egui::vec2(0., 3.),
+        );
+        if ui
+            .interact(
+                target,
+                ui.auto_id_with(("note", index, rect.left().to_bits(), rect.top().to_bits())),
+                egui::Sense::click(),
+            )
+            .on_hover_text(&note.comment)
+            .clicked()
+        {
+            self.open_note = Some(note.clone());
+            self.caret_screen = Some(rect.left_bottom());
+        }
+    }
+    pub fn popup(&mut self, ctx: &egui::Context, e: &mut Editor) -> Result<()> {
+        let Some(note) = self.target.as_ref().or(self.open_note.as_ref()).cloned() else {
+            return Ok(());
+        };
+        self.sync(e)?;
+        let composing = self.target.is_some();
+        let mut open = true;
+        let mut submit = false;
+        egui::Window::new(if composing { "添加批注" } else { "批注" })
+            .id(egui::Id::new((
+                "annotation",
+                &e.root,
+                &note.file,
+                &note.id,
+                note.line,
+                &note.quote,
+            )))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(260.)
+            .default_pos(
+                self.caret_screen
+                    .or_else(|| ctx.pointer_latest_pos())
+                    .unwrap_or(ctx.screen_rect().center())
+                    + egui::vec2(0., 5.),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(330.);
+                ui.add(egui::Label::new(egui::RichText::new(&note.quote).italics()).truncate())
+                    .on_hover_text(&note.quote);
+                if composing {
+                    let response = ui.add(
+                        egui::TextEdit::multiline(&mut self.comment)
+                            .desired_rows(2)
+                            .hint_text("写下批注…"),
+                    );
+                    if std::mem::take(&mut self.focus_note) {
+                        response.request_focus();
+                    }
+                    submit = ui
+                        .add_enabled(
+                            !self.comment.trim().is_empty(),
+                            egui::Button::new("保存批注"),
+                        )
+                        .clicked();
+                } else {
+                    ui.label(&note.comment);
+                    submit = ui
+                        .small_button(if note.resolved {
+                            "重新打开"
+                        } else {
+                            "标为已解决"
+                        })
+                        .clicked();
+                }
+            });
+        if submit {
+            let previous = self.notes.clone();
+            if composing {
+                let mut n = note;
+                n.comment = self.comment.trim().into();
+                self.notes.push(n);
+            } else {
+                let n = self
+                    .notes
+                    .iter_mut()
+                    .find(|n| **n == note)
+                    .context("这条批注已更新，请重新打开")?;
+                n.resolved = !n.resolved;
+            }
+            if let Err(err) = self.save(e, &e.root.join(".lowerleaf/reviews.json")) {
+                self.notes = previous;
+                self.checked = None;
+                return Err(err);
+            }
+        }
+        if !open || submit {
+            self.target = None;
+            self.open_note = None;
+            self.comment.clear();
+        }
+        Ok(())
+    }
+    pub fn pane(&mut self, ui: &mut egui::Ui, e: &mut Editor, view: &mut View) -> Result<()> {
+        self.sync(e)?;
         if e.reviewing {
             egui::ScrollArea::vertical()
                 .id_salt("suggestions")
                 .max_height(ui.available_height() * 0.62)
                 .auto_shrink([false, true])
-                .show(ui, |ui| change_list(ui, e, *view, &mut self.diff))
+                .show(ui, |ui| change_list(ui, e, view))
                 .inner?;
             ui.add_space(6.);
             ui.separator();
@@ -404,34 +477,7 @@ impl Review {
             )?;
             self.capture(e, t.range)?;
         }
-        let mut add = false;
-        if let Some(note) = &self.target {
-            ui.small(format!("{} · L{}", note.file.display(), note.line));
-            ui.add(egui::Label::new(&note.quote).truncate())
-                .on_hover_text(&note.quote);
-            let field = ui.add(
-                egui::TextEdit::multiline(&mut self.comment)
-                    .hint_text("写下批注…")
-                    .desired_rows(2),
-            );
-            if std::mem::take(&mut self.focus_note) {
-                field.request_focus();
-            }
-            ui.horizontal(|ui| {
-                add = ui
-                    .add_enabled(
-                        !self.comment.trim().is_empty() && !e.conflict,
-                        egui::Button::new("保存批注"),
-                    )
-                    .clicked();
-                if ui.small_button("取消").clicked() {
-                    self.target = None;
-                    self.comment.clear();
-                }
-            });
-        }
         ui.checkbox(&mut self.resolved, "显示已解决");
-        let mut toggle = None;
         let mut jump = None;
         egui::ScrollArea::vertical()
             .id_salt("reviews")
@@ -457,21 +503,13 @@ impl Review {
                     {
                         jump = Some(index);
                     }
-                    if ui
-                        .small_button(if note.resolved {
-                            "重新打开"
-                        } else {
-                            "标为已解决"
-                        })
-                        .clicked()
-                    {
-                        toggle = Some(index);
-                    }
                     ui.separator();
                 }
             });
         if let Some(i) = jump {
             let n = &self.notes[i];
+            self.open_note = Some(n.clone());
+            self.caret_screen = ui.ctx().pointer_latest_pos();
             ensure!(
                 e.inputs
                     .as_ref()
@@ -501,30 +539,6 @@ impl Review {
                 e.jump = Some(range);
             } else {
                 anyhow::bail!("已打开文件。批注原文已改变或出现多次，无法唯一定位");
-            }
-        }
-        if add || toggle.is_some() {
-            if add {
-                let mut note = self.target.clone().context("请先选择原文")?;
-                note.comment = self.comment.trim().into();
-                self.notes.push(note);
-            }
-            if let Some(i) = toggle {
-                self.notes[i].resolved = !self.notes[i].resolved;
-            }
-            if let Err(err) = self.save(e, &path) {
-                if add {
-                    self.notes.pop();
-                }
-                if let Some(i) = toggle {
-                    self.notes[i].resolved = !self.notes[i].resolved;
-                }
-                self.checked = None;
-                return Err(err);
-            }
-            if add {
-                self.comment.clear();
-                self.target = None;
             }
         }
         Ok(())
