@@ -186,7 +186,7 @@ impl Navigator {
 
     pub fn rail(&mut self, ctx: &egui::Context, expanded: bool) -> Option<bool> {
         egui::SidePanel::left("activity-bar")
-            .exact_width(42.)
+            .exact_width(crate::app::theme::RAIL_WIDTH)
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -203,8 +203,10 @@ impl Navigator {
                     (Tab::Review, "批注"),
                 ] {
                     let selected = expanded && self.tab == tab;
-                    let (rect, response) =
-                        ui.allocate_exact_size(egui::vec2(34., 34.), egui::Sense::click());
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 34.),
+                        egui::Sense::click(),
+                    );
                     response.widget_info(|| {
                         egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
                     });

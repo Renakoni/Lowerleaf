@@ -34,7 +34,7 @@ pub struct Review {
     focus_note: bool,
     pub caret_screen: Option<egui::Pos2>,
     open_note: Option<Note>,
-    paper_notes: Option<PaperNotes>,
+    paper_notes: Vec<PaperNotes>,
     disk: Option<String>,
     checked: Option<Instant>,
     comment: String,
@@ -128,11 +128,7 @@ fn change_list(ui: &mut egui::Ui, e: &mut Editor, view: &mut View) -> Result<()>
                 && let Some(doc) = &e.edition
                 && let Ok((p, b)) = doc.forward(&e.file, line)
             {
-                if p != e.page {
-                    e.page = p;
-                    e.load_page();
-                }
-                e.highlight = Some((p, b, Instant::now()));
+                e.reveal_page(p, Some(b))?;
             } else if *view == View::Proof {
                 *view = View::Split;
             }
@@ -215,7 +211,7 @@ impl Review {
                 .context("无法读取工程批注")?
                 .unwrap_or_default();
             self.notes = notes;
-            self.paper_notes = None;
+            self.paper_notes.clear();
             self.disk = raw;
         }
         self.checked = Some(Instant::now());
@@ -239,7 +235,7 @@ impl Review {
                 .context("批注文件已更新，请重试")?;
         }
         self.disk = Some(update);
-        self.paper_notes = None;
+        self.paper_notes.clear();
         if let Some(d) = &mut e.untitled {
             d.project_name.get_or_insert_with(|| "manuscript".into());
             d.blank = false;
@@ -270,15 +266,18 @@ impl Review {
             .filter_map(|(i, n)| Some((i, location(n, text)?.1)))
             .collect()
     }
+    pub fn retain_paper_pages(&mut self, visible: &std::ops::Range<usize>) {
+        self.paper_notes
+            .retain(|cache| visible.contains(&cache.page));
+    }
     pub fn paper_notes(
         &mut self,
         doc: &std::sync::Arc<crate::typeset::Edition>,
         page: usize,
     ) -> Vec<(usize, [f32; 4])> {
-        if let Some(cache) = &self.paper_notes
-            && cache.page == page
-            && cache.edition.ptr_eq(&std::sync::Arc::downgrade(doc))
-        {
+        self.paper_notes
+            .retain(|cache| cache.edition.ptr_eq(&std::sync::Arc::downgrade(doc)));
+        if let Some(cache) = self.paper_notes.iter().find(|cache| cache.page == page) {
             return cache.boxes.clone();
         }
         let mut boxes = Vec::new();
@@ -306,7 +305,7 @@ impl Review {
                 }
             }
         }
-        self.paper_notes = Some(PaperNotes {
+        self.paper_notes.push(PaperNotes {
             edition: std::sync::Arc::downgrade(doc),
             page,
             boxes: boxes.clone(),
@@ -507,11 +506,7 @@ impl Review {
                         .filter(|d| d.inputs.texts.get(&n.file) == Some(&e.draft))
                     && let Ok((page, b)) = doc.forward(&n.file, line)
                 {
-                    if page != e.page {
-                        e.page = page;
-                        e.load_page();
-                    }
-                    e.highlight = Some((page, b, Instant::now()));
+                    e.reveal_page(page, Some(b))?;
                 } else if *view == View::Proof {
                     *view = View::Split;
                 }

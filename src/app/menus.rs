@@ -3,6 +3,7 @@ use super::{
     convert::Format as Output,
     editing::View,
     insert::{Kind, Target},
+    toolbar::Icon,
 };
 use crate::tex::Format;
 use eframe::egui::{self, Context as Gui, Key, Modifiers, RichText};
@@ -567,17 +568,37 @@ impl App {
         let mut cmd = None;
         self.menu_open = false;
         egui::TopBottomPanel::top("menu")
-            .exact_height(28.)
+            .exact_height(22.)
             .frame(
                 egui::Frame::new()
-                    .fill(crate::app::theme::CHROME)
-                    .inner_margin(egui::Margin::symmetric(5, 2)),
+                    .fill(super::theme::CHROME)
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 4,
+                        top: 1,
+                        bottom: 1,
+                    }),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().interact_size.y = 24.;
+                ui.spacing_mut().interact_size.y = 20.;
                 egui::menu::bar(ui, |ui| {
-                    ui.spacing_mut().button_padding = egui::vec2(8., 2.);
+                    ui.spacing_mut().button_padding = egui::vec2(5., 1.);
                     ui.spacing_mut().item_spacing.x = 1.;
+                    let enabled = self.editor.is_some();
+                    let sidebar = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            Icon::Sidebar.button(ui, "", "显示或收起侧栏 · F9", self.prefs.sidebar)
+                        })
+                        .inner;
+                    if sidebar.clicked() {
+                        cmd = Some(Command::Sidebar);
+                    }
+                    let divider = ui.visuals().widgets.noninteractive.bg_stroke;
+                    ui.painter().vline(
+                        sidebar.rect.right() - divider.width * 0.5,
+                        sidebar.rect.y_range().expand(1.),
+                        divider,
+                    );
                     for &(name, items) in MENUS {
                         let menu = ui.menu_button(RichText::new(name).size(14.), |ui| {
                             if name == "文件" && !self.file_menu_open {
@@ -601,6 +622,21 @@ impl App {
                             self.file_menu_open = menu.inner.is_some();
                         }
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for (view, label) in [
+                            (View::Proof, "排版"),
+                            (View::Split, "分栏"),
+                            (View::Source, "源码"),
+                        ] {
+                            let selected = view == self.view;
+                            let button = egui::Button::new(RichText::new(label).size(13.))
+                                .selected(selected)
+                                .corner_radius(3);
+                            if ui.add_enabled(enabled, button).clicked() && !selected {
+                                cmd = Some(Command::View(view));
+                            }
+                        }
+                    });
                 });
             });
         if let Some(cmd) = cmd {

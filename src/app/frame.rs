@@ -2,7 +2,7 @@ use super::{
     App, Next,
     editing::{View, active_widget_id, writing_id},
     menus::{CTRL, Command, MENUS, SHIFT, menu_commands},
-    paper::{page_view, proof_toolbar},
+    paper::{page_view, toolbar::proof_toolbar},
     theme::{self, DESK, GREEN, MUTED, PANEL},
     writing,
 };
@@ -281,6 +281,7 @@ impl App {
     }
 
     fn document_panes(&mut self, ctx: &Gui, allow_page_transition: bool) {
+        let can_export = self.enabled(Command::Export);
         if let Some(e) = &mut self.editor {
             let w = ctx.available_rect().width();
             if self.prefs.sidebar {
@@ -307,7 +308,7 @@ impl App {
             let format = self.format.take();
             let source_frame = egui::Frame::new()
                 .fill(Color32::from_rgb(29, 33, 37))
-                .inner_margin(egui::Margin::symmetric(10, 3));
+                .inner_margin(egui::Margin::symmetric(10, 0));
             let mut locate = false;
             let mut export = false;
             let mut source = |ui: &mut egui::Ui, e: &mut Editor| {
@@ -337,7 +338,7 @@ impl App {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(DESK))
                     .show(ctx, |ui| {
-                        match proof_toolbar(ui, e, &mut self.zoom) {
+                        match proof_toolbar(ui, e, &mut self.zoom, can_export) {
                             Ok(want) => export = want,
                             Err(err) => self.message = Some(err.to_string()),
                         }
@@ -400,7 +401,7 @@ impl App {
                         } else if let Err(err) = page_view(
                             ui,
                             e,
-                            &mut self.zoom,
+                            self.zoom,
                             &mut self.view,
                             format,
                             &mut self.nav.reviews,

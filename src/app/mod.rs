@@ -15,6 +15,7 @@ mod settings;
 mod source;
 mod symbols;
 mod theme;
+mod toolbar;
 mod versions;
 mod writing;
 

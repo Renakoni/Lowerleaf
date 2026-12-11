@@ -25,8 +25,7 @@ pub struct Sheet<'a> {
 const RED: Color32 = Color32::from_rgb(160, 65, 68);
 const GREEN: Color32 = Color32::from_rgb(38, 111, 76);
 impl<'a> Sheet<'a> {
-    pub fn new(ui: &egui::Ui, doc: &'a Edition, e: &Editor, width: f32) -> Self {
-        let page = e.page;
+    pub fn new(ui: &egui::Ui, doc: &'a Edition, e: &Editor, page: usize, width: f32) -> Self {
         let scale = width / doc.pages[page].size[0];
         let mut insets = Vec::new();
         if e.reviewing {

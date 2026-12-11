@@ -1,5 +1,6 @@
 use crate::{
     app::editing::{disk_offset, editing_id},
+    app::toolbar::Icon,
     app::writing,
     editor::Editor,
     project::revisions::Change,
@@ -260,25 +261,43 @@ pub fn pane(
         FontId::monospace(prefs.font_size),
     );
     let mut forward = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(6., 2.);
-        ui.label(RichText::new(e.file.to_string_lossy()).strong())
-            .on_hover_text(e.root.join(&e.file).display().to_string());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    let width = ui.available_width();
+    let header = ui.allocate_ui_with_layout(
+        egui::vec2(width, 24.),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let ready = !e.pending
+                && !e.dirty()
+                && e.error.is_none()
+                && !e.conflict
+                && crate::project::is_tex(&e.file);
             forward = ui
-                .add_enabled(
-                    !e.pending
-                        && !e.dirty()
-                        && e.error.is_none()
-                        && !e.conflict
-                        && crate::project::is_tex(&e.file),
-                    egui::Button::new("定位排版"),
-                )
-                .on_hover_text("定位当前源码行 · Ctrl+J")
+                .add_enabled_ui(ready, |ui| {
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                    ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                    Icon::Locate.button(
+                        ui,
+                        if width >= 310. { "定位排版" } else { "" },
+                        "定位当前源码行 · Ctrl+J",
+                        false,
+                    )
+                })
+                .inner
                 .clicked();
-        });
-    });
-    ui.separator();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(e.file.to_string_lossy()).size(14.).strong())
+                        .truncate(),
+                )
+                .on_hover_text(e.root.join(&e.file).display().to_string());
+            });
+        },
+    );
+    ui.painter().hline(
+        header.response.rect.x_range(),
+        header.response.rect.bottom(),
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
     let mut decision = None;
     let (hunks, base) = if e.reviewing && !e.revisions.pending.is_empty() {
         let byte = |i: usize| e.base.get(..i).map(|s| s.len() - s.matches("\r\n").count());

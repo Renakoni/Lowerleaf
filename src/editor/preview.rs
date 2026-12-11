@@ -6,6 +6,7 @@ use crate::{
 use anyhow::Result;
 use eframe::egui::{self, Context as Gui};
 use std::{
+    collections::HashMap,
     ops::Range,
     path::Path,
     sync::{Arc, atomic::AtomicBool, mpsc},
@@ -14,20 +15,36 @@ use std::{
 
 struct PageRequest {
     revision: u64,
-    generation: u64,
+    generation: Option<u64>,
     page: usize,
     doc: Arc<Edition>,
     editing_on_page: bool,
 }
 
 struct Raster {
+    page: usize,
     revision: u64,
-    generation: u64,
+    generation: Option<u64>,
     doc: Arc<Edition>,
     result: Result<egui::ColorImage>,
 }
 
+struct PageImage {
+    pixels: Arc<egui::ColorImage>,
+    texture: egui::TextureHandle,
+}
+
+impl PageImage {
+    fn new(ctx: &Gui, image: egui::ColorImage) -> Self {
+        let pixels = Arc::new(image);
+        let texture = ctx.load_texture("proof", pixels.clone(), egui::TextureOptions::LINEAR);
+        Self { pixels, texture }
+    }
+}
+
 pub(super) struct PageRenderer {
+    nearby: HashMap<usize, Option<PageImage>>,
+    prefetching: bool,
     requests: mpsc::Sender<PageRequest>,
     results: mpsc::Receiver<Raster>,
 }
@@ -39,8 +56,7 @@ impl PageRenderer {
         let (inspect_page, pending_inspections) = mpsc::channel::<(Arc<Edition>, usize)>();
         let repaint = ctx.clone();
         thread::spawn(move || {
-            while let Ok(first) = pending_inspections.recv() {
-                let (doc, page) = pending_inspections.try_iter().last().unwrap_or(first);
+            while let Ok((doc, page)) = pending_inspections.recv() {
                 doc.inspect_paint(page);
                 doc.prepare_excerpts(page, &repaint);
                 repaint.request_repaint();
@@ -48,7 +64,16 @@ impl PageRenderer {
         });
         let display = ctx.clone();
         thread::spawn(move || {
-            while let Ok(first) = requests.recv() {
+            let mut neighbour = None;
+            while let Some(first) = neighbour.take().or_else(|| requests.recv().ok()) {
+                let mut active = None;
+                for request in std::iter::once(first).chain(requests.try_iter()) {
+                    if request.generation.is_some() {
+                        active = Some(request);
+                    } else {
+                        neighbour = Some(request);
+                    }
+                }
                 // One Poppler writer for the page cache. When the reader scrolls
                 // rapidly, skip queued pages that are no longer on screen.
                 let PageRequest {
@@ -57,17 +82,18 @@ impl PageRenderer {
                     page,
                     doc,
                     editing_on_page,
-                } = requests.try_iter().last().unwrap_or(first);
+                } = active.or_else(|| neighbour.take()).unwrap();
                 let result = doc.raster(page, &AtomicBool::new(false));
                 // An open field keeps its current proof while the replacement is checked.
                 // Ordinary reading and page turns can display their raster immediately.
-                if result.is_ok() && editing_on_page {
+                if result.is_ok() && (editing_on_page || generation.is_none()) {
                     doc.inspect_paint(page);
                 }
                 let inspect = result.is_ok()
                     && (doc.pages[page].paint.get().is_none() || !doc.review_marks.is_empty());
                 if raster_tx
                     .send(Raster {
+                        page,
                         revision,
                         generation,
                         doc: doc.clone(),
@@ -84,6 +110,8 @@ impl PageRenderer {
             }
         });
         Self {
+            nearby: HashMap::new(),
+            prefetching: false,
             requests: page_request,
             results: raster_rx,
         }
@@ -131,7 +159,6 @@ impl Editor {
                 self.live_texts = doc.inputs.texts.clone();
             }
         }
-        self.page = self.page.min(doc.pages.len() - 1);
         self.raster(doc);
     }
     fn display(&mut self, doc: Arc<Edition>) {
@@ -142,6 +169,7 @@ impl Editor {
                 .inputs
                 .as_deref()
                 .is_some_and(|inputs| inputs != &*doc.inputs);
+        self.renderer.nearby.clear();
         self.edition = Some(doc);
         if !self.pending {
             self.echo = None;
@@ -262,16 +290,26 @@ impl Editor {
     }
     pub(super) fn poll_pages(&mut self, ctx: &Gui) {
         while let Ok(img) = self.renderer.results.try_recv() {
-            if img.generation != self.raster_gen {
+            let displayed = self
+                .edition
+                .as_ref()
+                .is_some_and(|d| Arc::ptr_eq(d, &img.doc));
+            let Some(generation) = img.generation else {
+                self.renderer.prefetching = false;
+                if displayed {
+                    self.renderer.nearby.insert(
+                        img.page,
+                        img.result.ok().map(|image| PageImage::new(ctx, image)),
+                    );
+                }
+                continue;
+            };
+            if generation != self.raster_gen {
                 continue;
             }
             self.rendering = None;
             // Navigation through the last readable edition remains available during
             // a rebuild or after an error. Only a fresh build can clear its status.
-            let displayed = self
-                .edition
-                .as_ref()
-                .is_some_and(|d| Arc::ptr_eq(d, &img.doc));
             if displayed
                 || (img.revision == self.worker.revision()
                     && self
@@ -281,7 +319,12 @@ impl Editor {
             {
                 match img.result {
                     Ok(image) => {
-                        if self.dirty() && !displayed && self.edition.is_some() {
+                        if !displayed
+                            && self.edition.is_some()
+                            && (self.dirty()
+                                || (self.page != img.page
+                                    && (self.block.is_some() || self.inline.is_some())))
+                        {
                             self.deferred = Some(img.doc);
                             continue;
                         }
@@ -311,13 +354,15 @@ impl Editor {
                             edit.words = words;
                             edit.proof_text.clone_from(&edit.text);
                         }
-                        let image = Arc::new(image);
-                        self.proof = Some(image.clone());
-                        self.texture =
-                            Some(ctx.load_texture("proof", image, egui::TextureOptions::LINEAR));
+                        let image = PageImage::new(ctx, image);
+                        self.page = img.page;
+                        self.reading_page = self.reading_page.min(img.doc.pages.len() - 1);
+                        self.proof = Some(image.pixels.clone());
+                        self.texture = Some(image.texture.clone());
                         if !displayed {
                             self.display(img.doc);
                         }
+                        self.renderer.nearby.insert(img.page, Some(image));
                     }
                     Err(e) => {
                         self.first_page = None;
@@ -379,12 +424,80 @@ impl Editor {
             live.serial += 1;
         }
     }
+    pub fn page_texture(&self, page: usize) -> Option<egui::TextureId> {
+        if page == self.page
+            && let Some(texture) = &self.texture
+        {
+            return Some(texture.id());
+        }
+        Some(self.renderer.nearby.get(&page)?.as_ref()?.texture.id())
+    }
+
+    pub fn prefetch_pages(&mut self, doc: &Arc<Edition>, visible: Range<usize>) {
+        let nearby = visible.start.saturating_sub(1)..(visible.end + 1).min(doc.pages.len());
+        self.renderer
+            .nearby
+            .retain(|&page, _| page == self.page || nearby.contains(&page));
+        if !self.renderer.prefetching
+            && let Some(page) = visible
+                .chain(nearby)
+                .find(|&page| page != self.page && !self.renderer.nearby.contains_key(&page))
+        {
+            self.renderer.prefetching = self
+                .renderer
+                .requests
+                .send(PageRequest {
+                    revision: self.worker.revision(),
+                    generation: None,
+                    page,
+                    doc: doc.clone(),
+                    editing_on_page: false,
+                })
+                .is_ok();
+        }
+    }
+
+    pub fn activate_page(&mut self, page: usize) -> Result<()> {
+        if page != self.page {
+            anyhow::ensure!(
+                !self.composing && !self.inline.as_ref().is_some_and(|i| i.composing),
+                "请先完成当前输入"
+            );
+            self.apply()?;
+            if self.block.is_some() {
+                self.flush()?;
+                self.block = None;
+            }
+            self.page = page;
+            self.load_page();
+        }
+        Ok(())
+    }
+
+    pub fn reveal_page(&mut self, page: usize, bounds: Option<[f32; 4]>) -> Result<()> {
+        self.activate_page(page)?;
+        self.reading_page = self.page;
+        self.highlight = bounds.map(|b| (page, b, std::time::Instant::now()));
+        self.scroll_to_page = true;
+        Ok(())
+    }
+
     pub fn load_page(&mut self) {
         // A page turn can arrive after compilation, before its first texture.
         if let Some(doc) = self.rendering.clone().or_else(|| self.edition.clone()) {
-            self.page = self.page.min(doc.pages.len() - 1);
-            self.texture = None;
-            self.raster(doc);
+            if self.edition.as_ref().is_some_and(|d| Arc::ptr_eq(d, &doc))
+                && let Some(Some(image)) = self.renderer.nearby.get(&self.page)
+            {
+                self.texture = Some(image.texture.clone());
+                self.proof = Some(image.pixels.clone());
+                self.raster_gen += 1;
+                self.rendering = None;
+                self.raster_ready = true;
+                self.clear_preview();
+            } else {
+                self.texture = None;
+                self.raster(doc);
+            }
         }
     }
     fn raster(&mut self, doc: Arc<Edition>) {
@@ -396,8 +509,8 @@ impl Editor {
         self.rendering = Some(doc.clone());
         let _ = self.renderer.requests.send(PageRequest {
             revision,
-            generation,
-            page: self.page,
+            generation: Some(generation),
+            page: self.page.min(doc.pages.len() - 1),
             doc,
             editing_on_page: self.block.is_some()
                 || self.inline.as_ref().is_some_and(|e| !e.docked),

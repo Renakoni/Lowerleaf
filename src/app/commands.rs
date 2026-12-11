@@ -347,11 +347,7 @@ impl App {
                     "工程已更新，请等待当前排版"
                 );
                 let (page, bounds) = doc.forward(&e.file, line)?;
-                if page != e.page {
-                    e.page = page;
-                    e.load_page();
-                }
-                e.highlight = Some((page, bounds, std::time::Instant::now()));
+                e.reveal_page(page, Some(bounds))?;
                 self.view = View::Split;
             }
             Command::Open => {
