@@ -2,7 +2,6 @@ use eframe::egui::{self, Color32, FontId, vec2};
 use std::fs;
 
 pub(super) const INK: Color32 = Color32::from_rgb(35, 45, 42);
-pub(super) const MUTED: Color32 = Color32::from_rgb(166, 181, 192);
 pub(super) const GREEN: Color32 = Color32::from_rgb(30, 109, 87);
 pub(super) const DESK: Color32 = Color32::from_rgb(208, 214, 218);
 pub(super) const RAIL_WIDTH: f32 = 42.;

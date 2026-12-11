@@ -3,11 +3,11 @@ use super::{
     editing::{View, active_widget_id, writing_id},
     menus::{CTRL, Command, MENUS, SHIFT, menu_commands},
     paper::{page_view, toolbar::proof_toolbar},
-    theme::{self, DESK, GREEN, MUTED, PANEL},
+    theme::{self, DESK, GREEN, PANEL},
     writing,
 };
 use crate::{editor::Editor, tex};
-use eframe::egui::{self, Color32, Context as Gui, Key, Modifiers, RichText};
+use eframe::egui::{self, Color32, Context as Gui, Key, Modifiers};
 use std::{fs, path::PathBuf, time::Duration};
 
 impl App {
@@ -182,65 +182,27 @@ impl App {
 }
 
 impl App {
-    fn status_panels(&mut self, ctx: &Gui) {
+    fn document_alerts(&mut self, ctx: &Gui) {
         if let Some(e) = &mut self.editor {
-            egui::TopBottomPanel::bottom("status")
-                .frame(
-                    egui::Frame::new()
-                        .fill(PANEL)
-                        .inner_margin(egui::Margin::symmetric(14, 5)),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if e.reviewing {
-                            ui.label(
-                                RichText::new("审阅中")
-                                    .strong()
-                                    .color(Color32::from_rgb(119, 205, 175)),
-                            );
-                            ui.separator();
-                        }
-                        if e.pending && e.error.is_none() {
-                            ui.spinner();
-                        }
-                        let state = if e.conflict {
-                            "存在外部修改"
-                        } else if e.error.is_some() {
-                            "排版问题"
-                        } else if e.untitled.is_some() {
-                            "未命名稿件"
-                        } else if e.dirty() {
-                            "正在保存"
-                        } else {
-                            "已保存"
-                        };
-                        ui.label(RichText::new(state).small().color(MUTED));
-                        let note = if e.pending && e.error.is_none() {
-                            "正在排版"
-                        } else if e.untitled.is_some() && e.status.starts_with("已保存") {
-                            ""
-                        } else {
-                            &e.status
-                        };
-                        if !note.is_empty() && note != state {
-                            ui.separator();
-                            ui.label(RichText::new(note).small().color(MUTED));
-                        }
-                        if e.error.is_some() {
-                            ui.toggle_value(&mut self.details, "查看日志");
+            if let Some(error) = &e.error {
+                egui::TopBottomPanel::bottom("error-log")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(PANEL)
+                            .inner_margin(egui::Margin::symmetric(14, 5)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.toggle_value(&mut self.details, "查看日志");
+                        if self.details {
+                            egui::ScrollArea::vertical()
+                                .max_height(140.)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    ui.monospace(error);
+                                });
                         }
                     });
-                    if self.details
-                        && let Some(error) = &e.error
-                    {
-                        egui::ScrollArea::vertical()
-                            .max_height(140.)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                ui.monospace(error);
-                            });
-                    }
-                });
+            }
             if e.conflict {
                 egui::TopBottomPanel::top("conflict").show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -440,7 +402,7 @@ impl eframe::App for App {
         }
         let allow_page_transition =
             !self.inserting() && ctx.memory(|m| m.top_modal_layer().is_none());
-        self.status_panels(ctx);
+        self.document_alerts(ctx);
         self.activity_bar(ctx);
         self.document_panes(ctx, allow_page_transition);
         self.dialogs(ctx);
