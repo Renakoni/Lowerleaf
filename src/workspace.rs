@@ -1,3 +1,4 @@
+use crate::convert::Format as Output;
 use crate::{
     draft::{self, Draft, Template},
     editor::Editor,
@@ -27,6 +28,19 @@ enum Next {
 #[derive(Clone, Copy)]
 enum Command {
     New,
+    NewWindow,
+    Recent,
+    OpenRecent(usize),
+    ClearRecent,
+    QuickOpen,
+    Properties,
+    Reveal,
+    ImportZip,
+    PageImage,
+    #[cfg(windows)]
+    Print,
+    Submenu(&'static [Item]),
+    Separator,
     Gallery,
     Open,
     OpenFolder,
@@ -40,7 +54,7 @@ enum Command {
     ImportFile,
     CopyProject,
     Archive,
-    Convert,
+    Convert(Output),
     History,
     Review,
     ToggleReview,
@@ -63,30 +77,79 @@ enum Command {
 struct Item(&'static str, Command, Option<(Modifiers, Key)>);
 const CTRL: Modifiers = Modifiers::COMMAND;
 const SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+const LINE: Item = Item("", Command::Separator, None);
 const FILE: &[Item] = &[
-    Item("新建", Command::New, Some((CTRL, Key::N))),
+    Item("新建文稿", Command::New, Some((CTRL, Key::N))),
     Item("从模板新建…", Command::Gallery, Some((SHIFT, Key::N))),
-    Item("打开…", Command::Open, Some((CTRL, Key::O))),
+    Item("新建窗口", Command::NewWindow, None),
+    LINE,
+    Item("打开文件…", Command::Open, Some((CTRL, Key::O))),
     Item(
         "打开工程文件夹…",
         Command::OpenFolder,
         Some((SHIFT, Key::O)),
     ),
-    Item("从 Git 克隆…", Command::Clone, None),
-    Item("新建工程文件…", Command::FileNew, None),
-    Item("新建文件夹…", Command::FolderNew, None),
-    Item("导入工程文件…", Command::ImportFile, None),
+    Item("最近打开", Command::Recent, None),
+    Item(
+        "快速打开工程文件…",
+        Command::QuickOpen,
+        Some((CTRL, Key::P)),
+    ),
+    LINE,
     Item("保存", Command::Save, Some((CTRL, Key::S))),
     Item("另存为…", Command::SaveAs, Some((SHIFT, Key::S))),
-    Item("创建工程副本…", Command::CopyProject, None),
-    Item("导出源码 ZIP…", Command::Archive, None),
-    Item("从工程 ZIP 导入审阅意见…", Command::ImportReview, None),
-    Item("导出 PDF…", Command::Export, None),
-    Item("导出 Word、Markdown、HTML…", Command::Convert, None),
-    Item("版本历史", Command::History, None),
-    Item("字数统计…", Command::Count, None),
-    Item("设置…", Command::Settings, Some((CTRL, Key::Comma))),
-    Item("关闭", Command::Close, Some((CTRL, Key::W))),
+    LINE,
+    Item("文件属性…", Command::Properties, None),
+    Item("打开文件位置", Command::Reveal, None),
+    Item(
+        "工程",
+        Command::Submenu(&[
+            Item("新建工程文件…", Command::FileNew, None),
+            Item("新建文件夹…", Command::FolderNew, None),
+            Item("创建工程副本…", Command::CopyProject, None),
+            LINE,
+            Item("版本历史", Command::History, None),
+            Item("字数统计…", Command::Count, None),
+        ]),
+        None,
+    ),
+    LINE,
+    Item(
+        "导入",
+        Command::Submenu(&[
+            Item("打开 LaTeX 工程 ZIP…", Command::ImportZip, None),
+            Item("从 Git 克隆工程…", Command::Clone, None),
+            LINE,
+            Item("添加文件到当前工程…", Command::ImportFile, None),
+            Item("合并审阅意见 ZIP…", Command::ImportReview, None),
+        ]),
+        None,
+    ),
+    Item(
+        "导出",
+        Command::Submenu(&[
+            Item("排版稿 PDF…", Command::Export, None),
+            Item("当前页 PNG…", Command::PageImage, None),
+            LINE,
+            Item("Word（.docx）…", Command::Convert(Output::Word), None),
+            Item("OpenDocument（.odt）…", Command::Convert(Output::Odt), None),
+            Item("Markdown…", Command::Convert(Output::Markdown), None),
+            Item("HTML…", Command::Convert(Output::Html), None),
+            Item("EPUB 电子书…", Command::Convert(Output::Epub), None),
+            LINE,
+            Item("LaTeX 工程 ZIP（含审阅记录）…", Command::Archive, None),
+        ]),
+        None,
+    ),
+    #[cfg(windows)]
+    Item(
+        "打印…",
+        Command::Print,
+        Some((Modifiers::ALT.plus(Modifiers::SHIFT), Key::P)),
+    ),
+    LINE,
+    Item("偏好设置…", Command::Settings, Some((CTRL, Key::Comma))),
+    Item("关闭窗口", Command::Close, Some((CTRL, Key::W))),
 ];
 const FORMAT: &[Item] = &[
     Item("粗体", Command::Format(Format::Bold), Some((CTRL, Key::B))),
@@ -212,6 +275,7 @@ const MENUS: &[(&str, &[Item])] = &[
 enum Info {
     Shortcuts,
     Count(usize, usize, usize),
+    Properties(&'static str),
 }
 pub struct App {
     pub editor: Option<Editor>,
@@ -225,13 +289,15 @@ pub struct App {
     pub versions: crate::versions::Versions,
     pub blank_start: bool,
     pub prefs: Preferences,
+    recent: Vec<PathBuf>,
+    file_menu_open: bool,
     form: Option<insert::Form>,
     settings: Option<Settings>,
     convert: Option<crate::convert::Convert>,
     info: Option<Info>,
     edit_key: Option<(egui::Id, Key)>,
     proof_history: Option<(PathBuf, String)>,
-    formal_export: Option<std::sync::mpsc::Receiver<Result<PathBuf>>>,
+    pdf_task: Option<std::sync::mpsc::Receiver<Result<String>>>,
     next: Option<Next>,
     gallery: bool,
     closing: bool,
@@ -253,13 +319,15 @@ impl App {
             versions: Default::default(),
             blank_start: false,
             prefs: Preferences::load(),
+            recent: crate::recent::load(),
+            file_menu_open: false,
             form: None,
             settings: None,
             convert: None,
             info: None,
             edit_key: None,
             proof_history: None,
-            formal_export: None,
+            pdf_task: None,
             next: None,
             gallery: false,
             closing: false,
@@ -328,16 +396,21 @@ impl App {
                     View::Split
                 },
             ),
-            Next::Open(path) => self.install(Editor::open(&path, ctx)?, View::Split),
+            Next::Open(path) => {
+                self.install(Editor::open(&path, ctx)?, View::Split);
+                self.remember(&path);
+            }
             Next::Folder(root) => {
                 let root = root.canonicalize()?;
                 if let Some(p) = draft::choose_main(&root)? {
                     self.install(Editor::open_in(&p, Some(&root), ctx)?, View::Split);
+                    self.remember(&root);
                 }
             }
             Next::Import(path) => {
                 if let Some(draft) = Draft::from_archive(&path)? {
                     self.install(Editor::from_draft(draft, ctx)?, View::Split);
+                    self.remember(&path);
                 }
             }
             Next::Close => {
@@ -346,6 +419,12 @@ impl App {
             }
         }
         Ok(())
+    }
+    fn remember(&mut self, path: &std::path::Path) {
+        match crate::recent::update(Some(path)) {
+            Ok(entries) => self.recent = entries,
+            Err(e) => self.message = Some(format!("无法更新最近打开记录 · {e}")),
+        }
     }
     fn request(&mut self, action: Next, ctx: &Gui) -> Result<()> {
         if let Some(e) = &mut self.editor {
@@ -455,6 +534,9 @@ impl App {
             draft::write_source(&target, &text)?;
             if e.untitled.is_none() && e.file != e.main {
                 e.status = format!("已另存为 {}", target.display());
+                if crate::project::is_tex(&target) {
+                    self.remember(&target);
+                }
                 return Ok(true);
             }
             Editor::open(&target, ctx)?
@@ -465,6 +547,7 @@ impl App {
         next.status = "已保存".into();
         let view = self.view;
         self.install(next, view);
+        self.remember(&target);
         self.blank_start = resume_blank;
         if let (Some(state), Some(e)) = (cursor, &self.editor) {
             state.store(
@@ -503,6 +586,11 @@ impl App {
             return matches!(
                 cmd,
                 Command::New
+                    | Command::NewWindow
+                    | Command::Recent
+                    | Command::OpenRecent(_)
+                    | Command::ClearRecent
+                    | Command::ImportZip
                     | Command::Gallery
                     | Command::Open
                     | Command::OpenFolder
@@ -510,6 +598,18 @@ impl App {
             );
         };
         match cmd {
+            Command::Reveal => e.untitled.is_none(),
+            Command::QuickOpen => e.inputs.is_some() && !e.composing,
+            Command::PageImage => {
+                e.raster_ready
+                    && e.texture.is_some()
+                    && e.edition.is_some()
+                    && !e.pending
+                    && !e.dirty()
+                    && !e.conflict
+                    && e.inline.is_none()
+                    && e.error.is_none()
+            }
             Command::Format(Format::Indent | Format::Outdent)
                 if self.view == View::Proof || e.paper_cursor =>
             {
@@ -557,7 +657,9 @@ impl App {
                 !e.composing && !e.conflict && e.inline.as_ref().is_none_or(|i| !i.composing)
             }
             Command::Count => e.edition.is_some() && !e.pending && !e.dirty() && e.error.is_none(),
-            Command::Export if e.reviewing => self.formal_export.is_none(),
+            #[cfg(windows)]
+            Command::Print => self.pdf_task.is_none() && self.enabled(Command::Export),
+            Command::Export if e.reviewing => self.pdf_task.is_none(),
             Command::Export => {
                 e.edition.is_some()
                     && !e.pending
@@ -575,6 +677,38 @@ impl App {
         }
         match cmd {
             Command::New => self.request(Next::New(Template::Blank), ctx)?,
+            Command::NewWindow => {
+                std::process::Command::new(std::env::current_exe()?)
+                    .spawn()
+                    .context("无法打开新窗口")?;
+            }
+            Command::OpenRecent(i) => {
+                let path = self.recent.get(i).context("最近打开记录已更新")?.clone();
+                ensure!(path.try_exists()?, "文件或工程已移动：{}", path.display());
+                self.request(Self::open_action(path), ctx)?;
+            }
+            Command::ClearRecent => self.recent = crate::recent::update(None)?,
+            Command::QuickOpen => self.nav.quick_open(),
+            Command::Reveal => {
+                let e = self.editor.as_ref().unwrap();
+                crate::project::reveal(&e.root.join(&e.file))?;
+            }
+            Command::Properties => {
+                let e = self.editor.as_ref().unwrap();
+                self.info = Some(Info::Properties(crate::preferences::engine_name(
+                    &e.current_text(&e.main)?,
+                )));
+            }
+            Command::ImportZip => {
+                if let Some(zip) = rfd::FileDialog::new()
+                    .set_title("打开 LaTeX 工程或模板 ZIP")
+                    .add_filter("LaTeX 工程 ZIP", &["zip"])
+                    .pick_file()
+                {
+                    self.request(Next::Import(zip), ctx)?;
+                }
+            }
+            Command::Submenu(_) | Command::Recent | Command::Separator => return Ok(()),
             Command::Gallery => self.gallery = true,
             Command::OpenFolder => {
                 if let Some(p) = rfd::FileDialog::new()
@@ -652,7 +786,71 @@ impl App {
                 };
                 self.form = Some(insert::Form::new(kind, target, e, refs));
             }
-            Command::Convert => self.convert = Some(Default::default()),
+            Command::Convert(format) => {
+                self.convert =
+                    crate::convert::Convert::start(ctx, self.editor.as_mut().unwrap(), format)?;
+            }
+            Command::PageImage => {
+                let e = self.editor.as_ref().unwrap();
+                let name = format!(
+                    "{}-p{}.png",
+                    e.main.file_stem().unwrap_or_default().to_string_lossy(),
+                    e.page + 1
+                );
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(name)
+                    .add_filter("PNG", &["png"])
+                    .save_file()
+                {
+                    e.export_page_png(&path)?;
+                    self.message = Some(format!("已导出第 {} 页 · {}", e.page + 1, path.display()));
+                }
+            }
+            #[cfg(windows)]
+            Command::Print => {
+                let e = self.editor.as_ref().unwrap();
+                let proof = if e.reviewing {
+                    None
+                } else {
+                    let doc = e.edition.clone().context("等待排版完成")?;
+                    ensure!(
+                        e.current_inputs()? == *doc.inputs,
+                        "工程已更新，请等待当前排版"
+                    );
+                    Some(doc)
+                };
+                let root = e.root.clone();
+                let main = e.main.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.pdf_task = Some(rx);
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = (|| {
+                        let stage;
+                        let pdf = if let Some(doc) = &proof {
+                            doc.pdf.clone()
+                        } else {
+                            stage = tempfile::tempdir()?;
+                            let pdf = stage.path().join("manuscript.pdf");
+                            Editor::export_accepted(&root, &main, &pdf)?;
+                            pdf
+                        };
+                        let out = crate::typeset::command("pdftocairo")
+                            .arg("-printdlg")
+                            .arg(pdf)
+                            .output()
+                            .context("无法启动 PDF 打印工具 pdftocairo")?;
+                        ensure!(
+                            out.status.success(),
+                            "打印未完成 · {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                        Ok("打印对话框已关闭".to_owned())
+                    })();
+                    let _ = tx.send(result);
+                    ctx.request_repaint();
+                });
+            }
             Command::CopyProject | Command::Archive => {
                 let archive = matches!(cmd, Command::Archive);
                 let e = self.editor.as_mut().unwrap();
@@ -793,9 +991,10 @@ impl App {
                         let root = e.root.clone();
                         let main = e.main.clone();
                         let (tx, rx) = std::sync::mpsc::channel();
-                        self.formal_export = Some(rx);
+                        self.pdf_task = Some(rx);
                         std::thread::spawn(move || {
-                            let result = Editor::export_accepted(&root, &main, &p).map(|()| p);
+                            let result = Editor::export_accepted(&root, &main, &p)
+                                .map(|()| format!("已导出已接受稿 PDF · {}", p.display()));
                             let _ = tx.send(result);
                         });
                         e.status = "正在导出已接受稿 PDF".into();
@@ -851,18 +1050,18 @@ impl App {
         Ok(())
     }
     pub fn begin(&mut self, ctx: &Gui) {
-        if let Some(task) = &self.formal_export {
+        if let Some(task) = &self.pdf_task {
             match task.try_recv() {
                 Ok(result) => {
                     self.message = Some(match result {
-                        Ok(path) => format!("已导出已接受稿 PDF · {}", path.display()),
+                        Ok(message) => message,
                         Err(err) => format!("{err:#}"),
                     });
-                    self.formal_export = None;
+                    self.pdf_task = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.message = Some("PDF 导出中断".into());
-                    self.formal_export = None;
+                    self.message = Some("PDF 任务已中断".into());
+                    self.pdf_task = None;
                 }
                 _ => {}
             }
@@ -1022,17 +1221,70 @@ impl App {
             ui.separator();
         }
         for item in items {
+            match item.1 {
+                Command::Separator => {
+                    ui.separator();
+                    continue;
+                }
+                Command::Submenu(children) => {
+                    let menu = ui.menu_button(item.0, |ui| {
+                        ui.set_min_width(210.);
+                        self.menu_items(ui, item.0, children)
+                    });
+                    if let Some(cmd) = menu.inner.flatten() {
+                        ui.close_menu();
+                        return Some(cmd);
+                    }
+                    continue;
+                }
+                Command::Recent => {
+                    let menu = ui.menu_button(item.0, |ui| {
+                        ui.set_min_width(230.);
+                        ui.set_max_width(430.);
+                        if self.recent.is_empty() {
+                            ui.weak("暂无最近打开记录");
+                            return None;
+                        }
+                        for (i, path) in self.recent.iter().enumerate() {
+                            let name = path
+                                .file_name()
+                                .unwrap_or(path.as_os_str())
+                                .to_string_lossy();
+                            let parent = path
+                                .parent()
+                                .and_then(|p| p.file_name())
+                                .unwrap_or_default();
+                            let label = format!("{name}   ·   {}", parent.to_string_lossy());
+                            if ui
+                                .add(egui::Button::new(label).truncate().frame(false))
+                                .on_hover_text(crate::project::display_path(path))
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                return Some(Command::OpenRecent(i));
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("清空最近打开记录").clicked() {
+                            ui.close_menu();
+                            return Some(Command::ClearRecent);
+                        }
+                        None
+                    });
+                    if let Some(cmd) = menu.inner.flatten() {
+                        ui.close_menu();
+                        return Some(cmd);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             if matches!(
                 item.1,
-                Command::FileNew
-                    | Command::History
-                    | Command::Settings
-                    | Command::Insert(Kind::Figure | Kind::Citation)
+                Command::Insert(Kind::Figure | Kind::Citation)
                     | Command::Text(Key::A)
                     | Command::Format(Format::List)
                     | Command::ToggleReview
-                    | Command::Save
-                    | Command::Close
                     | Command::Compile
                     | Command::Format(Format::Section)
             ) {
@@ -1051,7 +1303,14 @@ impl App {
                     "当前源文件另存为…"
                 }
                 Command::Export if self.editor.as_ref().is_some_and(|e| e.reviewing) => {
-                    "导出已接受稿 PDF…"
+                    "已接受稿 PDF…"
+                }
+                Command::PageImage if self.editor.as_ref().is_some_and(|e| e.reviewing) => {
+                    "当前建议稿页面 PNG…"
+                }
+                #[cfg(windows)]
+                Command::Print if self.editor.as_ref().is_some_and(|e| e.reviewing) => {
+                    "打印已接受稿…"
                 }
                 _ => item.0,
             };
@@ -1072,6 +1331,11 @@ impl App {
             }
             let response = ui.add_enabled(self.enabled(item.1), btn);
             let response = match item.1 {
+                Command::PageImage => response.on_hover_text("导出当前页的排版图像，保留公式和插图。审阅标记属于屏幕视图。"),
+                Command::Convert(_) if self.editor.as_ref().is_some_and(|e| e.reviewing) =>
+                    response.on_hover_text("使用本机 Pandoc 转换已接受的源码"),
+                Command::Convert(Output::Markdown) => response.on_hover_text("使用本机 Pandoc 转换，图片沿用工程内的相对路径"),
+                Command::Convert(_) => response.on_hover_text("使用本机 Pandoc 转换文稿"),
                 Command::Format(Format::Section | Format::Subsection | Format::Subsubsection) => {
                     response.on_hover_text("标题末尾按 Enter 续同级编号，Shift+Enter 写正文。空编号上再按 Enter 退出。")
                 }
@@ -1134,7 +1398,10 @@ impl App {
                     }
                     ui.separator();
                     for &(name, items) in MENUS {
-                        ui.menu_button(RichText::new(name).size(15.), |ui| {
+                        let menu = ui.menu_button(RichText::new(name).size(15.), |ui| {
+                            if name == "文件" && !self.file_menu_open {
+                                self.recent = crate::recent::load();
+                            }
                             ui.set_min_width(203.);
                             ui.spacing_mut().button_padding = egui::vec2(10., 5.);
                             let height = ctx.screen_rect().height() - 60.;
@@ -1148,6 +1415,9 @@ impl App {
                                     }
                                 });
                         });
+                        if name == "文件" {
+                            self.file_menu_open = menu.inner.is_some();
+                        }
                     }
                     if let Some(e) = &self.editor {
                         ui.separator();
@@ -1190,7 +1460,10 @@ impl App {
                 match dialog.show(ctx, e) {
                     Ok(true) => self.convert = None,
                     Ok(false) => {}
-                    Err(err) => dialog.error = Some(err.to_string()),
+                    Err(err) => {
+                        self.convert = None;
+                        self.message = Some(format!("{err:#}"));
+                    }
                 }
             }
             if let Some(settings) = &mut self.settings {
@@ -1205,6 +1478,32 @@ impl App {
                 let modal = egui::Modal::new("manuscript-info".into()).show(ctx, |ui| {
                     ui.set_width(380.);
                     match info {
+                        Info::Properties(engine) => {
+                            ui.heading("文件属性");
+                            egui::Grid::new("file-properties")
+                                .spacing(egui::vec2(16., 7.))
+                                .show(ui, |ui| {
+                                    ui.label("文件");
+                                    ui.label(e.file.display().to_string());
+                                    ui.end_row();
+                                    ui.label("工程位置");
+                                    if e.untitled.is_some() {
+                                        ui.label("尚未保存");
+                                    } else {
+                                        ui.label(crate::project::display_path(&e.root));
+                                    }
+                                    ui.end_row();
+                                    ui.label("编译主文件");
+                                    ui.label(e.main.display().to_string());
+                                    ui.end_row();
+                                    ui.label("排版引擎");
+                                    ui.label(*engine);
+                                    ui.end_row();
+                                    ui.label("当前文本");
+                                    ui.label(format!("UTF-8 · {} 字节", e.draft.len()));
+                                    ui.end_row();
+                                });
+                        }
                         Info::Count(p, w, h) => {
                             ui.heading("字数统计");
                             ui.label(format!("{p} 页    {h} 个汉字    {w} 个其他词项"));

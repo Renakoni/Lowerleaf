@@ -346,14 +346,16 @@ impl Edition {
     pub fn raster(&self, page: usize, stop: &AtomicBool) -> Result<eframe::egui::ColorImage> {
         self.raster_named(page, stop, "page")
     }
+    pub fn raster_path(&self, page: usize, name: &str) -> PathBuf {
+        self.dir.path().join(format!("{name}-{}.png", page + 1))
+    }
     fn raster_named(
         &self,
         page: usize,
         stop: &AtomicBool,
         name: &str,
     ) -> Result<eframe::egui::ColorImage> {
-        let prefix = self.dir.path().join(format!("{name}-{}", page + 1));
-        let png = prefix.with_extension("png");
+        let png = self.raster_path(page, name);
         if !png.is_file() {
             let mut cmd = command("pdftoppm");
             cmd.args([
@@ -367,7 +369,7 @@ impl Edition {
                 "-png",
             ])
             .arg(&self.pdf)
-            .arg(&prefix);
+            .arg(png.with_extension(""));
             check(cmd, stop, 40)?;
         }
         let img = image::open(png)?.into_rgba8();

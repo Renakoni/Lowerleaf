@@ -3,127 +3,93 @@ use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use std::{path::Path, sync::mpsc, thread};
 
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Format {
-    #[default]
+#[derive(Clone, Copy, PartialEq)]
+pub enum Format {
     Word,
+    Odt,
     Markdown,
     Html,
+    Epub,
 }
 impl Format {
     fn extension(self) -> &'static str {
         match self {
             Self::Word => "docx",
+            Self::Odt => "odt",
             Self::Markdown => "md",
             Self::Html => "html",
+            Self::Epub => "epub",
         }
     }
     fn writer(self) -> &'static str {
         match self {
-            Self::Word => "docx",
             Self::Markdown => "markdown",
             Self::Html => "html5",
+            Self::Epub => "epub3",
+            f => f.extension(),
         }
     }
 }
-#[derive(Default)]
+
 pub struct Convert {
-    format: Format,
-    task: Option<mpsc::Receiver<Result<String>>>,
-    pub error: Option<String>,
+    task: mpsc::Receiver<Result<String>>,
 }
 impl Convert {
-    pub fn show(&mut self, ctx: &egui::Context, e: &mut Editor) -> Result<bool> {
-        if let Some(task) = &self.task {
-            match task.try_recv() {
-                Ok(Ok(msg)) => {
-                    e.status = msg;
-                    return Ok(true);
-                }
-                Ok(Err(err)) => {
-                    self.error = Some(format!("{err:#}"));
-                    self.task = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.error = Some("转换进程已停止".into());
-                    self.task = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        let mut choose = false;
-        let mut close = false;
-        let modal = egui::Modal::new("convert".into()).show(ctx, |ui| {
-            ui.set_width(380.);
-            ui.heading("导出文稿");
-            ui.small(format!("编译主文件  {}", e.main.display()));
-            if self.task.is_some() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("正在转换文稿…");
-                });
-                return;
-            }
-            ui.horizontal(|ui| {
-                for (f, label) in [
-                    (Format::Word, "Word"),
-                    (Format::Markdown, "Markdown"),
-                    (Format::Html, "HTML"),
-                ] {
-                    ui.selectable_value(&mut self.format, f, label);
-                }
-            });
-            ui.label(if self.format == Format::Markdown {
-                "使用本机 Pandoc 转换，Markdown 沿用工程中的相对图片路径。"
+    pub fn start(ctx: &egui::Context, e: &mut Editor, format: Format) -> Result<Option<Self>> {
+        let ext = format.extension();
+        let mut picker = rfd::FileDialog::new()
+            .set_title(if e.reviewing {
+                "导出已接受稿"
             } else {
-                "使用本机 Pandoc 转换章节、公式和文献引用。"
-            });
-            if let Some(msg) = &self.error {
-                egui::ScrollArea::vertical()
-                    .max_height(120.)
-                    .show(ui, |ui| {
-                        ui.label(msg);
-                    });
-            }
-            ui.horizontal(|ui| {
-                choose = ui.button("选择保存位置…").clicked();
-                close = ui.button("取消").clicked();
-            });
+                "导出文稿"
+            })
+            .set_file_name(
+                e.main
+                    .with_extension(ext)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+            )
+            .add_filter(ext, &[ext]);
+        if e.untitled.is_none() {
+            picker = picker.set_directory(&e.root);
+        }
+        let Some(dest) = picker.save_file() else {
+            return Ok(None);
+        };
+        ensure!(
+            dest.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case(ext)),
+            "请选择 .{ext} 文件"
+        );
+        e.flush()?;
+        let root = e.root.clone();
+        let main = e.main.clone();
+        let (tx, task) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(run(&root, &main, &dest, format));
+            ctx.request_repaint();
         });
-        if choose {
-            let format = self.format;
-            let ext = format.extension();
-            if let Some(dest) = rfd::FileDialog::new()
-                .set_directory(&e.root)
-                .set_file_name(
-                    e.main
-                        .with_extension(ext)
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy(),
-                )
-                .add_filter(ext, &[ext])
-                .save_file()
-            {
-                ensure!(
-                    dest.extension()
-                        .is_some_and(|x| x.eq_ignore_ascii_case(ext)),
-                    "请选择 .{ext} 文件"
-                );
-                e.flush()?;
-                let root = e.root.clone();
-                let main = e.main.clone();
-                let (tx, rx) = mpsc::channel();
-                let ctx = ctx.clone();
-                self.task = Some(rx);
-                self.error = None;
-                thread::spawn(move || {
-                    let _ = tx.send(run(&root, &main, &dest, format));
-                    ctx.request_repaint();
+        Ok(Some(Self { task }))
+    }
+    pub fn show(&self, ctx: &egui::Context, e: &mut Editor) -> Result<bool> {
+        match self.task.try_recv() {
+            Ok(result) => {
+                e.status = result?;
+                Ok(true)
+            }
+            Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("转换进程已停止"),
+            Err(mpsc::TryRecvError::Empty) => {
+                egui::Modal::new("convert".into()).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("正在导出文稿…");
+                    });
                 });
+                Ok(false)
             }
         }
-        Ok(self.task.is_none() && (close || modal.should_close()))
     }
 }
 fn run(root: &Path, main: &Path, dest: &Path, format: Format) -> Result<String> {

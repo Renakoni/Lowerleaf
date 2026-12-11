@@ -23,7 +23,7 @@ impl Default for Preferences {
     }
 }
 impl Preferences {
-    fn path() -> Result<PathBuf> {
+    pub(crate) fn path() -> Result<PathBuf> {
         let dir = std::env::var_os("APPDATA")
             .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
             .map(PathBuf::from)
@@ -228,7 +228,7 @@ impl Settings {
         Ok(cancel || modal.should_close())
     }
 }
-fn engine_name(s: &str) -> &'static str {
+pub(crate) fn engine_name(s: &str) -> &'static str {
     match typeset::engine(s) {
         "-pdf" => "pdfLaTeX",
         "-xelatex" => "XeLaTeX",

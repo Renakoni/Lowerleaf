@@ -296,6 +296,11 @@ fn references(file: &Path, src: &str) -> Vec<Reference> {
     refs
 }
 enum Dialog {
+    QuickOpen {
+        query: String,
+        selected: usize,
+        focus: bool,
+    },
     New(String),
     Import(PathBuf, String),
     Asset(PathBuf, Option<egui::TextureHandle>),
@@ -378,6 +383,13 @@ impl Navigator {
     }
     pub fn new_file(&mut self) {
         self.dialog = Some(Dialog::New(String::new()));
+    }
+    pub fn quick_open(&mut self) {
+        self.dialog = Some(Dialog::QuickOpen {
+            query: String::new(),
+            selected: 0,
+            focus: true,
+        });
     }
     pub fn new_folder(&mut self) {
         self.dialog = Some(Dialog::Folder(String::new()));
@@ -681,9 +693,76 @@ impl Navigator {
         };
         let mut ok = false;
         let mut close = false;
+        let mut picked = None;
         let modal = egui::Modal::new("project-action".into()).show(ctx, |ui| {
             ui.set_width(420.);
             match dialog {
+                Dialog::QuickOpen {
+                    query,
+                    selected,
+                    focus,
+                } => {
+                    ui.heading("快速打开工程文件");
+                    let field = ui.add(
+                        egui::TextEdit::singleline(query)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("输入文件名或相对路径"),
+                    );
+                    if std::mem::take(focus) {
+                        field.request_focus();
+                    }
+                    if field.changed() {
+                        *selected = 0;
+                    }
+                    let needle = query.trim().replace('\\', "/").to_lowercase();
+                    let files: Vec<_> = e
+                        .inputs
+                        .iter()
+                        .flat_map(|i| i.paths())
+                        .filter(|p| {
+                            p.to_string_lossy()
+                                .replace('\\', "/")
+                                .to_lowercase()
+                                .contains(&needle)
+                        })
+                        .collect();
+                    *selected = (*selected).min(files.len().saturating_sub(1));
+                    let mut moved = field.changed();
+                    if !e.composing
+                        && !ui.input(|i| i.events.iter().any(|v| matches!(v, egui::Event::Ime(_))))
+                    {
+                        ui.input_mut(|i| {
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                *selected = (*selected + 1).min(files.len().saturating_sub(1));
+                                moved = true;
+                            }
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                *selected = selected.saturating_sub(1);
+                                moved = true;
+                            }
+                            if i.key_pressed(egui::Key::Enter) {
+                                picked = files.get(*selected).map(|p| (*p).clone());
+                            }
+                        });
+                    }
+                    if files.is_empty() {
+                        ui.weak("没有匹配的工程文件");
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(260.)
+                        .show(ui, |ui| {
+                            for (i, p) in files.iter().enumerate() {
+                                let row =
+                                    ui.selectable_label(i == *selected, p.display().to_string());
+                                if i == *selected && moved {
+                                    row.scroll_to_me(None);
+                                }
+                                if row.clicked() {
+                                    picked = Some((*p).clone());
+                                }
+                            }
+                        });
+                }
                 Dialog::New(name) | Dialog::Import(_, name) => {
                     ui.heading("添加工程文件");
                     ui.label("相对路径");
@@ -702,19 +781,7 @@ impl Navigator {
                         );
                     }
                     if ui.button("在文件夹中显示").clicked() {
-                        #[cfg(windows)]
-                        if let Ok(p) = e.root.join(&*p).canonicalize() {
-                            use std::os::windows::process::CommandExt;
-                            let display = p.to_string_lossy();
-                            let name = if let Some(net) = display.strip_prefix(r"\\?\UNC\") {
-                                format!(r"\\{net}")
-                            } else {
-                                display.trim_start_matches(r"\\?\").into()
-                            };
-                            let _ = crate::typeset::command("explorer.exe")
-                                .raw_arg(format!("/select,\"{name}\""))
-                                .spawn();
-                        }
+                        ok = true;
                     }
                 }
                 Dialog::Folder(name) => {
@@ -733,8 +800,16 @@ impl Navigator {
                 close = true;
             }
         });
+        if let Some(p) = picked {
+            self.dialog = None;
+            return self.open(ctx, e, view, &p, None);
+        }
         if ok {
             match self.dialog.as_ref().unwrap() {
+                Dialog::Asset(p, _) => {
+                    project::reveal(&e.root.join(p))?;
+                    return Ok(());
+                }
                 Dialog::New(name) | Dialog::Import(_, name) => {
                     let rel = Path::new(name.trim());
                     let import = matches!(self.dialog, Some(Dialog::Import(..)));

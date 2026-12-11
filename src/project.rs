@@ -20,6 +20,40 @@ pub fn is_tex(path: &Path) -> bool {
     path.extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("tex") || x.eq_ignore_ascii_case("ltx"))
 }
+pub fn display_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(net) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{net}");
+        }
+        s.trim_start_matches(r"\\?\").to_owned()
+    }
+    #[cfg(not(windows))]
+    s.into_owned()
+}
+
+pub fn reveal(path: &Path) -> Result<()> {
+    let file = path.canonicalize().context("找不到文件位置")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        crate::typeset::command("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", display_path(&file)))
+            .spawn()
+            .context("无法打开文件资源管理器")?;
+    }
+    #[cfg(target_os = "macos")]
+    crate::typeset::command("open")
+        .arg("-R")
+        .arg(file)
+        .spawn()?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    crate::typeset::command("xdg-open")
+        .arg(file.parent().context("缺少文件目录")?)
+        .spawn()?;
+    Ok(())
+}
 pub fn editable(path: &Path) -> bool {
     matches!(
         path.extension()

@@ -15,6 +15,7 @@ mod navigator;
 mod preferences;
 mod project;
 mod proof;
+mod recent;
 mod review;
 mod review_paper;
 mod revisions;

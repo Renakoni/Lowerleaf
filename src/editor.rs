@@ -1125,7 +1125,27 @@ impl Editor {
             Inputs::read(&self.root, &self.main)? == *doc.inputs,
             "工程已改变，等待最新排版后再导出"
         );
-        Self::copy_pdf(doc, path)
+        Self::copy_output(&doc.pdf, path)
+    }
+    pub fn export_page_png(&self, path: &Path) -> Result<()> {
+        ensure!(
+            path.extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("png")),
+            "请选择 .png 文件"
+        );
+        let doc = self.edition.as_ref().context("等待首次排版完成")?;
+        ensure!(
+            self.raster_ready
+                && self.texture.is_some()
+                && !self.dirty()
+                && !self.conflict
+                && !self.pending
+                && self.error.is_none()
+                && self.inline.is_none()
+                && self.current_inputs()? == *doc.inputs,
+            "等待当前页面完成排版后再导出"
+        );
+        Self::copy_output(&doc.raster_path(self.page, "page"), path)
     }
     pub fn export_accepted(root: &Path, main: &Path, path: &Path) -> Result<()> {
         ensure!(
@@ -1144,11 +1164,11 @@ impl Editor {
             Inputs::read(root, main)? == *inputs,
             "正式稿在导出期间已更新，请重试"
         );
-        Self::copy_pdf(&doc, path)
+        Self::copy_output(&doc.pdf, path)
     }
-    fn copy_pdf(doc: &Edition, path: &Path) -> Result<()> {
+    fn copy_output(source: &Path, path: &Path) -> Result<()> {
         let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("无输出目录")?)?;
-        std::io::copy(&mut fs::File::open(&doc.pdf)?, &mut tmp)?;
+        std::io::copy(&mut fs::File::open(source)?, &mut tmp)?;
         tmp.persist(path)?;
         Ok(())
     }
