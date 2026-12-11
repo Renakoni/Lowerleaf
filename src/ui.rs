@@ -386,13 +386,27 @@ fn page_view(
         }
     }
     let Some(doc) = e.edition.clone() else {
+        if let Some(cover) = &e.first_page
+            && e.error.is_none()
+        {
+            let width = (ui.available_width() - 36.).clamp(160., 850.) * *zoom;
+            let size = cover.size_vec2() * (width / cover.size_vec2().x);
+            egui::ScrollArea::both().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.small("首轮预览 · 正在完成引用与排版");
+                    ui.image((cover.id(), size));
+                });
+            });
+            return Ok(());
+        }
         ui.add_space(35.);
         ui.vertical_centered(|ui| {
-            if e.error.is_none() {
+            if let Some(error) = &e.error {
+                ui.strong(error.lines().next().unwrap_or("无法完成排版预览"));
+                ui.label("详细信息见下方日志");
+            } else {
                 ui.spinner();
                 ui.label("正在编译第一页…");
-            } else {
-                ui.label("修正源码后将自动重新排版");
             }
         });
         return Ok(());
@@ -836,7 +850,7 @@ impl eframe::App for App {
                             );
                             ui.separator();
                         }
-                        if e.pending {
+                        if e.pending && e.error.is_none() {
                             ui.spinner();
                         }
                         let state = if e.conflict {
@@ -851,7 +865,7 @@ impl eframe::App for App {
                             "已保存"
                         };
                         ui.label(RichText::new(state).small().color(MUTED));
-                        let note = if e.pending {
+                        let note = if e.pending && e.error.is_none() {
                             "正在排版"
                         } else if e.untitled.is_some() && e.status.starts_with("已保存") {
                             ""

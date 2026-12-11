@@ -30,7 +30,16 @@ pub fn command(name: &str) -> Command {
     cmd
 }
 
-fn check(mut cmd: Command, stop: &AtomicBool, timeout: u64) -> Result<()> {
+fn check(cmd: Command, stop: &AtomicBool, timeout: u64) -> Result<()> {
+    check_progress(cmd, stop, timeout, || {})
+}
+
+fn check_progress(
+    mut cmd: Command,
+    stop: &AtomicBool,
+    timeout: u64,
+    mut progress: impl FnMut(),
+) -> Result<()> {
     let mut log = tempfile::tempfile()?;
     let name = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd
@@ -51,7 +60,20 @@ fn check(mut cmd: Command, stop: &AtomicBool, timeout: u64) -> Result<()> {
             log.seek(SeekFrom::Start(tail))?;
             let mut bytes = Vec::new();
             log.read_to_end(&mut bytes)?;
-            bail!("{}", String::from_utf8_lossy(&bytes).trim());
+            let log = String::from_utf8_lossy(&bytes);
+            let reason = log
+                .lines()
+                .map(str::trim)
+                .find(|line| {
+                    line.starts_with('!')
+                        || line.split_once(": ").is_some_and(|(location, _)| {
+                            location
+                                .rsplit_once(':')
+                                .is_some_and(|(_, n)| n.parse::<usize>().is_ok())
+                        })
+                })
+                .unwrap_or("详见编译日志");
+            bail!("{name}：{reason}\n\n{}", log.trim());
         }
         if stop.load(Ordering::Relaxed) || start.elapsed().as_secs() >= timeout {
             #[cfg(windows)]
@@ -64,6 +86,7 @@ fn check(mut cmd: Command, stop: &AtomicBool, timeout: u64) -> Result<()> {
             let _ = child.wait();
             bail!("{name} 已取消或超时");
         }
+        progress();
         thread::sleep(Duration::from_millis(25));
     }
 }
@@ -623,7 +646,8 @@ fn sync_index(src: &Path, dest: &Path, mirror: &Path, inputs: &Inputs) -> Result
 }
 
 pub struct Compiler {
-    _scratch: TempDir,
+    _scratch: Option<TempDir>,
+    _lease: Option<fs::File>,
     mirror: PathBuf,
     output: PathBuf,
     previous: Option<Arc<Inputs>>,
@@ -633,14 +657,68 @@ impl Compiler {
     pub fn new() -> Result<Self> {
         let scratch = tempdir()?;
         let mirror = scratch.path().join("source");
-        let output = scratch.path().join("out");
+        let output = mirror.join(".lowerleaf");
         fs::create_dir(&mirror)?;
         fs::create_dir(&output)?;
         Ok(Self {
             mirror: mirror.canonicalize()?,
             output,
             previous: None,
-            _scratch: scratch,
+            _scratch: Some(scratch),
+            _lease: None,
+        })
+    }
+    // Keep one ordinary project warm across launches. latexmk owns its dependency
+    // database; it still checks the mirrored sources, figures and bibliography.
+    // An overlapping window or temporary manuscript gets its own workspace.
+    fn last_project(root: &Path, main: &Path) -> Result<Self> {
+        ensure!(
+            !root.starts_with(std::env::temp_dir().canonicalize()?),
+            "临时工程"
+        );
+        let local = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
+            .context("找不到本地缓存目录")?;
+        let cache = local.join("Lowerleaf/tex-work-v1");
+        fs::create_dir_all(&cache)?;
+        let cache = cache.canonicalize()?;
+        ensure!(
+            !cache.starts_with(root) && !root.starts_with(&cache),
+            "工程与缓存目录重叠"
+        );
+        let lease = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(cache.join("lock"))?;
+        lease.try_lock()?;
+        let identity = serde_json::to_vec(&(root, main))?;
+        let owner = cache.join("project.json");
+        let mirror = cache.join("source");
+        let output = mirror.join(".lowerleaf");
+        let same = fs::read(&owner).ok().as_ref() == Some(&identity);
+        let mut previous = same.then(|| Inputs::read(&mirror, main).ok()).flatten();
+        if previous.is_none() || cache.join("building").exists() {
+            previous = None;
+            if mirror.exists() {
+                ensure!(
+                    mirror.canonicalize()?.parent() == Some(cache.as_path()),
+                    "缓存目录位置已改变"
+                );
+                fs::remove_dir_all(&mirror)?;
+            }
+            fs::write(owner, identity)?;
+        }
+        fs::create_dir_all(&output)?;
+        Ok(Self {
+            mirror: mirror.canonicalize()?,
+            output,
+            previous: previous.map(Arc::new),
+            _scratch: None,
+            _lease: Some(lease),
         })
     }
     pub fn compile(
@@ -650,59 +728,120 @@ impl Compiler {
         inputs: Arc<Inputs>,
         stop: &AtomicBool,
     ) -> Result<Edition> {
-        inputs.mirror(root, &self.mirror, self.previous.as_deref())?;
+        self.compile_with_preview(root, main, inputs, stop, None)
+    }
+    fn compile_with_preview(
+        &mut self,
+        root: &Path,
+        main: &Path,
+        inputs: Arc<Inputs>,
+        stop: &AtomicBool,
+        mut preview: Option<&dyn Fn(eframe::egui::ColorImage)>,
+    ) -> Result<Edition> {
+        let building = self
+            ._lease
+            .as_ref()
+            .map(|_| self.mirror.with_file_name("building"));
+        if let Some(path) = &building {
+            fs::write(path, [])?;
+        }
+        inputs
+            .mirror(root, &self.mirror, self.previous.as_deref())
+            .context("无法准备排版工作目录")?;
+        // Added files can shadow system packages or change \IfFileExists branches
+        // that were absent from the previous recorder file.
+        let changed_paths = self
+            .previous
+            .as_ref()
+            .is_some_and(|old| !old.paths().eq(inputs.paths()));
         self.previous = Some(inputs.clone());
         let stem = main.file_stem().context("无主文件名")?;
-        let mut cmd = command("latexmk");
-        cmd.current_dir(&self.mirror)
-            .args([
-                "-norc",
-                engine(&inputs.texts[main]),
-                "-synctex=1",
-                "-file-line-error",
-                "-interaction=nonstopmode",
-                "-halt-on-error",
-                "-no-shell-escape",
-            ])
-            .arg(format!("-outdir={}", self.output.display()))
-            .arg(Path::new(".").join(main));
-        check(cmd, stop, 120)?;
-        let dir = tempdir()?;
         let artifact = |ext: &str| {
             let mut name = stem.to_os_string();
             name.push(".");
             name.push(ext);
-            name
+            self.output.join(name)
         };
+        let mut cmd = command("latexmk");
+        cmd.current_dir(&self.mirror).arg("-norc");
+        if changed_paths {
+            cmd.arg("-g");
+        }
+        let preview_dir = preview
+            .filter(|_| !artifact("pdf").exists())
+            .and_then(|_| tempdir().ok());
+        if let Some(dir) = &preview_dir {
+            let rc = dir.path().join("cover.latexmkrc");
+            if fs::write(&rc, include_bytes!("first_page.latexmkrc")).is_ok() {
+                cmd.arg("-r")
+                    .arg(rc)
+                    .env("LOWERLEAF_PASS_PDF", artifact("pdf"))
+                    .env("LOWERLEAF_COVER", dir.path().join("cover"));
+            }
+        }
+        cmd.args([
+            engine(&inputs.texts[main]),
+            "-synctex=1",
+            "-file-line-error",
+            "-interaction=nonstopmode",
+            "-halt-on-error",
+            "-no-shell-escape",
+        ])
+        .arg("-outdir=.lowerleaf")
+        .arg(Path::new(".").join(main));
+        let cover = preview_dir.as_ref().map(|d| d.path().join("cover.png"));
+        check_progress(cmd, stop, 120, || {
+            if preview.is_some()
+                && let Some(path) = &cover
+                && path.is_file()
+                && let Some(send) = preview.take()
+                && let Ok(image) = image::open(path)
+            {
+                let image = image.into_rgba8();
+                send(eframe::egui::ColorImage::from_rgba_unmultiplied(
+                    [image.width() as usize, image.height() as usize],
+                    &image,
+                ));
+            }
+        })
+        .context("TeX 排版未完成")?;
+        let dir = tempdir()?;
         let pdf = dir.path().join("proof.pdf");
-        fs::copy(self.output.join(artifact("pdf")), &pdf)?;
+        fs::copy(artifact("pdf"), &pdf).context("无法读取排版生成的 PDF")?;
         let sync = sync_index(
-            &self.output.join(artifact("synctex.gz")),
+            &artifact("synctex.gz"),
             &dir.path().join("proof.synctex.gz"),
             &self.mirror,
             &inputs,
-        )?;
+        )
+        .context("PDF 已生成，无法建立 SyncTeX 源码索引")?;
         let xml = dir.path().join("words.xml");
         let mut cmd = command("pdftotext");
         cmd.args(["-enc", "UTF-8", "-bbox-layout"])
             .arg(&pdf)
             .arg(&xml);
-        check(cmd, stop, 40)?;
-        Ok(Edition {
+        check(cmd, stop, 40).context("PDF 已生成，无法提取文字坐标")?;
+        let edition = Edition {
             review_marks: Vec::new(),
             review_textures: Default::default(),
             original: None,
-            pages: mapping::pages(&fs::read_to_string(xml)?)?,
+            pages: mapping::pages(&fs::read_to_string(xml).context("无法读取 PDF 文字坐标")?)
+                .context("PDF 已生成，无法解析文字坐标")?,
             inputs,
             pdf,
             dir,
             sync,
-        })
+        };
+        if let Some(path) = building {
+            fs::remove_file(path)?;
+        }
+        Ok(edition)
     }
 }
 
 pub enum Event {
     Changed(Arc<Inputs>),
+    FirstPage(eframe::egui::ColorImage),
     Built(Arc<Edition>),
     Error(String),
 }
@@ -732,13 +871,14 @@ impl Worker {
                 let _ = tx.send((rev, e));
                 ctx.request_repaint();
             };
-            let mut compiler = match Compiler::new() {
-                Ok(c) => c,
-                Err(e) => {
-                    publish(latest.load(Ordering::Acquire), Event::Error(e.to_string()));
-                    return;
-                }
-            };
+            let mut compiler =
+                match Compiler::last_project(&root, &main).or_else(|_| Compiler::new()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        publish(latest.load(Ordering::Acquire), Event::Error(e.to_string()));
+                        return;
+                    }
+                };
             let mut accepted_edition: Option<Arc<Edition>> = None;
             let mut observed = None;
             let mut previous_revision = 0;
@@ -762,11 +902,19 @@ impl Worker {
                         if previous_revision != rev || Some(&input) != observed.as_deref() =>
                     {
                         let input = Arc::new(input);
+                        let first = observed.is_none();
                         observed = Some(input.clone());
                         previous_revision = rev;
                         publish(rev, Event::Changed(input.clone()));
+                        let cover = |image| publish(rev, Event::FirstPage(image));
                         let result = compiler
-                            .compile(&root, &main, input.clone(), &cancelled)
+                            .compile_with_preview(
+                                &root,
+                                &main,
+                                input.clone(),
+                                &cancelled,
+                                first.then_some(&cover),
+                            )
                             .and_then(|mut doc| {
                                 if reviewing && latest.load(Ordering::Acquire) == rev {
                                     let disk = Arc::new(Inputs::read(&root, &main)?);

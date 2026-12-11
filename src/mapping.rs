@@ -15,6 +15,18 @@ pub struct Page {
 }
 
 pub fn pages(xml: &str) -> anyhow::Result<Vec<Page>> {
+    // Poppler can emit unmapped math glyphs as literal control characters in its XHTML.
+    // Keep the word and its bounding box without treating the glyph as source text.
+    let invalid = |c: char| {
+        (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{fffe}' | '\u{ffff}')
+    };
+    let clean;
+    let xml = if xml.contains(invalid) {
+        clean = xml.replace(invalid, "\u{fffd}");
+        &clean
+    } else {
+        xml
+    };
     let doc = roxmltree::Document::parse_with_options(
         xml,
         roxmltree::ParsingOptions {

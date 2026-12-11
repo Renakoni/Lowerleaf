@@ -210,6 +210,7 @@ pub struct Editor {
     pub edition: Option<Arc<Edition>>,
     pub page: usize,
     pub texture: Option<TextureHandle>,
+    pub first_page: Option<TextureHandle>,
     proof: Option<Arc<egui::ColorImage>>,
     pub inline: Option<Inline>,
     pub block: Option<PaperBlock>,
@@ -348,6 +349,7 @@ impl Editor {
             edition: None,
             page: 0,
             texture: None,
+            first_page: None,
             proof: None,
             inline: None,
             block: None,
@@ -395,6 +397,7 @@ impl Editor {
         self.base != self.draft
     }
     pub fn edited(&mut self, preview_visible: bool) {
+        self.first_page = None;
         self.worker.editing();
         self.next_caret = None;
         self.changed = Some(Instant::now());
@@ -451,6 +454,7 @@ impl Editor {
         self.raster(doc);
     }
     fn display(&mut self, doc: Arc<Edition>) {
+        self.first_page = None;
         self.pending = self.dirty()
             || doc.inputs.texts.get(&self.file) != Some(&self.base)
             || self
@@ -544,6 +548,7 @@ impl Editor {
             && set.pending.is_empty()
             && self.base == text;
         self.reviewing = active;
+        self.first_page = None;
         self.revisions = set;
         self.edit_epoch += 1;
         self.selected_change = None;
@@ -712,6 +717,7 @@ impl Editor {
             }
             match event {
                 Event::Changed(inputs) => {
+                    self.first_page = None;
                     if self.file != self.main && !inputs.texts.contains_key(&self.file) {
                         if self.dirty() || self.block.is_some() || self.inline.is_some() {
                             self.conflict = true;
@@ -742,6 +748,15 @@ impl Editor {
                     self.pending = true;
                     self.error = None;
                 }
+                Event::FirstPage(image) => {
+                    if self.edition.is_none() && !self.dirty() && !self.conflict {
+                        self.first_page = Some(ctx.load_texture(
+                            "first-pass-cover",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
                 Event::Built(doc) => {
                     if (self.dirty() && self.edition.is_some())
                         || (self.inline.is_some() && self.page >= doc.pages.len())
@@ -752,12 +767,18 @@ impl Editor {
                     }
                 }
                 Event::Error(error) => {
+                    self.first_page = None;
                     self.next_caret = None;
                     self.deferred = None;
                     self.clear_preview();
                     self.pending = false;
                     self.error = Some(error);
-                    self.status = "排版失败，保留上次成功的页面".into();
+                    self.status = if self.edition.is_some() {
+                        "保留上次成功的页面"
+                    } else {
+                        "无法完成排版预览"
+                    }
+                    .into();
                     if self.texture.is_none() {
                         self.rendering = None;
                         self.load_page();
@@ -823,7 +844,13 @@ impl Editor {
                             self.display(img.doc);
                         }
                     }
-                    Err(e) => self.error = Some(e.to_string()),
+                    Err(e) => {
+                        self.first_page = None;
+                        self.error = Some(format!(
+                            "PDF 已生成，无法绘制第 {} 页：{e:#}",
+                            self.page + 1
+                        ));
+                    }
                 }
                 self.raster_ready = true;
             }

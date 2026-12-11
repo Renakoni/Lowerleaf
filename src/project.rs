@@ -156,7 +156,16 @@ impl Inputs {
             if old.and_then(|s| s.assets.get(path)) != Some(stamp) {
                 let target = dest.join(path);
                 fs::create_dir_all(target.parent().unwrap())?;
-                fs::copy(root.join(path), target)?;
+                fs::copy(root.join(path), &target)?;
+                #[cfg(windows)]
+                {
+                    // A read-only attachment must still be replaceable in our private mirror.
+                    let mut perms = fs::metadata(&target)?.permissions();
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        fs::set_permissions(target, perms)?;
+                    }
+                }
             }
         }
         Ok(())
