@@ -28,6 +28,17 @@ pub enum Format {
     Quote,
 }
 impl Format {
+    pub(crate) fn is_heading(self) -> bool {
+        matches!(
+            self,
+            Self::Body
+                | Self::Section
+                | Self::Subsection
+                | Self::Subsubsection
+                | Self::ParaTitle
+                | Self::SubparaTitle
+        )
+    }
     pub(crate) fn delimiters(self) -> (&'static str, &'static str) {
         match self {
             Self::Bold => ("\\textbf{", "}"),
@@ -52,10 +63,6 @@ impl Format {
     }
     fn action(self) -> Option<Action> {
         Some(match self {
-            Self::Section => Action::Heading(0),
-            Self::Subsection => Action::Heading(1),
-            Self::Subsubsection => Action::Heading(2),
-            Self::Body => Action::Body,
             Self::Paragraph => Action::Paragraph,
             Self::LineBreak => Action::LineBreak,
             Self::Space => Action::Space,
@@ -219,6 +226,31 @@ pub(super) fn tokens(text: &str) -> impl Iterator<Item = (usize, &str, bool)> {
         at += len;
         Some(item)
     })
+}
+
+// TeX ignores braces in comments. In an optional argument a braced group
+// can itself contain a closing square bracket.
+pub(crate) fn tex_group(s: &str, optional: bool) -> Option<(&str, &str)> {
+    let rest = s
+        .trim_start()
+        .strip_prefix(if optional { '[' } else { '{' })?;
+    let mut depth = 0usize;
+    let mut comment = false;
+    for (i, token, _) in tokens(rest) {
+        if comment {
+            comment = token != "\n";
+        } else {
+            match token {
+                "%" => comment = true,
+                "}" if depth == 0 && !optional => return Some((&rest[..i], &rest[i + 1..])),
+                "]" if depth == 0 && optional => return Some((&rest[..i], &rest[i + 1..])),
+                "{" => depth += 1,
+                "}" => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 fn punctuation(s: &str) -> bool {

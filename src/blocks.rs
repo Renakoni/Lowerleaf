@@ -6,11 +6,25 @@ const LABEL: char = '\u{2002}';
 const BREAK: char = '↵';
 const SPACE: &str = "\u{200b}";
 const GAP: &str = r"\vspace{\baselineskip}";
-const NAMES: [&str; 3] = ["section", "subsection", "subsubsection"];
+const NAMES: [&str; 5] = [
+    "section",
+    "subsection",
+    "subsubsection",
+    "paragraph",
+    "subparagraph",
+];
+// Invisible edit markers distinguish the two run-in styles without inventing a number.
+const RUN_IN: [char; 2] = ['\u{2063}', '\u{2064}'];
+
+fn run_in(line: &str) -> Option<(usize, &str)> {
+    RUN_IN
+        .iter()
+        .enumerate()
+        .find_map(|(i, marker)| line.strip_prefix(*marker).map(|s| (3 + i, s)))
+}
 
 #[derive(Clone, Copy)]
 pub enum Action {
-    Heading(usize),
     Body,
     Enter,
     Paragraph,
@@ -61,7 +75,9 @@ pub fn title(line: &str) -> Option<&str> {
     source_heading(line).map(|(_, s)| s)
 }
 pub fn source_scale(line: &str) -> f32 {
-    source_heading(line).map_or(1., |(level, _)| SCALES[level])
+    source_heading(line)
+        .and_then(|(level, _)| SCALES.get(level).copied())
+        .unwrap_or(1.)
 }
 
 pub fn paper_text(source: &str, line: Range<usize>, chapter: bool, byte: usize) -> Option<usize> {
@@ -110,11 +126,15 @@ pub fn heading_scale(line: &str) -> f32 {
 
 pub fn at_label_edge(text: &str, at: usize) -> bool {
     let line = text[..at].rsplit('\n').next().unwrap_or("");
-    label(line).is_some_and(|(_, title)| title.is_empty())
+    label(line)
+        .or_else(|| run_in(line))
+        .is_some_and(|(_, title)| title.is_empty())
 }
 pub fn typeset_line(line: &str) -> std::borrow::Cow<'_, str> {
     if label(line).is_some() {
         line.replacen(LABEL, " ", 1).into()
+    } else if let Some((level, title)) = run_in(line) {
+        format!("{}{title}", if level == 3 { '\u{200a}' } else { LABEL }).into()
     } else if line.trim_end_matches('\n') == SPACE || line.trim_end_matches('\n').ends_with(BREAK) {
         line.replace([BREAK, '\u{200b}'], " ").into()
     } else {
@@ -191,7 +211,7 @@ impl Context {
         }
         let (level, title) = heading(rest)?;
         // Ordinary TeX can intentionally number a subsection 0.1.
-        if rest == line || self.command(level, title) == line {
+        if rest == line || level < self.numbers.len() && self.command(level, title) == line {
             Some((level, title))
         } else {
             None
@@ -199,6 +219,9 @@ impl Context {
     }
     fn observe(&mut self, line: &str) {
         if let Some((level, _)) = self.read_heading(line) {
+            if level >= self.numbers.len() {
+                return;
+            }
             if line.starts_with(r"\setcounter") {
                 *self = self.next(level);
             } else {
@@ -241,6 +264,9 @@ impl Context {
     }
     fn show(self, raw: &str) -> String {
         if let Some((level, title)) = self.read_heading(raw) {
+            if level >= self.numbers.len() {
+                return format!("{}{title}", RUN_IN[level - 3]);
+            }
             let mut numbers = self.numbers;
             if raw.starts_with(r"\setcounter") {
                 numbers[..level].iter_mut().for_each(|n| *n = (*n).max(1));
@@ -268,6 +294,11 @@ impl Context {
     }
     fn encode(self, view: &str) -> String {
         if self.plain() {
+            if self.numbered
+                && let Some((level, title)) = run_in(view)
+            {
+                return format!("\\{}{{{title}}}", NAMES[level]);
+            }
             if self.numbered
                 && let Some((level, title)) = label(view)
             {
@@ -338,6 +369,34 @@ impl<'a> Blocks<'a> {
         }
         None
     }
+    // Restore the live field's caret after a menu command changes the TeX wrapper.
+    pub fn heading_caret(&self, byte: usize) -> Option<usize> {
+        let mut raw_start = 0;
+        let mut shown_start = 0;
+        for (raw, shown) in self.raw.split('\n').zip(self.text.split('\n')) {
+            let line = raw.trim_end_matches('\r');
+            if byte <= raw_start + line.len() {
+                let local = byte.checked_sub(raw_start)?;
+                let offset = if line == shown {
+                    local
+                } else {
+                    let title = title(line)?;
+                    let inside = local.checked_sub(line.len() - title.len() - 1)?;
+                    shown.len() - title.len() + inside.min(title.len())
+                };
+                let (display, offsets) = super::writing::displayed(&self.text);
+                let at = shown_start + offset;
+                return if offsets.is_empty() {
+                    Some(display.get(..at)?.chars().count())
+                } else {
+                    offsets.binary_search(&at).ok()
+                };
+            }
+            raw_start += raw.len() + 1;
+            shown_start += shown.len() + 1;
+        }
+        None
+    }
     fn before(&self, text: &str, at: usize) -> Context {
         let mut ctx = self.initial;
         let mut originals = self.raw.lines();
@@ -391,6 +450,8 @@ impl<'a> Blocks<'a> {
                     .unwrap_or("");
                 let literal = !structural
                     && ((label(line).is_some() && source_heading(previous).is_none())
+                        || (run_in(line).is_some()
+                            && !source_heading(previous).is_some_and(|(level, _)| level >= 3))
                         || (line.ends_with(BREAK) && !previous.ends_with(r"\\"))
                         || (*line == SPACE && previous != GAP));
                 if literal {
@@ -439,7 +500,7 @@ impl<'a> Blocks<'a> {
             return None;
         }
         let left = &text[start..selection.start];
-        let current = label(line);
+        let current = label(line).or_else(|| run_in(line));
         if current.is_none() {
             let mut position = ctx;
             position.observe(left);
@@ -448,17 +509,6 @@ impl<'a> Blocks<'a> {
             }
         }
         let result = match action {
-            Action::Heading(level) if ctx.numbered => {
-                let title = current.map_or(line, |(_, t)| t);
-                let prefix = format!("{}{LABEL}", ctx.prefix(level));
-                let caret = prefix.len() + title.len();
-                (start..end, format!("{prefix}{title}"), caret)
-            }
-            Action::Heading(level) => {
-                let command = format!("\\{}{{{line}}}", NAMES[level]);
-                let caret = command.len() - 1;
-                (start..end, command, caret)
-            }
             Action::Body => {
                 let (_, title) = current?;
                 (start..end, title.to_owned(), title.len())
@@ -471,7 +521,7 @@ impl<'a> Blocks<'a> {
                 } else {
                     let split = selection.start.max(content_start);
                     let right = &text[selection.end.max(content_start)..end];
-                    let prefix = if matches!(action, Action::Enter) {
+                    let prefix = if matches!(action, Action::Enter) && level < ctx.numbers.len() {
                         format!("\n{}{LABEL}", ctx.next(level).prefix(level))
                     } else {
                         "\n\n".into()

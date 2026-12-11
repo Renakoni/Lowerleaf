@@ -135,7 +135,7 @@ impl Change {
 
 // Paragraph tokens own their trailing separator. A physical line break inside prose
 // stays in the same token. Standalone TeX structure has its own decision boundary.
-fn paragraphs(text: &str) -> Vec<&str> {
+pub(crate) fn paragraphs(text: &str) -> Vec<&str> {
     let mut cuts = vec![0];
     let mut end = 0;
     let mut boundary = false;
@@ -202,10 +202,13 @@ fn paragraphs(text: &str) -> Vec<&str> {
                     | "subsection"
                     | "subsubsection"
                     | "paragraph"
+                    | "subparagraph"
                     | "item"
                     | "par"
                     | "documentclass"
                     | "usepackage"
+                    | "maketitle"
+                    | "setcounter"
                     | "input"
                     | "include"
             )

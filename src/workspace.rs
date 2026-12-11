@@ -153,6 +153,43 @@ const FILE: &[Item] = &[
     Item("关闭窗口", Command::Close, Some((CTRL, Key::W))),
 ];
 const FORMAT: &[Item] = &[
+    Item(
+        "标题层级",
+        Command::Submenu(&[
+            Item(
+                "正文",
+                Command::Format(Format::Body),
+                Some((CTRL, Key::Num0)),
+            ),
+            Item(
+                "一级标题",
+                Command::Format(Format::Section),
+                Some((CTRL, Key::Num1)),
+            ),
+            Item(
+                "二级标题",
+                Command::Format(Format::Subsection),
+                Some((CTRL, Key::Num2)),
+            ),
+            Item(
+                "三级标题",
+                Command::Format(Format::Subsubsection),
+                Some((CTRL, Key::Num3)),
+            ),
+            Item(
+                "段标题",
+                Command::Format(Format::ParaTitle),
+                Some((CTRL, Key::Num4)),
+            ),
+            Item(
+                "子段标题",
+                Command::Format(Format::SubparaTitle),
+                Some((CTRL, Key::Num5)),
+            ),
+        ]),
+        None,
+    ),
+    LINE,
     Item("粗体", Command::Format(Format::Bold), Some((CTRL, Key::B))),
     Item(
         "斜体",
@@ -165,37 +202,18 @@ const FORMAT: &[Item] = &[
         Some((CTRL, Key::U)),
     ),
     Item("等宽文字", Command::Format(Format::Monospace), None),
-    Item(
-        "一级标题",
-        Command::Format(Format::Section),
-        Some((SHIFT, Key::Num1)),
-    ),
-    Item(
-        "二级标题",
-        Command::Format(Format::Subsection),
-        Some((SHIFT, Key::Num2)),
-    ),
-    Item(
-        "三级标题",
-        Command::Format(Format::Subsubsection),
-        Some((SHIFT, Key::Num3)),
-    ),
-    Item(
-        "转为正文",
-        Command::Format(Format::Body),
-        Some((SHIFT, Key::Num0)),
-    ),
-    Item("段标题", Command::Format(Format::ParaTitle), None),
-    Item("子段标题", Command::Format(Format::SubparaTitle), None),
+    LINE,
     Item("另起一段", Command::Format(Format::Paragraph), None),
     Item("换行", Command::Format(Format::LineBreak), None),
     Item("插入一行留白", Command::Format(Format::Space), None),
-    Item("项目列表", Command::Format(Format::List), None),
-    Item("编号列表", Command::Format(Format::Numbered), None),
-    Item("增加源码缩进", Command::Format(Format::Indent), None),
-    Item("减少源码缩进", Command::Format(Format::Outdent), None),
     Item("居中段落", Command::Format(Format::Center), None),
     Item("引用段落", Command::Format(Format::Quote), None),
+    LINE,
+    Item("项目列表", Command::Format(Format::List), None),
+    Item("编号列表", Command::Format(Format::Numbered), None),
+    LINE,
+    Item("增加源码缩进", Command::Format(Format::Indent), None),
+    Item("减少源码缩进", Command::Format(Format::Outdent), None),
 ];
 const EDIT: &[Item] = &[
     Item("撤销", Command::Text(Key::Z), None),
@@ -215,16 +233,19 @@ const INSERT: &[Item] = &[
     ),
     Item("独立公式…", Command::Insert(Kind::Display), None),
     Item("数学符号…", Command::Insert(Kind::Symbol), None),
-    Item("图片…", Command::Insert(Kind::Figure), None),
-    Item("表格…", Command::Insert(Kind::Table), None),
+    LINE,
+    Item("超链接…", Command::Insert(Kind::Link), Some((CTRL, Key::K))),
+    Item("标签…", Command::Insert(Kind::Label), None),
+    Item("交叉引用…", Command::Insert(Kind::Reference), None),
     Item(
         "文献引用…",
         Command::Insert(Kind::Citation),
         Some((SHIFT, Key::J)),
     ),
-    Item("标签…", Command::Insert(Kind::Label), None),
-    Item("交叉引用…", Command::Insert(Kind::Reference), None),
-    Item("超链接…", Command::Insert(Kind::Link), Some((CTRL, Key::K))),
+    LINE,
+    Item("图片…", Command::Insert(Kind::Figure), None),
+    Item("表格…", Command::Insert(Kind::Table), None),
+    LINE,
     Item(
         "批注",
         Command::Review,
@@ -240,21 +261,9 @@ const HELP: &[Item] = &[
     Item("LaTeX 使用指南 ↗", Command::Guide, None),
 ];
 const VIEW: &[Item] = &[
-    Item(
-        "仅源码",
-        Command::View(View::Source),
-        Some((CTRL, Key::Num1)),
-    ),
-    Item(
-        "源码与排版",
-        Command::View(View::Split),
-        Some((CTRL, Key::Num2)),
-    ),
-    Item(
-        "仅排版",
-        Command::View(View::Proof),
-        Some((CTRL, Key::Num3)),
-    ),
+    Item("仅源码", Command::View(View::Source), None),
+    Item("源码与排版", Command::View(View::Split), None),
+    Item("仅排版", Command::View(View::Proof), None),
     Item("审阅视图", Command::ToggleReview, Some((SHIFT, Key::E))),
     Item(
         "显示侧栏",
@@ -268,11 +277,25 @@ const VIEW: &[Item] = &[
 const MENUS: &[(&str, &[Item])] = &[
     ("文件", FILE),
     ("编辑", EDIT),
+    ("格式", FORMAT),
     ("插入", INSERT),
     ("视图", VIEW),
-    ("格式", FORMAT),
     ("帮助", HELP),
 ];
+fn menu_commands(items: &[Item]) -> impl Iterator<Item = &Item> {
+    let mut levels = vec![items.iter()];
+    std::iter::from_fn(move || {
+        loop {
+            match levels.last_mut()?.next() {
+                Some(Item(_, Command::Submenu(children), _)) => levels.push(children.iter()),
+                Some(item) => return Some(item),
+                None => {
+                    levels.pop();
+                }
+            }
+        }
+    })
+}
 enum Info {
     Shortcuts,
     Count(usize, usize, usize),
@@ -785,7 +808,7 @@ impl App {
                 } else {
                     Vec::new()
                 };
-                self.form = Some(insert::Form::new(kind, target, e, refs));
+                self.form = Some(insert::Form::new(kind, target, e, refs)?);
             }
             Command::Convert(format) => {
                 self.convert =
@@ -1026,25 +1049,19 @@ impl App {
             Command::Format(f) => {
                 let e = self.editor.as_mut().unwrap();
                 let block = self.blank_start || e.block.is_some();
-                if block
-                    && matches!(
-                        f,
-                        Format::Section
-                            | Format::Subsection
-                            | Format::Subsubsection
-                            | Format::Body
-                            | Format::Paragraph
-                            | Format::Space
-                            | Format::LineBreak
-                    )
-                {
+                if block && matches!(f, Format::Paragraph | Format::Space | Format::LineBreak) {
                     self.format = Some(f);
                     self.focus = true;
                 } else {
-                    Target::capture(ctx, e, self.view, self.blank_start)?.format(ctx, e, f)?;
+                    let target = Target::capture(ctx, e, self.view, self.blank_start)?;
+                    if f.is_heading() {
+                        self.blank_start = target.format_heading(ctx, e, f, self.blank_start)?;
+                    } else {
+                        target.format(ctx, e, f)?;
+                        self.blank_start = false;
+                    }
                     self.proof_history = e.paper_cursor.then(|| (e.file.clone(), e.draft.clone()));
-                    self.focus = !e.paper_cursor;
-                    self.blank_start = false;
+                    self.focus = self.blank_start || !e.paper_cursor;
                 }
             }
         }
@@ -1186,7 +1203,14 @@ impl App {
                 self.record(r);
             }
         }
-        for item in MENUS.iter().flat_map(|(_, items)| *items) {
+        if !ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+        }) {
+            return;
+        }
+        for item in MENUS.iter().flat_map(|(_, items)| menu_commands(items)) {
             if let Some((mods, key)) = item.2
                 && ctx.input_mut(|i| i.events.iter().any(|v|matches!(v,egui::Event::Key{key:k,pressed:true,modifiers,..} if *k==key && modifiers.matches_exact(mods))) && i.consume_key(mods, key))
             {
@@ -1208,8 +1232,8 @@ impl App {
         self.form.is_some()
     }
     fn menu_items(&self, ui: &mut egui::Ui, name: &str, items: &[Item]) -> Option<Command> {
-        let file_menu = name == "文件";
-        if file_menu {
+        let padded = matches!(name, "文件" | "格式" | "插入");
+        if padded {
             ui.spacing_mut().button_padding = FILE_MENU_PADDING;
         }
         if name == "插入"
@@ -1287,12 +1311,7 @@ impl App {
             }
             if matches!(
                 item.1,
-                Command::Insert(Kind::Figure | Kind::Citation)
-                    | Command::Text(Key::A)
-                    | Command::Format(Format::List)
-                    | Command::ToggleReview
-                    | Command::Compile
-                    | Command::Format(Format::Section)
+                Command::Text(Key::A) | Command::ToggleReview | Command::Compile
             ) {
                 ui.separator();
             }
@@ -1320,7 +1339,7 @@ impl App {
                 }
                 _ => item.0,
             };
-            let mut btn = egui::Button::new(label).frame(file_menu).selected(
+            let mut btn = egui::Button::new(label).frame(padded).selected(
                 matches!(item.1,Command::View(v) if v==self.view)
                     || matches!(item.1, Command::ToggleReview)
                         && self.editor.as_ref().is_some_and(|e| e.reviewing)
@@ -1337,18 +1356,35 @@ impl App {
             }
             let response = ui.add_enabled(self.enabled(item.1), btn);
             let response = match item.1 {
-                Command::PageImage => response.on_hover_text("导出当前页的排版图像，保留公式和插图。审阅标记属于屏幕视图。"),
-                Command::Convert(_) if self.editor.as_ref().is_some_and(|e| e.reviewing) =>
-                    response.on_hover_text("使用本机 Pandoc 转换已接受的源码"),
-                Command::Convert(Output::Markdown) => response.on_hover_text("使用本机 Pandoc 转换，图片沿用工程内的相对路径"),
+                Command::PageImage => response
+                    .on_hover_text("导出当前页的排版图像，保留公式和插图。审阅标记属于屏幕视图。"),
+                Command::Convert(_) if self.editor.as_ref().is_some_and(|e| e.reviewing) => {
+                    response.on_hover_text("使用本机 Pandoc 转换已接受的源码")
+                }
+                Command::Convert(Output::Markdown) => {
+                    response.on_hover_text("使用本机 Pandoc 转换，图片沿用工程内的相对路径")
+                }
                 Command::Convert(_) => response.on_hover_text("使用本机 Pandoc 转换文稿"),
-                Command::Format(Format::Section | Format::Subsection | Format::Subsubsection) => {
-                    response.on_hover_text("标题末尾按 Enter 续同级编号，Shift+Enter 写正文。空编号上再按 Enter 退出。")
+                Command::Format(Format::Body) => response.on_hover_text("将标题还原为正文"),
+                Command::Format(Format::Section) => response.on_hover_text(r"节 · \section"),
+                Command::Format(Format::Subsection) => {
+                    response.on_hover_text(r"小节 · \subsection")
+                }
+                Command::Format(Format::Subsubsection) => {
+                    response.on_hover_text(r"子小节 · \subsubsection")
+                }
+                Command::Format(Format::ParaTitle) => {
+                    response.on_hover_text(r"\paragraph · 标准 article 中与后文接排")
+                }
+                Command::Format(Format::SubparaTitle) => {
+                    response.on_hover_text(r"\subparagraph · 标准 article 中缩进并与后文接排")
                 }
                 Command::Format(Format::LineBreak) => {
                     response.on_hover_text("Shift+Enter 在正文中换行，在标题中进入正文")
                 }
-                Command::Format(Format::Space) => response.on_hover_text("在最终排版中留出一行高度"),
+                Command::Format(Format::Space) => {
+                    response.on_hover_text("在最终排版中留出一行高度")
+                }
                 _ => response,
             };
             if response.clicked() {
@@ -1522,7 +1558,7 @@ impl App {
                                 .show(ui, |ui| {
                                     for &(name, items) in MENUS {
                                         ui.strong(name);
-                                        for i in items {
+                                        for i in menu_commands(items) {
                                             if let Some((m, k)) = i.2.or(match i.1 {
                                                 Command::Text(k) => Some((CTRL, k)),
                                                 _ => None,

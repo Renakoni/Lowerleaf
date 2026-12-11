@@ -3,6 +3,7 @@ use crate::{
     project::{self, Inputs},
     versions::Versions,
     workspace::View,
+    writing::tex_group,
 };
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, RichText};
@@ -177,8 +178,8 @@ fn outline(
             }
             continue;
         }
-        let args = group(args, '[', ']').map_or(args, |(_, tail)| tail);
-        let Some((value, tail)) = group(args, '{', '}') else {
+        let args = tex_group(args, true).map_or(args, |(_, tail)| tail);
+        let Some((value, tail)) = tex_group(args, false) else {
             continue;
         };
         if name == "begin"
@@ -200,6 +201,7 @@ fn outline(
             "subsection",
             "subsubsection",
             "paragraph",
+            "subparagraph",
         ]
         .iter()
         .position(|&s| s == name)

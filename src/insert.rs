@@ -3,7 +3,7 @@ use crate::{
     editor::Editor,
     mapping, project, source,
     workspace::{View, editing_id},
-    writing,
+    writing::{self, tex_group},
 };
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{
@@ -89,6 +89,53 @@ pub struct Target {
     pub range: Range<usize>,
     pub paper: bool,
 }
+
+// Return the control sequence and the long title, both in original source bytes.
+fn heading_at(
+    src: &str,
+    body: Range<usize>,
+    caret: &Range<usize>,
+) -> Option<(Range<usize>, Range<usize>)> {
+    let mut start = body.start
+        + src[body.start..caret.start]
+            .rfind('\n')
+            .map_or(0, |n| n + 1);
+    loop {
+        let line = &src[start..body.end];
+        let mut rest = line.trim_start_matches([' ', '\t']);
+        for prefix in [r"\setcounter{section}{1}", r"\setcounter{subsection}{1}"] {
+            rest = rest.strip_prefix(prefix).unwrap_or(rest);
+        }
+        if let Some(command) = rest.strip_prefix('\\') {
+            let n = command.bytes().take_while(u8::is_ascii_alphabetic).count();
+            if matches!(
+                &command[..n],
+                "section" | "subsection" | "subsubsection" | "paragraph" | "subparagraph"
+            ) {
+                let at = body.end - rest.len();
+                let args = command[n..].trim_start();
+                let args = args.strip_prefix('*').unwrap_or(args).trim_start();
+                let args = if args.starts_with('[') {
+                    tex_group(args, true)?.1
+                } else {
+                    args
+                };
+                let (title, tail) = tex_group(args, false)?;
+                let end = body.end - tail.len();
+                // Include indentation and Lowerleaf's generated counter prefix as hit targets.
+                if start <= caret.start && caret.end <= end {
+                    return Some((at..at + n + 1, end - 1 - title.len()..end - 1));
+                }
+                return None;
+            }
+        }
+        if start == body.start || line.lines().next().unwrap_or("").trim().is_empty() {
+            return None;
+        }
+        start = body.start + src[body.start..start - 1].rfind('\n').map_or(0, |n| n + 1);
+    }
+}
+
 impl Target {
     pub fn capture(ctx: &egui::Context, e: &Editor, view: View, blank: bool) -> Result<Self> {
         ensure!(
@@ -165,6 +212,197 @@ impl Target {
                 && BlockContext::at(&e.draft, self.range.start, b, chapter).plain()
         })
     }
+    fn body(&self, e: &Editor) -> Result<Range<usize>> {
+        writing::body(&self.source, e.file != e.main)
+            .filter(|r| r.start <= self.range.start && self.range.end <= r.end)
+            .context("请在文档正文中定位光标")
+    }
+
+    fn paragraph(&self, e: &Editor, body: Range<usize>) -> Option<Range<usize>> {
+        let src = &self.source;
+        let line = body.start
+            + src[body.start..self.range.start]
+                .rfind('\n')
+                .map_or(0, |n| n + 1);
+        let tail = &src[line..body.end];
+        let line_end = line + tail.find(['\r', '\n']).unwrap_or(tail.len());
+        let range = if src[line..line_end].trim().is_empty() && self.range.end <= line_end {
+            self.range.clone()
+        } else {
+            let mut at = body.start;
+            crate::revisions::paragraphs(&src[body.clone()])
+                .into_iter()
+                .find_map(|p| {
+                    let start = at;
+                    at += p.len();
+                    let end = start + p.trim_end().len();
+                    (start <= self.range.start
+                        && self.range.end <= start + p.trim_end_matches(['\r', '\n']).len()
+                        && line <= end)
+                        .then_some(start..end.max(self.range.end))
+                })?
+        };
+        let chapter = e.file != e.main;
+        let context = BlockContext::at(src, range.start, body.clone(), chapter);
+        if !context.plain() || !BlockContext::at(src, range.end, body, chapter).plain() {
+            return None;
+        }
+        for l in src[range.clone()].lines() {
+            for (at, token, math) in writing::tokens(l).take_while(|(_, t, _)| *t != "%") {
+                if matches!(token, r"\[" | r"\]" | "$$") {
+                    return None;
+                }
+                if token == r"\" && !math {
+                    let cmd = &l[at + 1..];
+                    let n = cmd.bytes().take_while(u8::is_ascii_alphabetic).count();
+                    if !matches!(
+                        &cmd[..n],
+                        "emph"
+                            | "textit"
+                            | "textbf"
+                            | "texttt"
+                            | "underline"
+                            | "cite"
+                            | "citep"
+                            | "citet"
+                            | "ref"
+                            | "eqref"
+                            | "pageref"
+                            | "href"
+                            | "url"
+                            | "label"
+                            | "footnote"
+                            | "ensuremath"
+                            | "noindent"
+                            | "LaTeX"
+                            | "TeX"
+                    ) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(range)
+    }
+
+    pub fn format_heading(
+        self,
+        ctx: &egui::Context,
+        e: &mut Editor,
+        format: writing::Format,
+        blank: bool,
+    ) -> Result<bool> {
+        self.valid(e)?;
+        let body = self.body(e)?;
+        let prefix = format.delimiters().0;
+        let field = if blank {
+            Some(body.clone())
+        } else {
+            e.block.as_ref().map(|b| b.range.clone())
+        };
+        let (range, mut text, selection) = if let Some((cmd, title)) =
+            heading_at(&self.source, body.clone(), &self.range)
+        {
+            ensure!(
+                BlockContext::at(&self.source, cmd.start, body.clone(), e.file != e.main).plain(),
+                "请选择正文中的标题"
+            );
+            let name = prefix.trim_end_matches('{');
+            let caret = |p: usize| {
+                let offset = p.clamp(title.start, title.end) - title.start;
+                if prefix.is_empty() {
+                    cmd.start + offset
+                } else {
+                    title.start - cmd.len() + name.len() + offset
+                }
+            };
+            let selection = caret(self.range.start)..caret(self.range.end);
+            if prefix.is_empty() {
+                (
+                    cmd.start..title.end + 1,
+                    self.source[title].to_owned(),
+                    selection,
+                )
+            } else {
+                (cmd, name.to_owned(), selection)
+            }
+        } else if !prefix.is_empty() {
+            let mut r = self
+                .paragraph(e, body.clone())
+                .context("请选择单个正文段落或已有标题；复杂结构可在源码中直接编辑")?;
+            if !self.source[r.clone()].trim().is_empty() {
+                let mut at = r.start;
+                let mut lines = self.source[r.clone()]
+                    .split_inclusive('\n')
+                    .filter_map(|line| {
+                        let start = at;
+                        at += line.len();
+                        let code = writing::tokens(line)
+                            .find(|(_, t, _)| *t == "%")
+                            .map_or(line, |(i, _, _)| &line[..i]);
+                        (!code.trim().is_empty()).then(|| {
+                            start + code.len() - code.trim_start().len()
+                                ..start + code.trim_end().len()
+                        })
+                    });
+                let first = lines.next().context("注释不能转换为标题")?;
+                r = first.start..lines.last().map_or(first.end, |line| line.end);
+            }
+            let caret = |p: usize| p.clamp(r.start, r.end) + prefix.len();
+            let selection = caret(self.range.start)..caret(self.range.end);
+            let text = format!("{prefix}{}}}", &self.source[r.clone()]);
+            (r, text, selection)
+        } else {
+            return Ok(blank);
+        };
+        if self.source[range.clone()] == text {
+            return Ok(blank);
+        }
+        let inserted = text.len();
+        if range.end == body.end && self.source[range.end..].starts_with(r"\end{document}") {
+            text.push_str(if self.source.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            });
+        }
+        let id = widget_id(e, blank);
+        let mut block = e.block.take();
+        self.splice(ctx, e, range.clone(), &text);
+        e.jump = Some(selection.clone());
+        if let Some(mut field) = field
+            && field.start <= range.start
+            && range.end <= field.end
+        {
+            let chapter = e.file != e.main;
+            let context = BlockContext::at(&self.source, field.start, body, chapter);
+            let old = Blocks::new(&self.source[field.clone()], context);
+            field.end = field.end - range.len() + inserted;
+            let blocks = Blocks::new(&e.draft[field.clone()], context);
+            let start = blocks.heading_caret(selection.start - field.start);
+            let end = blocks.heading_caret(selection.end - field.start);
+            if let (Some(a), Some(b)) = (start, end) {
+                let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+                if let Some(previous) = state.cursor.char_range() {
+                    let mut undo = state.undoer();
+                    undo.add_undo(&(previous, writing::displayed(&old.text).0));
+                    state.set_undoer(undo);
+                }
+                state
+                    .cursor
+                    .set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+                state.store(ctx, id);
+                ctx.memory_mut(|m| m.request_focus(id));
+                if let Some(b) = &mut block {
+                    b.range = field;
+                    b.caret = None;
+                }
+                e.block = block;
+                return Ok(blank);
+            }
+        }
+        Ok(false)
+    }
     pub fn format(mut self, ctx: &egui::Context, e: &mut Editor, f: writing::Format) -> Result<()> {
         use writing::Format::*;
         self.valid(e)?;
@@ -186,15 +424,11 @@ impl Target {
             self.range = self.range.start - left..self.range.end + right;
         }
         let (left, right) = f.delimiters();
-        let heading = matches!(
-            f,
-            Section | Subsection | Subsubsection | ParaTitle | SubparaTitle | Body
-        );
         let structure = matches!(f, List | Numbered | Center | Quote | Indent | Outdent);
         if structure {
             ensure!(self.ordinary_paragraph(e), "请在普通正文段落中设置此格式");
         }
-        if (heading || structure) && (self.range.is_empty() || matches!(f, Indent | Outdent)) {
+        if structure && (self.range.is_empty() || matches!(f, Indent | Outdent)) {
             self.range.start = self.source[..self.range.start]
                 .rfind('\n')
                 .map_or(0, |i| i + 1);
@@ -203,31 +437,14 @@ impl Target {
                 .unwrap_or(self.source.len() - self.range.end);
         }
         let selected = self.selected();
-        let mut inner = None;
-        let out = if heading {
-            let title = [
-                "section",
-                "subsection",
-                "subsubsection",
-                "paragraph",
-                "subparagraph",
-            ]
-            .into_iter()
-            .find_map(|n| {
-                let rest = selected.trim().strip_prefix('\\')?.strip_prefix(n)?;
-                rest.trim_start_matches('*')
-                    .strip_prefix('{')?
-                    .strip_suffix('}')
-                    .filter(|s| !s.contains("}\\label{"))
-            });
-            if matches!(f, Body) {
-                title.context("请将光标放在独立的标题行")?.to_owned()
+        let wrapper =
+            if matches!(f, Italic) && self.source[..self.range.start].ends_with(r"\textit{") {
+                r"\textit{"
             } else {
-                let t = title.unwrap_or(selected);
-                inner = Some(left.len()..left.len() + t.len());
-                format!("{left}{t}{right}")
-            }
-        } else if matches!(f, Indent | Outdent) {
+                left
+            };
+        let mut inner = None;
+        let out = if matches!(f, Indent | Outdent) {
             selected
                 .replace("\r\n", "\n")
                 .split('\n')
@@ -257,11 +474,13 @@ impl Target {
                 .join("\n");
             format!("\n\\begin{{{env}}}\n{rows}\n\\end{{{env}}}\n")
         } else if inline
-            && self.source[..self.range.start].ends_with(left)
+            && self.source[..self.range.start].ends_with(wrapper)
             && self.source[self.range.end..].starts_with(right)
+            && tex_group(&self.source[self.range.start - 1..], false)
+                .is_some_and(|(arg, _)| arg == selected)
         {
             let out = selected.to_owned();
-            self.range = self.range.start - left.len()..self.range.end + right.len();
+            self.range = self.range.start - wrapper.len()..self.range.end + right.len();
             inner = Some(0..out.len());
             out
         } else {
@@ -304,6 +523,13 @@ impl Target {
         } else {
             self.range.clone()
         };
+        if e.draft.contains("\r\n") {
+            self.splice(ctx, e, r, &text.replace("\r\n", "\n").replace('\n', "\r\n"));
+        } else {
+            self.splice(ctx, e, r, text);
+        }
+    }
+    fn splice(&self, ctx: &egui::Context, e: &mut Editor, r: Range<usize>, text: &str) {
         let cursor = |s: &str, n: usize| CCursor::new(s[..n].replace("\r\n", "\n").chars().count());
         let id = editing_id(e, View::Source);
         let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -315,13 +541,8 @@ impl Target {
             ),
             e.draft.replace("\r\n", "\n"),
         ));
-        let text = if e.draft.contains("\r\n") {
-            text.replace("\r\n", "\n").replace('\n', "\r\n")
-        } else {
-            text.into()
-        };
         let end = r.start + text.len();
-        e.draft.replace_range(r, &text);
+        e.draft.replace_range(r, text);
         let caret = CCursorRange::one(cursor(&e.draft, end));
         state.cursor.set_char_range(Some(caret));
         state.set_undoer(undo);
@@ -338,6 +559,7 @@ pub struct Form {
     target: Target,
     value: String,
     caption: String,
+    label: String,
     rows: usize,
     cols: usize,
     cells: Vec<String>,
@@ -348,7 +570,30 @@ pub struct Form {
     pub error: Option<String>,
 }
 impl Form {
-    pub fn new(kind: Kind, target: Target, e: &Editor, refs: Vec<(String, String)>) -> Self {
+    pub fn new(
+        kind: Kind,
+        mut target: Target,
+        e: &Editor,
+        refs: Vec<(String, String)>,
+    ) -> Result<Self> {
+        if target.paper && matches!(kind, Kind::Table | Kind::Figure | Kind::Display) {
+            let body = target.body(e)?;
+            let paragraph = target.paragraph(e, body.clone()).context(
+                "请点选单个普通正文段落；标题、表格或复杂环境内的插入点可在源码视图指定",
+            )?;
+            if kind == Kind::Display && !target.range.is_empty() {
+                let chapter = e.file != e.main;
+                ensure!(
+                    BlockContext::at(&target.source, target.range.start, body.clone(), chapter)
+                        .plain()
+                        && BlockContext::at(&target.source, target.range.end, body, chapter)
+                            .plain(),
+                    "请选择完整的公式内容，选区不能截断 LaTeX 命令"
+                );
+            } else {
+                target.range = paragraph.end..paragraph.end;
+            }
+        }
         let selected = target.selected().to_owned();
         let reference = if kind == Kind::Reference {
             let mut labels = Vec::new();
@@ -376,7 +621,7 @@ impl Form {
         } else {
             refs
         };
-        Self {
+        Ok(Self {
             kind,
             target,
             value: if matches!(kind, Kind::Math | Kind::Display) {
@@ -390,6 +635,7 @@ impl Form {
                 String::new()
             },
             rows: 2,
+            label: String::new(),
             cols: 2,
             cells: vec![String::new(); 64],
             image: None,
@@ -397,7 +643,7 @@ impl Form {
             symbol: r"\alpha",
             first_frame: true,
             error: None,
-        }
+        })
     }
     fn package(&self) -> Option<&'static str> {
         match self.kind {
@@ -408,6 +654,27 @@ impl Form {
     }
     fn snippet(&self) -> Result<(String, bool)> {
         let v = self.value.trim();
+        let float_caption = if matches!(self.kind, Kind::Table | Kind::Figure) {
+            let mut lines = String::new();
+            if !self.caption.trim().is_empty() {
+                lines.push_str(&format!(
+                    "\\caption{{{}}}\n",
+                    mapping::escape_text(self.caption.trim())
+                ));
+            }
+            let key = self.label.trim();
+            if !key.is_empty() {
+                ensure!(
+                    !lines.is_empty(),
+                    "请填写题注，LaTeX 将为这条交叉引用分配编号"
+                );
+                ensure!(valid_key(key), "请输入有效的交叉引用标签");
+                lines.push_str(&format!("\\label{{{key}}}\n"));
+            }
+            lines
+        } else {
+            String::new()
+        };
         Ok(match self.kind {
             Kind::Math | Kind::Display => {
                 ensure!(!v.is_empty(), "请输入公式");
@@ -428,7 +695,7 @@ impl Form {
                     Kind::Label => "label",
                     _ => "ref",
                 };
-                (format!("\\{cmd}{{{v}}}"), self.kind == Kind::Label)
+                (format!("\\{cmd}{{{v}}}"), true)
             }
             Kind::Link => {
                 ensure!(
@@ -453,21 +720,21 @@ impl Form {
                     !v.is_empty() && !v.contains(['{', '}', '%', '#', '\n', '\r', '~', '^', '"']),
                     "请选择可用于 LaTeX 的图片文件名"
                 );
-                let caption = if self.caption.is_empty() {
-                    String::new()
-                } else {
-                    format!("\\caption{{{}}}\n", mapping::escape_text(&self.caption))
-                };
                 (
                     format!(
-                        "\n\n\\begin{{figure}}[htbp]\n\\centering\n\\includegraphics[width=0.75\\linewidth]{{{v}}}\n{caption}\\end{{figure}}\n\n"
+                        "\n\n\\begin{{figure}}[htbp]\n\\centering\n\\includegraphics[width=0.75\\linewidth]{{{v}}}\n{float_caption}\\end{{figure}}\n\n"
                     ),
                     true,
                 )
             }
             Kind::Table => {
+                let (open, close) = if float_caption.is_empty() {
+                    (r"\begin{center}", r"\end{center}")
+                } else {
+                    ("\\begin{table}[htbp]\n\\centering", r"\end{table}")
+                };
                 let mut t = format!(
-                    "\n\n\\begin{{center}}\n\\begin{{tabular}}{{{}}}\n\\hline\n",
+                    "\n\n{open}\n{float_caption}\\begin{{tabular}}{{{}}}\n\\hline\n",
                     "l".repeat(self.cols)
                 );
                 for row in 0..self.rows {
@@ -479,7 +746,7 @@ impl Form {
                     );
                     t.push_str(" \\\\\n");
                 }
-                t.push_str("\\hline\n\\end{tabular}\n\\end{center}\n\n");
+                t.push_str(&format!("\\hline\n\\end{{tabular}}\n{close}\n\n"));
                 (t, true)
             }
         })
@@ -503,14 +770,27 @@ impl Form {
                 && std::mem::take(&mut self.first_frame);
             ui.set_width(440.);
             ui.heading(format!("插入{}", self.kind.title()));
-            let line = self.target.source[..self.target.range.start]
+            let anchor = if matches!(
+                self.kind,
+                Kind::Figure | Kind::Table | Kind::Citation | Kind::Label | Kind::Reference
+            ) {
+                self.target.range.end
+            } else {
+                self.target.range.start
+            };
+            let line = self.target.source[..anchor]
                 .bytes()
                 .filter(|b| *b == b'\n')
                 .count()
                 + 1;
             ui.small(format!(
                 "{}  ·  {}  ·  第 {} 行",
-                if self.target.paper {
+                if self.target.paper
+                    && (matches!(self.kind, Kind::Figure | Kind::Table)
+                        || self.kind == Kind::Display && self.target.range.is_empty())
+                {
+                    "排版正文 · 段落之后"
+                } else if self.target.paper {
                     "排版正文"
                 } else {
                     "源码"
@@ -642,8 +922,6 @@ impl Form {
                             self.image = Some(path);
                         }
                     }
-                    ui.label("图题");
-                    ui.text_edit_singleline(&mut self.caption);
                 }
                 Kind::Table => {
                     ui.horizontal(|ui| {
@@ -666,6 +944,22 @@ impl Form {
                         });
                     });
                 }
+            }
+            if matches!(self.kind, Kind::Table | Kind::Figure) {
+                ui.label(if self.kind == Kind::Table {
+                    "表题"
+                } else {
+                    "图题"
+                });
+                ui.text_edit_singleline(&mut self.caption);
+                ui.label("交叉引用标签");
+                ui.add(egui::TextEdit::singleline(&mut self.label).hint_text(
+                    if self.kind == Kind::Table {
+                        "例如 tab:results（可选）"
+                    } else {
+                        "例如 fig:method（可选）"
+                    },
+                ));
             }
             if let Some(p) = package {
                 add_package = ui.button(format!("在主文件中加载 {p} 宏包")).clicked();
@@ -719,12 +1013,6 @@ impl Form {
         }
         if submit {
             self.target.valid(e)?;
-            if matches!(self.kind, Kind::Table | Kind::Figure | Kind::Display) {
-                ensure!(
-                    self.target.ordinary_paragraph(e),
-                    "请在普通正文段落中插入独立排版对象"
-                );
-            }
             let (text, after) = self.snippet()?;
             if self.kind == Kind::Figure {
                 let dest = e.root.join(&self.value);
