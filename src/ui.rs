@@ -761,8 +761,11 @@ fn page_view(
     if escape {
         e.cancel_inline()?;
     } else if let Some((index, fraction)) = click {
-        if !e.move_caret(index, fraction)? {
+        let mapped = e.move_caret(index, fraction)?;
+        if !mapped {
             *view = View::Split;
+            let id = crate::workspace::editing_id(e, View::Source);
+            ui.memory_mut(|m| m.surrender_focus(id));
         } else if !e.reviewing
             && let Some(edit) = &e.inline
             && !edit.docked
@@ -987,6 +990,23 @@ impl eframe::App for App {
                         }
                         *ui.visuals_mut() = egui::Visuals::light();
                         ui.visuals_mut().text_cursor.stroke.color = GREEN;
+                        if let Some(table) = &mut self.paper_table {
+                            match table.show(ui, e) {
+                                Ok((open, changed)) => {
+                                    if changed {
+                                        self.proof_history =
+                                            Some((e.file.clone(), e.draft.clone()));
+                                    }
+                                    if !open {
+                                        self.paper_table = None;
+                                    }
+                                }
+                                Err(err) => {
+                                    self.paper_table = None;
+                                    self.message = Some(err.to_string());
+                                }
+                            }
+                        }
                         let range = self
                             .blank_start
                             .then(|| writing::body(&e.draft, e.file != e.main))

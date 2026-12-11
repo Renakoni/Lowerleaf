@@ -7,6 +7,7 @@ mod convert;
 mod draft;
 mod editor;
 mod insert;
+mod lists;
 mod live;
 mod mapping;
 #[cfg(test)]
@@ -20,6 +21,7 @@ mod review;
 mod review_paper;
 mod revisions;
 mod source;
+mod symbols;
 mod typeset;
 mod ui;
 mod versions;

@@ -1,0 +1,306 @@
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use std::sync::LazyLock;
+
+pub struct Symbol {
+    group: &'static str,
+    pub command: &'static str,
+    terms: &'static str,
+    pub package: Option<&'static str>,
+}
+
+// The first 117 entries follow the five Ayakaleaf palette categories. The
+// additional core/AMS commands have previews typeset in the same atlas.
+static SYMBOLS: LazyLock<Vec<Symbol>> = LazyLock::new(|| {
+    include_str!("../assets/symbols.tsv")
+        .lines()
+        .map(|line| {
+            let mut cols = line.split('\t');
+            Symbol {
+                group: cols.next().unwrap(),
+                command: cols.next().unwrap(),
+                terms: cols.next().unwrap_or_default(),
+                package: cols.next().filter(|p| !p.is_empty()),
+            }
+        })
+        .collect()
+});
+
+const TILE: usize = 40;
+const GROUPS: [&str; 5] = ["希腊", "箭头", "运算", "关系", "其他"];
+static INK: LazyLock<image::GrayImage> = LazyLock::new(|| {
+    image::load_from_memory(include_bytes!("../assets/symbols.png"))
+        .expect("symbol atlas")
+        .into_luma8()
+});
+
+fn tile(i: usize) -> (usize, usize) {
+    let cols = INK.width() as usize / TILE;
+    ((i % cols) * TILE, (i / cols) * TILE)
+}
+
+#[derive(Default)]
+pub struct Palette {
+    texture: Option<egui::TextureHandle>,
+    group: usize,
+    query: String,
+    draw: bool,
+    strokes: Vec<Vec<Pos2>>,
+    matches: Vec<usize>,
+}
+
+impl Palette {
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<&'static Symbol> {
+        ui.set_width(344.);
+        let texture = self
+            .texture
+            .get_or_insert_with(|| {
+                let pixels = egui::ColorImage {
+                    size: [INK.width() as usize, INK.height() as usize],
+                    pixels: INK
+                        .as_raw()
+                        .iter()
+                        .map(|&a| Color32::from_white_alpha(a))
+                        .collect(),
+                };
+                ui.ctx()
+                    .load_texture("math-glyphs", pixels, egui::TextureOptions::LINEAR)
+            })
+            .id();
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .desired_width(260.)
+                    .hint_text("搜索符号、名称或 LaTeX 命令"),
+            );
+            if field.changed() {
+                self.draw = false;
+            }
+            ui.toggle_value(&mut self.draw, "手写");
+        });
+        let hits: Vec<usize> = if self.draw {
+            self.drawing(ui);
+            self.matches.clone()
+        } else if self.query.trim().is_empty() {
+            ui.horizontal(|ui| {
+                for (i, name) in GROUPS.iter().enumerate() {
+                    ui.selectable_value(&mut self.group, i, *name);
+                }
+            });
+            (0..SYMBOLS.len())
+                .filter(|&i| SYMBOLS[i].group == GROUPS[self.group])
+                .collect()
+        } else {
+            let query = self.query.trim().to_lowercase();
+            let mut found: Vec<_> = SYMBOLS
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    let terms = format!(
+                        "{} {} {} {}",
+                        s.command,
+                        s.group,
+                        s.terms,
+                        s.package.unwrap_or("")
+                    )
+                    .to_lowercase();
+                    query.split_whitespace().all(|q| terms.contains(q))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            found.sort_by_key(|&i| {
+                let command = SYMBOLS[i].command.trim_start_matches('\\').to_lowercase();
+                let q = query.trim_start_matches('\\');
+                let exact = SYMBOLS[i].command.trim_start_matches('\\')
+                    == self.query.trim().trim_start_matches('\\');
+                (!exact, command != q, !command.starts_with(q))
+            });
+            found
+        };
+        let mut chosen = None;
+        if hits.is_empty() && !self.draw {
+            ui.weak("没有匹配的符号");
+        }
+        egui::ScrollArea::vertical()
+            .id_salt(("symbol-grid", self.group, &self.query, self.draw))
+            .max_height((ui.ctx().screen_rect().height() * 0.42).clamp(96., 256.))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(3.);
+                for row in hits.chunks(8) {
+                    ui.horizontal(|ui| {
+                        for &i in row {
+                            let symbol = &SYMBOLS[i];
+                            let (x, y) = tile(i);
+                            let uv = |x, y| {
+                                egui::pos2(
+                                    x as f32 / INK.width() as f32,
+                                    y as f32 / INK.height() as f32,
+                                )
+                            };
+                            let image = egui::Image::new((texture, Vec2::splat(30.)))
+                                .uv(Rect::from_min_max(uv(x, y), uv(x + TILE, y + TILE)))
+                                .tint(ui.visuals().text_color());
+                            let button = ui.add_sized([38., 34.], egui::Button::image(image));
+                            button.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    symbol.command,
+                                )
+                            });
+                            let button = button.on_hover_ui(|ui| {
+                                ui.monospace(symbol.command);
+                                if let Some(p) = symbol.package {
+                                    ui.small(p);
+                                }
+                            });
+                            if button.clicked() {
+                                chosen = Some(symbol);
+                            }
+                        }
+                    });
+                }
+            });
+        if chosen.is_some() {
+            self.query.clear();
+            self.matches.clear();
+            self.strokes.clear();
+            ui.close_menu();
+        }
+        chosen
+    }
+
+    fn drawing(&mut self, ui: &mut egui::Ui) {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(340., 110.), Sense::click_and_drag());
+        ui.painter()
+            .rect_filled(rect, 3., ui.visuals().extreme_bg_color);
+        if response.drag_started() || response.clicked() {
+            self.strokes.push(Vec::new());
+            if let Some(start) = ui.input(|i| i.pointer.press_origin()) {
+                self.strokes
+                    .last_mut()
+                    .unwrap()
+                    .push((start - rect.min).to_pos2());
+            }
+        }
+        if (response.dragged() || response.clicked() || response.drag_stopped())
+            && let Some(pos) = response.interact_pointer_pos()
+            && let Some(stroke) = self.strokes.last_mut()
+        {
+            let local = (rect.clamp(pos) - rect.min).to_pos2();
+            if stroke.last() != Some(&local) {
+                stroke.push(local);
+            }
+        }
+        for stroke in &self.strokes {
+            for p in stroke {
+                ui.painter()
+                    .circle_filled(rect.min + p.to_vec2(), 1.5, ui.visuals().text_color());
+            }
+            for pair in stroke.windows(2) {
+                ui.painter().line_segment(
+                    [rect.min + pair[0].to_vec2(), rect.min + pair[1].to_vec2()],
+                    Stroke::new(3.0_f32, ui.visuals().text_color()),
+                );
+            }
+        }
+        if self.strokes.is_empty() {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "在这里画符号",
+                egui::FontId::proportional(15.),
+                Color32::GRAY,
+            );
+        } else if ui.small_button("清除笔迹").clicked() {
+            self.strokes.clear();
+            self.matches.clear();
+        } else if response.drag_stopped() || response.clicked() {
+            self.matches = nearest(&self.strokes);
+        }
+    }
+}
+
+// Rank shapes in both directions so an extra stroke and a missing stroke
+// both contribute. Normalization keeps the aspect ratio of arrows and bars.
+const GRID: usize = 20;
+struct Shape {
+    ink: Vec<usize>,
+    distance: [u8; GRID * GRID],
+}
+
+impl Shape {
+    fn new(points: &[Pos2]) -> Self {
+        let bounds = Rect::from_points(points);
+        let scale = (GRID - 3) as f32 / bounds.width().max(bounds.height()).max(1.);
+        let mut distance = [40u8; GRID * GRID];
+        for p in points {
+            let d = (*p - bounds.center()) * scale + Vec2::splat((GRID - 1) as f32 * 0.5);
+            distance[d.y.round() as usize * GRID + d.x.round() as usize] = 0;
+        }
+        let ink = (0..distance.len()).filter(|&i| distance[i] == 0).collect();
+        for i in 0..distance.len() {
+            if i >= GRID {
+                distance[i] = distance[i].min(1 + distance[i - GRID]);
+            }
+            if i % GRID > 0 {
+                distance[i] = distance[i].min(1 + distance[i - 1]);
+            }
+        }
+        for i in (0..distance.len()).rev() {
+            if i + GRID < distance.len() {
+                distance[i] = distance[i].min(1 + distance[i + GRID]);
+            }
+            if i % GRID < GRID - 1 {
+                distance[i] = distance[i].min(1 + distance[i + 1]);
+            }
+        }
+        Self { ink, distance }
+    }
+    fn score(&self, other: &Shape) -> f32 {
+        self.ink
+            .iter()
+            .map(|&p| f32::from(other.distance[p]).powi(2))
+            .sum::<f32>()
+            / self.ink.len().max(1) as f32
+    }
+}
+
+fn nearest(strokes: &[Vec<Pos2>]) -> Vec<usize> {
+    static SHAPES: LazyLock<Vec<Shape>> = LazyLock::new(|| {
+        (0..SYMBOLS.len())
+            .map(|i| {
+                let (x, y) = tile(i);
+                let mut points = Vec::new();
+                for dy in 0..TILE {
+                    for dx in 0..TILE {
+                        if INK.get_pixel((x + dx) as u32, (y + dy) as u32)[0] > 32 {
+                            points.push(egui::pos2(dx as f32, dy as f32));
+                        }
+                    }
+                }
+                Shape::new(&points)
+            })
+            .collect()
+    });
+    let mut points = Vec::new();
+    for stroke in strokes {
+        points.extend(stroke.first().copied());
+        for p in stroke.windows(2) {
+            let steps = p[0].distance(p[1]).ceil().max(1.) as usize;
+            points.extend((1..=steps).map(|i| p[0].lerp(p[1], i as f32 / steps as f32)));
+        }
+    }
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let shape = Shape::new(&points);
+    let mut hits: Vec<_> = SHAPES
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.ink.is_empty())
+        .map(|(i, s)| (i, shape.score(s) + s.score(&shape)))
+        .collect();
+    hits.sort_by(|a, b| a.1.total_cmp(&b.1));
+    hits.into_iter().take(16).map(|(i, _)| i).collect()
+}

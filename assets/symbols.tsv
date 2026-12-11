@@ -1,0 +1,444 @@
+希腊	\alpha	𝛼 α Lowercase Greek letter alpha a 阿尔法
+希腊	\beta	𝛽 β Lowercase Greek letter beta b 贝塔
+希腊	\gamma	𝛾 γ Lowercase Greek letter gamma 伽马
+希腊	\delta	𝛿 δ Lowercase Greek letter delta 德尔塔
+希腊	\varepsilon	𝜀 ε Lowercase Greek letter epsilon, varepsilon 艾普西隆
+希腊	\epsilon	𝜖 ε Lowercase Greek letter epsilon lunate 艾普西隆
+希腊	\zeta	𝜁 ζ Lowercase Greek letter zeta 泽塔
+希腊	\eta	𝜂 η Lowercase Greek letter eta 伊塔
+希腊	\vartheta	𝜗 θ Lowercase Greek letter curly theta, vartheta 西塔
+希腊	\theta	𝜃 θ Lowercase Greek letter theta 西塔
+希腊	\iota	𝜄 ι Lowercase Greek letter iota 约塔
+希腊	\kappa	𝜅 κ Lowercase Greek letter kappa 卡帕
+希腊	\lambda	𝜆 λ Lowercase Greek letter lambda 波长 兰姆达
+希腊	\mu	𝜇 μ Lowercase Greek letter mu 均值 缪
+希腊	\nu	𝜈 ν Lowercase Greek letter nu 纽
+希腊	\xi	𝜉 ξ Lowercase Greek letter xi 克西
+希腊	\pi	𝜋 π Lowercase Greek letter pi 圆周率 派
+希腊	\varrho	𝜚 ρ Lowercase Greek letter rho, varrho 柔
+希腊	\rho	𝜌 ρ Lowercase Greek letter rho 密度 柔
+希腊	\sigma	𝜎 σ Lowercase Greek letter sigma 标准差 西格玛
+希腊	\varsigma	𝜍 ς Lowercase Greek letter final sigma, varsigma 西格玛
+希腊	\tau	𝜏 τ Lowercase Greek letter tau 陶
+希腊	\upsilon	𝜐 υ Lowercase Greek letter upsilon 宇普西隆
+希腊	\phi	𝜙 φ Lowercase Greek letter phi 斐
+希腊	\varphi	𝜑 φ Lowercase Greek letter phi, varphi 斐
+希腊	\chi	𝜒 χ Lowercase Greek letter chi 凯
+希腊	\psi	𝜓 ψ Lowercase Greek letter psi 普西
+希腊	\omega	𝜔 ω Lowercase Greek letter omega 角频率 欧米伽
+希腊	\Gamma	Γ Uppercase Greek letter Gamma 伽马
+希腊	\Delta	Δ Uppercase Greek letter Delta 德尔塔
+希腊	\Theta	Θ Uppercase Greek letter Theta 西塔
+希腊	\Lambda	Λ Uppercase Greek letter Lambda 波长 兰姆达
+希腊	\Xi	Ξ Uppercase Greek letter Xi 克西
+希腊	\Pi	Π Uppercase Greek letter Pi 圆周率 派
+希腊	\Sigma	Σ Uppercase Greek letter Sigma 标准差 西格玛
+希腊	\Upsilon	Υ Uppercase Greek letter Upsilon 宇普西隆
+希腊	\Phi	Φ Uppercase Greek letter Phi 斐
+希腊	\Psi	Ψ Uppercase Greek letter Psi 普西
+希腊	\Omega	Ω Uppercase Greek letter Omega 角频率 欧米伽
+关系	\neq	≠ Not equal != 不等于
+关系	\leq	≤ Less than or equal <= 小于等于
+关系	\geq	≥ Greater than or equal >= 大于等于
+关系	\ll	≪ Much less than <<
+关系	\gg	≫ Much greater than >>
+关系	\prec	≺ Precedes
+关系	\succ	≻ Succeeds
+关系	\in	∈ Set membership 属于
+关系	\notin	∉ Negated set membership 不属于
+关系	\ni	∋ Contains 包含 元素
+关系	\subset	⊂ Subset 真子集
+关系	\subseteq	⊆ Subset or equals 子集
+关系	\supset	⊃ Superset
+关系	\simeq	≃ Similar
+关系	\approx	≈ Approximate 约等于
+关系	\equiv	≡ Identical with 等价 恒等
+关系	\cong	≅ Congruent with
+关系	\mid	∣ Mid, divides, vertical bar, modulus, absolute value
+关系	\nmid	∤ Negated mid, not divides	amssymb
+关系	\parallel	∥ Parallel, double vertical bar, norm 平行
+关系	\perp	⟂ Perpendicular 垂直 正交
+运算	\times	× Cross product, multiplication x 乘 叉积
+运算	\div	÷ Division 除法
+运算	\cap	∩ Intersection 交集
+运算	\cup	∪ Union 并集
+运算	\cdot	⋅ Dot product, multiplication 点乘 点积
+运算	\cdots	⋯ Centered dots 省略号
+运算	\bullet	∙ Bullet
+运算	\circ	◦ Circle
+运算	\wedge	∧ Wedge, logical and 合取 与
+运算	\vee	∨ Vee, logical or 析取 或
+运算	\setminus	\ Set minus, backslash
+运算	\oplus	⊕ Plus sign in circle
+运算	\otimes	⊗ Multiply sign in circle
+运算	\sum	∑ Summation operator 求和 求总和
+运算	\prod	∏ Product operator 乘积 连乘
+运算	\bigcap	⋂ Intersection operator
+运算	\bigcup	⋃ Union operator
+运算	\int	∫ Integral operator 积分
+运算	\iint	∬ ∫∫ Double integral operator 二重积分	amsmath
+运算	\iiint	∭ ∫∫∫ Triple integral operator 三重积分	amsmath
+箭头	\leftarrow	← Leftward arrow <- 左箭头
+箭头	\rightarrow	→ Rightward arrow -> 右箭头
+箭头	\leftrightarrow	↔ Left and right arrow <-> 双向箭头
+箭头	\uparrow	↑ Upward arrow
+箭头	\downarrow	↓ Downward arrow
+箭头	\Leftarrow	⇐ Is implied by <= 左箭头
+箭头	\Rightarrow	⇒ Implies => 右箭头
+箭头	\Leftrightarrow	⇔ Left and right double arrow <=> 双向箭头
+箭头	\mapsto	↦ Maps to, rightward 映射
+箭头	\nearrow	↗ NE pointing arrow
+箭头	\searrow	↘ SE pointing arrow
+箭头	\rightleftharpoons	⇌ Right harpoon over left
+箭头	\leftharpoonup	↼ Left harpoon up
+箭头	\rightharpoonup	⇀ Right harpoon up
+箭头	\leftharpoondown	↽ Left harpoon down
+箭头	\rightharpoondown	⇁ Right harpoon down
+其他	\infty	∞ Infinity 无穷 无限
+其他	\partial	𝜕 ∂ Partial differential 偏导 偏微分
+其他	\nabla	∇ Nabla, del, hamilton operator 梯度 散度
+其他	\varnothing	⌀ Empty set 空集	amssymb
+其他	\forall	∀ For all 任意 全称
+其他	\exists	∃ There exists 存在
+其他	\neg	¬ Not sign 逻辑非
+其他	\Re	ℜ R Real part
+其他	\Im	ℑ I Imaginary part
+其他	\Box	□ Square 方框	amssymb
+其他	\triangle	△ Triangle
+其他	\aleph	ℵ א Hebrew letter aleph
+其他	\wp	℘ Weierstrass letter p
+其他	\#	# Number sign, hashtag
+其他	\$	$ Dollar sign
+其他	\%	% Percent sign
+其他	\&	& Et sign, and, ampersand
+其他	\{	{ Left curly brace
+其他	\}	} Right curly brace
+其他	\langle	⟨ Left angle bracket, bra
+其他	\rangle	⟩ Right angle bracket, ket
+其他	\Bbbk	𝕜 k mathematical double-struck small k	amssymb
+关系	\Bumpeq	≎ geometrically equivalent to	amssymb
+运算	\Cap	⋒ double intersection 交集	amssymb
+运算	\Cup	⋓ double union 并集	amssymb
+箭头	\Downarrow	⇓ downwards double arrow
+其他	\Finv	Ⅎ turned capital f	amssymb
+其他	\Game	⅁ turned sans-serif capital g	amssymb
+箭头	\Lleftarrow	⇚ leftwards triple arrow	amssymb
+箭头	\Longleftarrow	⟸ long leftwards double arrow
+箭头	\Longleftrightarrow	⟺ long left right double arrow
+箭头	\Longrightarrow	⟹ long rightwards double arrow
+关系	\Lsh	↰ upwards arrow with tip leftwards	amssymb
+箭头	\Rrightarrow	⇛ rightwards triple arrow	amssymb
+关系	\Rsh	↱ upwards arrow with tip rightwards	amssymb
+关系	\Subset	⋐ double subset 真子集	amssymb
+关系	\Supset	⋑ double superset	amssymb
+箭头	\Uparrow	⇑ upwards double arrow
+箭头	\Updownarrow	⇕ up down double arrow
+关系	\Vdash	⊩ forces	amssymb
+关系	\Vvdash	⊪ triple vertical bar right turnstile	amssymb
+运算	\amalg	⨿ amalgamation or coproduct
+其他	\angle	∠ angle 角	amssymb
+关系	\approxeq	≊ almost equal or equal to	amssymb
+运算	\ast	∗ asterisk operator
+关系	\asymp	≍ equivalent to
+关系	\backepsilon		amssymb
+其他	\backprime	‵ reversed prime	amssymb
+关系	\backsim	∽ reversed tilde	amssymb
+关系	\backsimeq	⋍ reversed tilde equals	amssymb
+其他	\backslash	\ reverse solidus
+运算	\barwedge	⊼ nand	amssymb
+关系	\because	∵ because	amssymb
+其他	\beth	ℶ ב bet symbol	amssymb
+关系	\between	≬ between	amssymb
+运算	\bigcirc
+运算	\bigodot	⨀ n-ary circled dot operator
+运算	\bigoplus	⨁ n-ary circled plus operator
+运算	\bigotimes	⨂ n-ary circled times operator
+运算	\bigsqcup	⨆ n-ary square union operator
+其他	\bigstar	★ black star	amssymb
+运算	\bigtriangledown	▽ white down-pointing triangle
+运算	\bigtriangleup	△ white up-pointing triangle
+运算	\biguplus	⨄ n-ary union operator with plus
+运算	\bigvee	⋁ n-ary logical or
+运算	\bigwedge	⋀ n-ary logical and
+其他	\blacklozenge		amssymb
+其他	\blacksquare		amssymb
+其他	\blacktriangle	▴ black up-pointing small triangle	amssymb
+其他	\blacktriangledown	▾ black down-pointing small triangle	amssymb
+关系	\blacktriangleleft	◀ black left-pointing triangle	amssymb
+关系	\blacktriangleright	▶ black right-pointing triangle	amssymb
+其他	\bot	⊥ up tack
+关系	\bowtie	⋈ bowtie
+运算	\boxdot	⊡ squared dot operator	amssymb
+运算	\boxminus	⊟ squared minus	amssymb
+运算	\boxplus	⊞ squared plus	amssymb
+运算	\boxtimes	⊠ squared times	amssymb
+关系	\bumpeq	≏ difference between	amssymb
+其他	\cdotp	· middle dot
+运算	\centerdot		amssymb
+其他	\checkmark	✓ check mark	amssymb
+关系	\circeq	≗ ring equal to	amssymb
+箭头	\circlearrowleft		amssymb
+箭头	\circlearrowright		amssymb
+其他	\circledS		amssymb
+运算	\circledast	⊛ circled asterisk operator	amssymb
+运算	\circledcirc	⊚ circled ring operator	amssymb
+运算	\circleddash	⊝ circled dash	amssymb
+其他	\clubsuit	♣ black club suit
+其他	\colon
+其他	\complement	∁ complement	amssymb
+运算	\coprod	∐ n-ary coproduct
+关系	\curlyeqprec	⋞ equal to or precedes	amssymb
+关系	\curlyeqsucc	⋟ equal to or succeeds	amssymb
+运算	\curlyvee	⋎ curly logical or	amssymb
+运算	\curlywedge	⋏ curly logical and	amssymb
+箭头	\curvearrowleft	↶ anticlockwise top semicircle arrow	amssymb
+箭头	\curvearrowright	↷ clockwise top semicircle arrow	amssymb
+运算	\dagger	† dagger
+其他	\daleth	ℸ ד dalet symbol	amssymb
+关系	\dashv	⊣ left tack
+运算	\ddagger	‡ double dagger
+关系	\ddots	⋱ down right diagonal ellipsis
+其他	\diagdown	⟍ mathematical falling diagonal	amssymb
+其他	\diagup	⟋ mathematical rising diagonal	amssymb
+运算	\diamond
+其他	\diamondsuit	♢ white diamond suit
+其他	\digamma		amssymb
+运算	\divideontimes	⋇ division times	amssymb
+关系	\doteq	≐ approaches the limit
+关系	\doteqdot		amssymb
+运算	\dotplus	∔ dot plus	amssymb
+运算	\doublebarwedge	⩞ logical and with double overbar	amssymb
+箭头	\downdownarrows	⇊ downwards paired arrows	amssymb
+箭头	\downharpoonleft	⇃ downwards harpoon with barb leftwards	amssymb
+箭头	\downharpoonright	⇂ downwards harpoon with barb rightwards	amssymb
+其他	\ell	ℓ l script small l
+其他	\emptyset	空集
+关系	\eqcirc	≖ ring in equal to	amssymb
+关系	\eqslantgtr	⪖ slanted equal to or greater-than	amssymb
+关系	\eqslantless	⪕ slanted equal to or less-than	amssymb
+其他	\eth		amssymb
+关系	\fallingdotseq	≒ approximately equal to or the image of	amssymb
+其他	\flat	♭ music flat sign
+关系	\frown	⌢ frown
+关系	\geqq	≧ greater-than over equal to	amssymb
+关系	\geqslant	⩾ greater-than or slanted equal to	amssymb
+关系	\ggg	⋙ very much greater-than	amssymb
+其他	\gimel	ℷ ג gimel symbol	amssymb
+关系	\gnapprox	⪊ greater-than and not approximate	amssymb
+关系	\gneq	⪈ greater-than and single-line not equal to	amssymb
+关系	\gneqq	≩ greater-than but not equal to	amssymb
+关系	\gnsim	⋧ greater-than but not equivalent to	amssymb
+关系	\gtrapprox	⪆ greater-than or approximate	amssymb
+运算	\gtrdot	⋗ greater-than with dot	amssymb
+关系	\gtreqless	⋛ greater-than equal to or less-than	amssymb
+关系	\gtreqqless	⪌ greater-than above double-line equal above less-than	amssymb
+关系	\gtrless	≷ greater-than or less-than	amssymb
+关系	\gtrsim	≳ greater-than or equivalent to	amssymb
+关系	\gvertneqq		amssymb
+其他	\hbar		amssymb
+其他	\heartsuit	♡ white heart suit
+箭头	\hookleftarrow	↩ leftwards arrow with hook
+箭头	\hookrightarrow	↪ rightwards arrow with hook
+其他	\hslash	ℏ ħ planck constant over two pi	amssymb
+其他	\imath	𝚤 ı mathematical italic small dotless i
+运算	\intercal	⊺ intercalate	amssymb
+其他	\jmath	𝚥 ȷ mathematical italic small dotless j
+其他	\lceil	⌈ left ceiling
+其他	\ldotp
+箭头	\leftarrowtail	↢ leftwards arrow with tail	amssymb
+箭头	\leftleftarrows	⇇ leftwards paired arrows	amssymb
+箭头	\leftrightarrows	⇆ leftwards arrow over rightwards arrow	amssymb
+箭头	\leftrightharpoons	⇋ leftwards harpoon over rightwards harpoon	amssymb
+箭头	\leftrightsquigarrow	↭ left right wave arrow	amssymb
+运算	\leftthreetimes	⋋ left semidirect product	amssymb
+关系	\leqq	≦ less-than over equal to	amssymb
+关系	\leqslant	⩽ less-than or slanted equal to	amssymb
+关系	\lessapprox	⪅ less-than or approximate	amssymb
+运算	\lessdot	⋖ less-than with dot	amssymb
+关系	\lesseqgtr	⋚ less-than equal to or greater-than	amssymb
+关系	\lesseqqgtr	⪋ less-than above double-line equal above greater-than	amssymb
+关系	\lessgtr	≶ less-than or greater-than	amssymb
+关系	\lesssim	≲ less-than or equivalent to	amssymb
+其他	\lfloor	⌊ left floor
+其他	\llcorner	⌞ bottom left corner	amssymb
+关系	\lll	⋘ very much less-than	amssymb
+关系	\lnapprox	⪉ less-than and not approximate	amssymb
+关系	\lneq	⪇ less-than and single-line not equal to	amssymb
+关系	\lneqq	≨ less-than but not equal to	amssymb
+关系	\lnsim	⋦ less-than but not equivalent to	amssymb
+箭头	\longleftarrow	⟵ long leftwards arrow
+箭头	\longleftrightarrow	⟷ long left right arrow
+箭头	\longmapsto	⟼ long rightwards arrow from bar
+箭头	\longrightarrow	⟶ long rightwards arrow
+箭头	\looparrowleft	↫ leftwards arrow with loop	amssymb
+箭头	\looparrowright	↬ rightwards arrow with loop	amssymb
+其他	\lozenge		amssymb
+其他	\lrcorner	⌟ bottom right corner	amssymb
+运算	\ltimes	⋉ left normal factor semidirect product	amssymb
+关系	\lvertneqq		amssymb
+其他	\maltese	✠ maltese cross	amssymb
+其他	\mathcal{A}
+其他	\mathcal{B}
+其他	\mathcal{C}
+其他	\mathcal{D}
+其他	\mathcal{E}
+其他	\mathcal{F}
+其他	\mathcal{G}
+其他	\mathcal{H}
+其他	\mathcal{I}
+其他	\mathcal{J}
+其他	\mathcal{K}
+其他	\mathcal{L}
+其他	\mathcal{M}
+其他	\mathcal{N}
+其他	\mathcal{O}
+其他	\mathcal{P}
+其他	\mathcal{Q}
+其他	\mathcal{R}
+其他	\mathcal{S}
+其他	\mathcal{T}
+其他	\mathcal{U}
+其他	\mathcal{V}
+其他	\mathcal{W}
+其他	\mathcal{X}
+其他	\mathcal{Y}
+其他	\mathcal{Z}
+其他	\mathdollar	$ dollar sign
+其他	\mathparagraph	¶ pilcrow sign
+其他	\mathsection	§ section sign
+其他	\mathsterling	£ pound sign
+其他	\measuredangle	∡ measured angle	amssymb
+其他	\mho	℧ inverted ohm sign	amssymb
+关系	\models	⊧ models
+运算	\mp	∓ minus-or-plus sign 负正
+关系	\multimap	⊸ multimap	amssymb
+箭头	\nLeftarrow	⇍ leftwards double arrow with stroke	amssymb
+箭头	\nLeftrightarrow	⇎ left right double arrow with stroke	amssymb
+箭头	\nRightarrow	⇏ rightwards double arrow with stroke	amssymb
+关系	\nVDash	⊯ negated double vertical bar double right turnstile	amssymb
+其他	\natural	♮ music natural sign
+关系	\ncong	≇ neither approximately nor actually equal to	amssymb
+其他	\nexists	∄ there does not exist	amssymb
+关系	\ngeq	≱ neither greater-than nor equal to	amssymb
+关系	\ngeqq		amssymb
+关系	\ngeqslant		amssymb
+关系	\ngtr	≯ not greater-than	amssymb
+箭头	\nleftarrow	↚ leftwards arrow with stroke	amssymb
+箭头	\nleftrightarrow	↮ left right arrow with stroke	amssymb
+关系	\nleq	≰ neither less-than nor equal to	amssymb
+关系	\nleqq		amssymb
+关系	\nleqslant		amssymb
+关系	\nless	≮ not less-than	amssymb
+关系	\nparallel	∦ not parallel to	amssymb
+关系	\nprec	⊀ does not precede	amssymb
+关系	\npreceq		amssymb
+箭头	\nrightarrow	↛ rightwards arrow with stroke	amssymb
+关系	\nshortmid		amssymb
+关系	\nshortparallel		amssymb
+关系	\nsim	≁ not tilde	amssymb
+关系	\nsubseteq	⊈ neither a subset of nor equal to	amssymb
+关系	\nsubseteqq		amssymb
+关系	\nsucc	⊁ does not succeed	amssymb
+关系	\nsucceq		amssymb
+关系	\nsupseteq	⊉ neither a superset of nor equal to	amssymb
+关系	\nsupseteqq		amssymb
+关系	\ntriangleleft		amssymb
+关系	\ntrianglelefteq	⋬ not normal subgroup of or equal to	amssymb
+关系	\ntriangleright		amssymb
+关系	\ntrianglerighteq	⋭ does not contain as normal subgroup or equal	amssymb
+关系	\nvDash	⊭ not true	amssymb
+关系	\nvdash	⊬ does not prove	amssymb
+箭头	\nwarrow	↖ north west arrow
+运算	\odot	⊙ circled dot operator
+运算	\oint	∮ contour integral 环路积分
+运算	\ominus	⊖ circled minus
+运算	\oslash	⊘ circled division slash
+关系	\pitchfork	⋔ pitchfork	amssymb
+运算	\pm	± plus-minus sign 正负
+关系	\precapprox	⪷ precedes above almost equal to	amssymb
+关系	\preccurlyeq	≼ precedes or equal to	amssymb
+关系	\preceq	⪯ precedes above single-line equals sign
+关系	\precnapprox	⪹ precedes above not almost equal to	amssymb
+关系	\precnsim	⋨ precedes but not equivalent to	amssymb
+关系	\precsim	≾ precedes or equivalent to	amssymb
+其他	\prime	′ prime
+关系	\propto	∝ proportional to
+其他	\rceil	⌉ right ceiling
+其他	\rfloor	⌋ right floor
+箭头	\rightarrowtail	↣ rightwards arrow with tail	amssymb
+箭头	\rightleftarrows	⇄ rightwards arrow over leftwards arrow	amssymb
+箭头	\rightrightarrows	⇉ rightwards paired arrows	amssymb
+箭头	\rightsquigarrow	⇝ rightwards squiggle arrow	amssymb
+运算	\rightthreetimes	⋌ right semidirect product	amssymb
+关系	\risingdotseq	≓ image of or approximately equal to	amssymb
+运算	\rtimes	⋊ right normal factor semidirect product	amssymb
+其他	\sharp	♯ music sharp sign
+关系	\shortmid		amssymb
+关系	\shortparallel		amssymb
+关系	\sim	∼ tilde operator
+关系	\smallfrown		amssymb
+运算	\smallsetminus		amssymb
+关系	\smallsmile		amssymb
+关系	\smile	⌣ smile
+其他	\spadesuit	♠ black spade suit
+其他	\sphericalangle	∢ spherical angle	amssymb
+运算	\sqcap	⊓ square cap
+运算	\sqcup	⊔ square cup
+关系	\sqsubset	⊏ square image of	amssymb
+关系	\sqsubseteq	⊑ square image of or equal to
+关系	\sqsupset	⊐ square original of	amssymb
+关系	\sqsupseteq	⊒ square original of or equal to
+其他	\square		amssymb
+运算	\star	⋆ star operator
+关系	\subseteqq	⫅ subset of above equals sign	amssymb
+关系	\subsetneq	⊊ subset of with not equal to	amssymb
+关系	\subsetneqq	⫋ subset of above not equal to	amssymb
+关系	\succapprox	⪸ succeeds above almost equal to	amssymb
+关系	\succcurlyeq	≽ succeeds or equal to	amssymb
+关系	\succeq	⪰ succeeds above single-line equals sign
+关系	\succnapprox	⪺ succeeds above not almost equal to	amssymb
+关系	\succnsim	⋩ succeeds but not equivalent to	amssymb
+关系	\succsim	≿ succeeds or equivalent to	amssymb
+关系	\supseteq	⊇ superset of or equal to 超集
+关系	\supseteqq	⫆ superset of above equals sign	amssymb
+关系	\supsetneq	⊋ superset of with not equal to	amssymb
+关系	\supsetneqq	⫌ superset of above not equal to	amssymb
+其他	\surd	√ square root
+箭头	\swarrow	↙ south west arrow
+关系	\therefore	∴ therefore	amssymb
+关系	\thickapprox		amssymb
+关系	\thicksim		amssymb
+其他	\top	⊤ down tack
+其他	\triangledown	▿ white down-pointing small triangle	amssymb
+运算	\triangleleft	◁ white left-pointing triangle
+关系	\trianglelefteq	⊴ normal subgroup of or equal to	amssymb
+关系	\triangleq	≜ delta equal to	amssymb
+运算	\triangleright	▷ white right-pointing triangle
+关系	\trianglerighteq	⊵ contains as normal subgroup or equal to	amssymb
+箭头	\twoheadleftarrow	↞ leftwards two headed arrow	amssymb
+箭头	\twoheadrightarrow	↠ rightwards two headed arrow	amssymb
+其他	\ulcorner	⌜ top left corner	amssymb
+箭头	\updownarrow	↕ up down arrow
+箭头	\upharpoonleft	↿ upwards harpoon with barb leftwards	amssymb
+箭头	\upharpoonright	↾ upwards harpoon with barb rightwards	amssymb
+运算	\uplus	⊎ multiset union
+箭头	\upuparrows	⇈ upwards paired arrows	amssymb
+其他	\urcorner	⌝ top right corner	amssymb
+关系	\vDash	⊨ true	amssymb
+其他	\varkappa		amssymb
+其他	\varpi
+关系	\varpropto		amssymb
+关系	\varsubsetneq		amssymb
+关系	\varsubsetneqq		amssymb
+关系	\varsupsetneq		amssymb
+关系	\varsupsetneqq		amssymb
+关系	\vartriangle	▵ white up-pointing small triangle	amssymb
+关系	\vartriangleleft	⊲ normal subgroup of	amssymb
+关系	\vartriangleright	⊳ contains as normal subgroup	amssymb
+关系	\vdash	⊢ right tack
+关系	\vdots	⋮ vertical ellipsis
+运算	\veebar	⊻ xor	amssymb
+运算	\wr	≀ wreath product
+其他	\ldots	… ... horizontal ellipsis 省略号
+箭头	\iff	⇔ left right double arrow
+箭头	\to	→ rightwards arrow 向右箭头

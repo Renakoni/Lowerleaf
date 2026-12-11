@@ -948,7 +948,7 @@ impl Editor {
         );
         self.jump = range
             .clone()
-            .or_else(|| mapping::line_range(&self.base, line));
+            .or_else(|| mapping::line_range(&self.base, line).map(|r| r.start..r.start));
         self.status = format!("{} · 第 {line} 行", file.display());
         if let Some(range) = range {
             let page = &doc.pages[self.page];
@@ -976,7 +976,8 @@ impl Editor {
             });
             Ok(true)
         } else {
-            self.status.push_str(" · 已定位源码，无法唯一回写");
+            self.status
+                .push_str(" · 已定位源码行，请点击源码选择具体插入位置");
             Ok(false)
         }
     }

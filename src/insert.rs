@@ -20,21 +20,37 @@ use std::{
 pub enum Kind {
     Math,
     Display,
-    Symbol,
     Citation,
     Label,
     Reference,
     Link,
+    FigurePath,
 }
 impl Kind {
-    pub fn title(self) -> &'static str {
+    pub fn paper(self) -> Option<PaperInput> {
+        Some(match self {
+            Self::Math => PaperInput::Math,
+            Self::Display => PaperInput::Display,
+            Self::Link => PaperInput::Link,
+            Self::Citation => PaperInput::Citation,
+            Self::Label | Self::Reference | Self::FigurePath => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum PaperInput {
+    Math,
+    Display,
+    Link,
+    Citation,
+}
+impl PaperInput {
+    fn title(self) -> &'static str {
         match self {
             Self::Math => "行内公式",
             Self::Display => "独立公式",
-            Self::Symbol => "数学符号",
             Self::Citation => "文献引用",
-            Self::Label => "标签",
-            Self::Reference => "交叉引用",
             Self::Link => "超链接",
         }
     }
@@ -133,17 +149,25 @@ fn heading_at(
 }
 
 impl Target {
+    pub fn on_paper(e: &Editor, view: View, blank: bool) -> bool {
+        view == View::Proof || blank || (view == View::Split && e.paper_cursor)
+    }
     pub fn capture(ctx: &egui::Context, e: &Editor, view: View, blank: bool) -> Result<Self> {
         ensure!(
             project::is_tex(&e.file) && !e.conflict && !e.composing,
             "请在可编辑的 LaTeX 正文或源码中定位光标"
         );
-        let paper = blank
-            || e.paper_cursor
-            || view == View::Proof
-            || e.block.is_some()
-            || e.inline.is_some();
-        let state = egui::TextEdit::load_state(ctx, widget_id(e, blank))
+        let paper = Self::on_paper(e, view, blank);
+        ensure!(
+            !paper || blank || e.block.is_some() || e.inline.is_some(),
+            "请点选可编辑的排版正文"
+        );
+        let id = if paper {
+            widget_id(e, blank)
+        } else {
+            editing_id(e, View::Source)
+        };
+        let state = egui::TextEdit::load_state(ctx, id)
             .and_then(|s| s.cursor.char_range())
             .context("请先点击要插入的位置")?;
         let [a, b] = state.sorted();
@@ -365,6 +389,10 @@ impl Target {
         let id = widget_id(e, blank);
         let mut block = e.block.take();
         self.splice(ctx, e, range.clone(), &text, None);
+        if !self.paper {
+            self.source_selection(ctx, e, selection);
+            return Ok(false);
+        }
         e.jump = Some(selection.clone());
         if let Some(mut field) = field
             && field.start <= range.start
@@ -403,6 +431,26 @@ impl Target {
         use writing::Format::*;
         self.valid(e)?;
         let inline = matches!(f, Bold | Italic | Underline | Monospace);
+        if matches!(f, List | Numbered | Nest | Unnest) {
+            let body = self.body(e)?;
+            let relative = self.range.start - body.start..self.range.end - body.start;
+            let (range, mut text, caret) =
+                crate::lists::edit(&self.source[body.clone()], relative, f)?;
+            let range = body.start + range.start..body.start + range.end;
+            if range.end == body.end && self.source[range.end..].starts_with(r"\end{document}") {
+                text.push_str(if self.source.contains("\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                });
+            }
+            let inserted = self.splice(ctx, e, range, &text, None);
+            let pos = inserted.start + caret;
+            if !self.paper {
+                self.source_selection(ctx, e, pos..pos);
+            }
+            return Ok(());
+        }
         if self.paper && inline && self.range.is_empty() {
             let word = |c: char| c.is_alphanumeric();
             let left = self.source[..self.range.start]
@@ -420,7 +468,7 @@ impl Target {
             self.range = self.range.start - left..self.range.end + right;
         }
         let (left, right) = f.delimiters();
-        let structure = matches!(f, List | Numbered | Center | Quote | Indent | Outdent);
+        let structure = matches!(f, Center | Quote | Indent | Outdent);
         if structure {
             ensure!(self.ordinary_paragraph(e), "请在普通正文段落中设置此格式");
         }
@@ -456,19 +504,6 @@ impl Target {
                 })
                 .collect::<Vec<String>>()
                 .join("\n")
-        } else if matches!(f, List | Numbered) {
-            let env = if matches!(f, List) {
-                "itemize"
-            } else {
-                "enumerate"
-            };
-            let rows = selected
-                .replace("\r\n", "\n")
-                .split('\n')
-                .map(|l| format!("  \\item {}", l.trim()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!("\n\\begin{{{env}}}\n{rows}\n\\end{{{env}}}\n")
         } else if inline
             && self.source[..self.range.start].ends_with(wrapper)
             && self.source[self.range.end..].starts_with(right)
@@ -495,7 +530,7 @@ impl Target {
                         n
                     }
             };
-            e.jump = Some(index(inner.start)..index(inner.end));
+            self.source_selection(ctx, e, index(inner.start)..index(inner.end));
         }
         Ok(())
     }
@@ -510,32 +545,168 @@ impl Target {
         e: &mut Editor,
         rows: usize,
         cols: usize,
-    ) -> Result<()> {
+    ) -> Result<Option<PaperTable>> {
         self.valid(e)?;
         let at = self.block_insertion(e)?;
+        let mut table = PaperTable {
+            file: e.file.clone(),
+            epoch: e.edit_epoch,
+            start: at,
+            expected: String::new(),
+            table_bytes: 0,
+            cells: vec![String::new(); rows * cols],
+            cols,
+            focus: true,
+            crlf: self.source.contains("\r\n"),
+        };
+        let (text, first_cell) = table.tex();
+        self.splice(ctx, e, at..at, &text, None);
+        if self.paper {
+            table.expected = e.draft.clone();
+            table.table_bytes = text.len();
+            Ok(Some(table))
+        } else {
+            self.source_selection(ctx, e, at + first_cell..at + first_cell);
+            Ok(None)
+        }
+    }
+}
+
+pub struct PaperTable {
+    file: PathBuf,
+    epoch: u64,
+    start: usize,
+    expected: String,
+    table_bytes: usize,
+    cells: Vec<String>,
+    cols: usize,
+    focus: bool,
+    crlf: bool,
+}
+
+impl PaperTable {
+    fn tex(&self) -> (String, usize) {
+        let cols = self.cols;
         let columns = format!("|{}", "l|".repeat(cols));
         let mut table =
             format!("\n\n\\begin{{center}}\n\\begin{{tabular}}{{{columns}}}\n\\hline\n");
         let first_cell = table.len();
-        let row = format!("{} \\\\\n\\hline\n", " & ".repeat(cols - 1));
-        table.push_str(&row.repeat(rows));
+        for row in self.cells.chunks(cols) {
+            for (i, cell) in row.iter().enumerate() {
+                if i > 0 {
+                    table.push_str(" & ");
+                }
+                table.push_str(&mapping::escape_text(cell));
+            }
+            table.push_str(" \\\\\n\\hline\n");
+        }
         table.push_str("\\end{tabular}\n\\end{center}\n\n");
-        let table = if self.source.contains("\r\n") {
+        let table = if self.crlf {
             table.replace('\n', "\r\n")
         } else {
             table
         };
-        let caret = at + source::disk_offset(&table, first_cell);
-        self.splice(ctx, e, at..at, &table, None);
-        e.jump = Some(caret..caret);
-        Ok(())
+        let caret = source::disk_offset(&table, first_cell);
+        (table, caret)
     }
+    pub fn show(&mut self, ui: &mut egui::Ui, e: &mut Editor) -> Result<(bool, bool)> {
+        if self.file != e.file
+            || e.edit_epoch != self.epoch
+            || e.conflict
+            || !e.paper_cursor
+            || self.expected != e.draft
+        {
+            return Ok((false, false));
+        }
+        let opening = std::mem::take(&mut self.focus);
+        let mut changed = false;
+        let mut done = false;
+        let panel = ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("表格");
+                done = ui.small_button("完成").clicked();
+            });
+            egui::ScrollArea::both()
+                .id_salt("current-table")
+                .max_height(180.)
+                .show(ui, |ui| {
+                    egui::Grid::new(("paper-table", &e.root, &self.file, self.epoch, self.start))
+                        .num_columns(self.cols)
+                        .min_col_width(90.)
+                        .spacing([2., 2.])
+                        .show(ui, |ui| {
+                            for (i, cell) in self.cells.iter_mut().enumerate() {
+                                let field =
+                                    ui.add(egui::TextEdit::singleline(cell).desired_width(90.));
+                                if i == 0 && opening {
+                                    field.request_focus();
+                                }
+                                changed |= field.changed();
+                                if (i + 1) % self.cols == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+        });
+        let finished_ime = ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled)
+                )
+            })
+        });
+        let mut written = false;
+        if !e.composing && (changed || finished_ime) {
+            let range = self.start..self.start + self.table_bytes;
+            let target = Target {
+                file: self.file.clone(),
+                root: e.root.clone(),
+                source: self.expected.clone(),
+                range: range.clone(),
+                paper: true,
+            };
+            target.valid(e)?;
+            let after = self.tex().0;
+            let before = &self.expected[range];
+            if before != after {
+                let (old, new) = mapping::changed_bytes(before, &after);
+                target.splice(
+                    ui.ctx(),
+                    e,
+                    self.start + old.start..self.start + old.end,
+                    &after[new],
+                    None,
+                );
+                self.table_bytes = after.len();
+                self.expected.clone_from(&e.draft);
+                written = true;
+            }
+        }
+        Ok((
+            e.composing || (!done && (opening || !panel.response.clicked_elsewhere())),
+            written,
+        ))
+    }
+}
 
+impl Target {
     fn block_insertion(&self, e: &Editor) -> Result<usize> {
         if self.paper {
             Ok(self.object_paragraph(e)?.end)
         } else {
-            Ok(self.range.end)
+            let pos = self.range.end;
+            let end = pos
+                + self.source[pos..]
+                    .find(['\r', '\n'])
+                    .unwrap_or(self.source.len() - pos);
+            let start = self.source[..pos].rfind('\n').map_or(0, |i| i + 1);
+            if self.source[start..end].trim_start().starts_with(r"\end{") {
+                Ok(start)
+            } else {
+                Ok(end)
+            }
         }
     }
 
@@ -590,11 +761,20 @@ impl Target {
                 d.blank = false;
             }
         }
-        let text = format!(
-            "\n\n\\begin{{figure}}[htbp]\n\\centering\n\\includegraphics[width=0.75\\linewidth]{{{path}}}\n\\end{{figure}}\n\n"
-        );
-        self.insert_snippet(ctx, e, at..at, &text, Some("graphicx"))?;
+        self.figure(ctx, e, at, &path)?;
         Ok(true)
+    }
+    fn figure(&self, ctx: &egui::Context, e: &mut Editor, at: usize, path: &str) -> Result<()> {
+        let prefix =
+            "\n\n\\begin{figure}[htbp]\n\\centering\n\\includegraphics[width=0.75\\linewidth]{";
+        let text = format!("{prefix}{path}}}\n\\end{{figure}}\n\n");
+        let inserted = self.insert_snippet(ctx, e, at..at, &text, Some("graphicx"))?;
+        if path.is_empty() {
+            let caret =
+                inserted.start + source::disk_offset(&e.draft[inserted.clone()], prefix.len());
+            self.source_selection(ctx, e, caret..caret);
+        }
+        Ok(())
     }
 
     fn insert_snippet(
@@ -604,7 +784,7 @@ impl Target {
         range: Range<usize>,
         text: &str,
         package: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<Range<usize>> {
         let mut preamble = None;
         if let Some(package) = package {
             let disk;
@@ -636,18 +816,17 @@ impl Target {
                 }
             }
         }
-        if e.draft.contains("\r\n") {
-            self.splice(
-                ctx,
-                e,
-                range,
-                &text.replace("\r\n", "\n").replace('\n', "\r\n"),
-                preamble,
-            );
-        } else {
-            self.splice(ctx, e, range, text, preamble);
+        let mut text = text.replace("\r\n", "\n");
+        if self.paper
+            && self.source[range.end..].starts_with(r"\end{document}")
+            && !text.ends_with('\n')
+        {
+            text.push('\n');
         }
-        Ok(())
+        if self.source.contains("\r\n") {
+            text = text.replace('\n', "\r\n");
+        }
+        Ok(self.splice(ctx, e, range, &text, preamble))
     }
 
     fn valid(&self, e: &Editor) -> Result<()> {
@@ -664,6 +843,81 @@ impl Target {
     fn selected(&self) -> &str {
         &self.source[self.range.clone()]
     }
+
+    pub fn insert_source(&self, ctx: &egui::Context, e: &mut Editor, kind: Kind) -> Result<()> {
+        self.valid(e)?;
+        let selected = self.selected();
+        let (range, prefix, content, suffix) = match kind {
+            Kind::FigurePath => return self.figure(ctx, e, self.block_insertion(e)?, ""),
+            Kind::Citation | Kind::Reference | Kind::Label => {
+                let prefix = match kind {
+                    Kind::Citation => r"\cite{",
+                    Kind::Reference => r"\ref{",
+                    _ => r"\label{",
+                };
+                (self.range.end..self.range.end, prefix, "", "}")
+            }
+            Kind::Math => (self.range.clone(), r"\(", selected, r"\)"),
+            Kind::Display => (self.range.clone(), "\n\\[\n", selected, "\n\\]\n"),
+            Kind::Link => (self.range.clone(), r"\href{}{", selected, "}"),
+        };
+        let text = format!("{prefix}{content}{suffix}");
+        let inserted = self.insert_snippet(
+            ctx,
+            e,
+            range,
+            &text,
+            (kind == Kind::Link).then_some("hyperref"),
+        )?;
+        let start = if kind == Kind::Link {
+            r"\href{".len()
+        } else {
+            prefix.len()
+        };
+        let end = if matches!(kind, Kind::Math | Kind::Display) {
+            start + content.len() - content.matches("\r\n").count()
+        } else {
+            start
+        };
+        let actual = &e.draft[inserted.clone()];
+        let offset = |p| inserted.start + source::disk_offset(actual, p);
+        self.source_selection(ctx, e, offset(start)..offset(end));
+        Ok(())
+    }
+
+    fn source_selection(&self, ctx: &egui::Context, e: &mut Editor, bytes: Range<usize>) {
+        let id = editing_id(e, View::Source);
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        let cursor = |n| CCursor::new(e.draft[..n].replace("\r\n", "\n").chars().count());
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            cursor(bytes.start),
+            cursor(bytes.end),
+        )));
+        state.store(ctx, id);
+        e.jump = Some(bytes);
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+
+    pub fn insert_symbol(
+        &self,
+        ctx: &egui::Context,
+        e: &mut Editor,
+        symbol: &crate::symbols::Symbol,
+    ) -> Result<()> {
+        self.valid(e)?;
+        let command = symbol.command;
+        let text = if self.paper {
+            format!(r"\ensuremath{{{command}}}")
+        } else if command.ends_with(|c: char| c.is_ascii_alphabetic())
+            && self.source[self.range.end..].starts_with(|c: char| c.is_ascii_alphabetic())
+        {
+            format!("{command}{{}}")
+        } else {
+            command.to_owned()
+        };
+        self.insert_snippet(ctx, e, self.range.clone(), &text, symbol.package)?;
+        Ok(())
+    }
     fn splice(
         &self,
         ctx: &egui::Context,
@@ -671,7 +925,7 @@ impl Target {
         mut r: Range<usize>,
         text: &str,
         preamble: Option<(usize, String)>,
-    ) {
+    ) -> Range<usize> {
         let cursor = |s: &str, n: usize| CCursor::new(s[..n].replace("\r\n", "\n").chars().count());
         let id = editing_id(e, View::Source);
         let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -689,7 +943,8 @@ impl Target {
                 r = r.start + line.len()..r.end + line.len();
             }
         }
-        let end = r.start + text.len();
+        let start = r.start;
+        let end = start + text.len();
         e.draft.replace_range(r, text);
         let caret = CCursorRange::one(cursor(&e.draft, end));
         state.cursor.set_char_range(Some(caret));
@@ -700,27 +955,27 @@ impl Target {
         e.jump = Some(end..end);
         e.edited(true);
         e.paper_cursor = self.paper;
+        start..end
     }
 }
 
-pub struct Form {
-    kind: Kind,
+pub struct PaperForm {
+    kind: PaperInput,
     target: Target,
     value: String,
     caption: String,
     reference: Vec<(String, String)>,
-    symbol: &'static str,
     first_frame: bool,
     pub error: Option<String>,
 }
-impl Form {
+impl PaperForm {
     pub fn new(
-        kind: Kind,
+        kind: PaperInput,
         mut target: Target,
         e: &Editor,
         refs: Vec<(String, String)>,
     ) -> Result<Self> {
-        if target.paper && kind == Kind::Display {
+        if kind == PaperInput::Display {
             let paragraph = target.object_paragraph(e)?;
             if !target.range.is_empty() {
                 let body = target.body(e)?;
@@ -737,47 +992,20 @@ impl Form {
             }
         }
         let selected = target.selected().to_owned();
-        let reference = if kind == Kind::Reference {
-            let mut labels = Vec::new();
-            if let Some(inputs) = &e.inputs {
-                for (file, txt) in &inputs.texts {
-                    if project::is_tex(file) {
-                        for line in (if file == &e.file { &e.draft } else { txt }).lines() {
-                            let code = writing::tokens(line)
-                                .find(|(_, s, _)| *s == "%")
-                                .map_or(line, |(i, _, _)| &line[..i]);
-                            for s in code.split(r"\label{").skip(1) {
-                                if let Some((key, _)) = s.split_once('}')
-                                    && valid_key(key)
-                                {
-                                    labels.push((key.to_owned(), file.display().to_string()));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            labels.sort();
-            labels.dedup();
-            labels
-        } else {
-            refs
-        };
         Ok(Self {
             kind,
             target,
-            value: if matches!(kind, Kind::Math | Kind::Display) {
+            value: if matches!(kind, PaperInput::Math | PaperInput::Display) {
                 selected.clone()
             } else {
                 String::new()
             },
-            caption: if kind == Kind::Link {
+            caption: if kind == PaperInput::Link {
                 selected
             } else {
                 String::new()
             },
-            reference,
-            symbol: r"\alpha",
+            reference: refs,
             first_frame: true,
             error: None,
         })
@@ -785,10 +1013,10 @@ impl Form {
     fn snippet(&self) -> Result<(String, bool)> {
         let v = self.value.trim();
         Ok(match self.kind {
-            Kind::Math | Kind::Display => {
+            PaperInput::Math | PaperInput::Display => {
                 ensure!(!v.is_empty(), "请输入公式");
                 (
-                    if self.kind == Kind::Math {
+                    if self.kind == PaperInput::Math {
                         format!(r"\({v}\)")
                     } else {
                         format!("\n\\[\n{v}\n\\]\n")
@@ -796,17 +1024,15 @@ impl Form {
                     false,
                 )
             }
-            Kind::Symbol => (format!("\\ensuremath{{{}}}", self.symbol), false),
-            Kind::Citation | Kind::Label | Kind::Reference => {
-                ensure!(valid_key(v), "请选择或输入有效的引用键");
-                let cmd = match self.kind {
-                    Kind::Citation => "cite",
-                    Kind::Label => "label",
-                    _ => "ref",
-                };
-                (format!("\\{cmd}{{{v}}}"), true)
+            PaperInput::Citation => {
+                let keys: Vec<_> = v.split(',').map(str::trim).collect();
+                ensure!(
+                    keys.iter().all(|k| valid_key(k)),
+                    "请输入引用键，多条文献用英文逗号分隔"
+                );
+                (format!("\\cite{{{}}}", keys.join(",")), true)
             }
-            Kind::Link => {
+            PaperInput::Link => {
                 ensure!(
                     (v.starts_with("https://")
                         || v.starts_with("http://")
@@ -836,7 +1062,7 @@ impl Form {
                 && std::mem::take(&mut self.first_frame);
             ui.set_width(440.);
             ui.heading(format!("插入{}", self.kind.title()));
-            let anchor = if matches!(self.kind, Kind::Citation | Kind::Label | Kind::Reference) {
+            let anchor = if matches!(self.kind, PaperInput::Citation) {
                 self.target.range.end
             } else {
                 self.target.range.start
@@ -848,19 +1074,17 @@ impl Form {
                 + 1;
             ui.small(format!(
                 "{}  ·  {}  ·  第 {} 行",
-                if self.target.paper && self.kind == Kind::Display && self.target.range.is_empty() {
+                if self.kind == PaperInput::Display && self.target.range.is_empty() {
                     "排版正文 · 段落之后"
-                } else if self.target.paper {
-                    "排版正文"
                 } else {
-                    "源码"
+                    "排版正文"
                 },
                 self.target.file.display(),
                 line
             ));
             ui.separator();
             match self.kind {
-                Kind::Math | Kind::Display => {
+                PaperInput::Math | PaperInput::Display => {
                     ui.label("LaTeX 公式");
                     let field = ui.add(
                         egui::TextEdit::multiline(&mut self.value)
@@ -872,29 +1096,7 @@ impl Form {
                         field.request_focus();
                     }
                 }
-                Kind::Symbol => {
-                    ui.horizontal_wrapped(|ui| {
-                        for (label, cmd) in [
-                            ("α", r"\alpha"),
-                            ("β", r"\beta"),
-                            ("γ", r"\gamma"),
-                            ("π", r"\pi"),
-                            ("Δ", r"\Delta"),
-                            ("μ", r"\mu"),
-                            ("∞", r"\infty"),
-                            ("≤", r"\leq"),
-                            ("≥", r"\geq"),
-                            ("≠", r"\neq"),
-                            ("×", r"\times"),
-                            ("±", r"\pm"),
-                            ("→", r"\to"),
-                            ("∑", r"\sum"),
-                        ] {
-                            ui.selectable_value(&mut self.symbol, cmd, label);
-                        }
-                    });
-                }
-                Kind::Citation | Kind::Reference => {
+                PaperInput::Citation => {
                     let field = ui.add(
                         egui::TextEdit::singleline(&mut self.value).hint_text("搜索或输入引用键"),
                     );
@@ -927,15 +1129,7 @@ impl Form {
                             }
                         });
                 }
-                Kind::Label => {
-                    ui.label("标签名");
-                    let field = ui
-                        .add(egui::TextEdit::singleline(&mut self.value).hint_text("sec:methods"));
-                    if focus {
-                        field.request_focus();
-                    }
-                }
-                Kind::Link => {
+                PaperInput::Link => {
                     ui.label("链接地址");
                     let field = ui.text_edit_singleline(&mut self.value);
                     if focus {
@@ -953,6 +1147,18 @@ impl Form {
                 submit |= ui.button("插入").clicked();
                 close = ui.button("取消").clicked();
             });
+            if matches!(self.kind, PaperInput::Citation | PaperInput::Link)
+                && !e.composing
+                && ui.input(|i| {
+                    i.key_pressed(egui::Key::Enter)
+                        && !i
+                            .events
+                            .iter()
+                            .any(|event| matches!(event, egui::Event::Ime(_)))
+                })
+            {
+                submit = true;
+            }
         });
         if submit {
             self.target.valid(e)?;
@@ -967,7 +1173,7 @@ impl Form {
                 e,
                 range,
                 &text,
-                (self.kind == Kind::Link).then_some("hyperref"),
+                (self.kind == PaperInput::Link).then_some("hyperref"),
             )?;
             return Ok((true, true));
         }
@@ -984,7 +1190,7 @@ fn image_file(p: &Path) -> bool {
 fn valid_key(v: &str) -> bool {
     !v.is_empty()
         && v.chars()
-            .all(|c| c.is_alphanumeric() || ":._-/+".contains(c))
+            .all(|c| c.is_alphanumeric() || ":._-/+@".contains(c))
 }
 fn package_position(source: &str, name: &str) -> Result<Option<usize>> {
     let mut depth = 0usize;

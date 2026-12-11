@@ -47,6 +47,8 @@ enum Command {
     Clone,
     Find,
     Insert(Kind),
+    Symbols,
+    InsertSymbol(&'static crate::symbols::Symbol),
     Image,
     TableMenu,
     InsertTable {
@@ -217,6 +219,8 @@ const FORMAT: &[Item] = &[
     LINE,
     Item("项目列表", Command::Format(Format::List), None),
     Item("编号列表", Command::Format(Format::Numbered), None),
+    Item("增加列表层级", Command::Format(Format::Nest), None),
+    Item("减少列表层级", Command::Format(Format::Unnest), None),
     LINE,
     Item("增加源码缩进", Command::Format(Format::Indent), None),
     Item("减少源码缩进", Command::Format(Format::Outdent), None),
@@ -238,7 +242,7 @@ const INSERT: &[Item] = &[
         Some((SHIFT, Key::M)),
     ),
     Item("独立公式…", Command::Insert(Kind::Display), None),
-    Item("数学符号…", Command::Insert(Kind::Symbol), None),
+    Item("数学符号", Command::Symbols, None),
     LINE,
     Item("超链接…", Command::Insert(Kind::Link), Some((CTRL, Key::K))),
     Item("标签…", Command::Insert(Kind::Label), None),
@@ -249,7 +253,7 @@ const INSERT: &[Item] = &[
         Some((SHIFT, Key::J)),
     ),
     LINE,
-    Item("图片…", Command::Image, None),
+    Item("图片", Command::Image, None),
     Item("表格", Command::TableMenu, None),
     LINE,
     Item(
@@ -378,15 +382,18 @@ pub struct App {
     pub nav: crate::navigator::Navigator,
     pub versions: crate::versions::Versions,
     pub blank_start: bool,
+    menu_open: bool,
     pub prefs: Preferences,
     recent: Vec<PathBuf>,
     file_menu_open: bool,
-    form: Option<insert::Form>,
+    form: Option<insert::PaperForm>,
+    pub(crate) paper_table: Option<insert::PaperTable>,
+    symbols: crate::symbols::Palette,
     settings: Option<Settings>,
     convert: Option<crate::convert::Convert>,
     info: Option<Info>,
     edit_key: Option<(egui::Id, Key)>,
-    proof_history: Option<(PathBuf, String)>,
+    pub(crate) proof_history: Option<(PathBuf, String)>,
     pdf_task: Option<std::sync::mpsc::Receiver<Result<String>>>,
     next: Option<Next>,
     gallery: bool,
@@ -408,10 +415,13 @@ impl App {
             nav: Default::default(),
             versions: Default::default(),
             blank_start: false,
+            menu_open: false,
             prefs: Preferences::load(),
             recent: crate::recent::load(),
             file_menu_open: false,
             form: None,
+            paper_table: None,
+            symbols: Default::default(),
             settings: None,
             convert: None,
             info: None,
@@ -451,6 +461,7 @@ impl App {
         self.nav = Default::default();
         self.versions = Default::default();
         self.form = None;
+        self.paper_table = None;
         self.settings = None;
         self.convert = None;
         self.info = None;
@@ -701,18 +712,9 @@ impl App {
                     && e.error.is_none()
             }
             Command::Format(Format::Indent | Format::Outdent)
-                if self.view == View::Proof || e.paper_cursor =>
+                if Target::on_paper(e, self.view, self.blank_start) =>
             {
                 false
-            }
-            Command::Format(_) => {
-                crate::project::is_tex(&e.file)
-                    && !e.conflict
-                    && !e.composing
-                    && (self.blank_start
-                        || e.block.is_some()
-                        || e.inline.is_some()
-                        || self.view != View::Proof && !e.paper_cursor)
             }
             Command::Forward => {
                 self.view != View::Proof
@@ -723,7 +725,15 @@ impl App {
                     && e.error.is_none()
                     && !e.conflict
             }
-            Command::Insert(_)
+            Command::Insert(kind)
+                if Target::on_paper(e, self.view, self.blank_start) && kind.paper().is_none() =>
+            {
+                false
+            }
+            Command::Format(_)
+            | Command::Insert(_)
+            | Command::Symbols
+            | Command::InsertSymbol(_)
             | Command::Image
             | Command::TableMenu
             | Command::InsertTable { .. }
@@ -731,10 +741,10 @@ impl App {
                 crate::project::is_tex(&e.file)
                     && !e.conflict
                     && !e.composing
-                    && (self.blank_start
+                    && (!Target::on_paper(e, self.view, self.blank_start)
+                        || self.blank_start
                         || e.block.is_some()
-                        || e.inline.is_some()
-                        || self.view != View::Proof && !e.paper_cursor)
+                        || e.inline.is_some())
             }
             Command::Text(key) => {
                 (self.view != View::Proof && !e.paper_cursor)
@@ -802,7 +812,11 @@ impl App {
                     self.request(Next::Import(zip), ctx)?;
                 }
             }
-            Command::Submenu(_) | Command::TableMenu | Command::Recent | Command::Separator => {
+            Command::Submenu(_)
+            | Command::Symbols
+            | Command::TableMenu
+            | Command::Recent
+            | Command::Separator => {
                 return Ok(());
             }
             Command::Gallery => self.gallery = true,
@@ -873,20 +887,29 @@ impl App {
                 self.settings = Some(Settings::new(&self.prefs, e)?);
             }
             Command::Insert(kind) => {
-                let e = self.editor.as_ref().unwrap();
-                let target = Target::capture(ctx, e, self.view, self.blank_start)?;
-                let refs = if kind == Kind::Citation {
-                    self.nav.citations(e)
-                } else {
-                    Vec::new()
-                };
-                self.form = Some(insert::Form::new(kind, target, e, refs)?);
-            }
-            Command::Image | Command::InsertTable { .. } => {
                 let e = self.editor.as_mut().unwrap();
                 let target = Target::capture(ctx, e, self.view, self.blank_start)?;
-                if let Command::InsertTable { rows, cols } = cmd {
-                    target.insert_table(ctx, e, rows, cols)?;
+                if target.paper {
+                    let input = kind.paper().context("请在源码中插入标签或交叉引用")?;
+                    let refs = if kind == Kind::Citation {
+                        self.nav.citations(e)
+                    } else {
+                        Vec::new()
+                    };
+                    self.form = Some(insert::PaperForm::new(input, target, e, refs)?);
+                } else {
+                    target.insert_source(ctx, e, kind)?;
+                    self.focus = true;
+                    self.proof_history = None;
+                }
+            }
+            Command::Image | Command::InsertTable { .. } | Command::InsertSymbol(_) => {
+                let e = self.editor.as_mut().unwrap();
+                let target = Target::capture(ctx, e, self.view, self.blank_start)?;
+                if let Command::InsertSymbol(symbol) = cmd {
+                    target.insert_symbol(ctx, e, symbol)?;
+                } else if let Command::InsertTable { rows, cols } = cmd {
+                    self.paper_table = target.insert_table(ctx, e, rows, cols)?;
                 } else if !target.insert_image(ctx, e)? {
                     ctx.memory_mut(|m| m.request_focus(insert::widget_id(e, self.blank_start)));
                     return Ok(());
@@ -1114,6 +1137,7 @@ impl App {
                 }
             }
             Command::View(view) => {
+                self.paper_table = None;
                 let e = self.editor.as_mut().unwrap();
                 let cursor = (view != View::Proof && (e.inline.is_some() || e.block.is_some()))
                     .then(|| Target::capture(ctx, e, self.view, self.blank_start).ok())
@@ -1296,6 +1320,16 @@ impl App {
             return;
         }
         for item in MENUS.iter().flat_map(|(_, items)| menu_commands(items)) {
+            if matches!(
+                item.1,
+                Command::Insert(_) | Command::Format(_) | Command::Review
+            ) && ctx.wants_keyboard_input()
+                && self.editor.as_ref().is_some_and(|e| {
+                    !ctx.memory(|m| m.has_focus(insert::widget_id(e, self.blank_start)))
+                })
+            {
+                continue;
+            }
             if let Some((mods, key)) = item.2
                 && ctx.input_mut(|i| i.events.iter().any(|v|matches!(v,egui::Event::Key{key:k,pressed:true,modifiers,..} if *k==key && modifiers.matches_exact(mods))) && i.consume_key(mods, key))
             {
@@ -1314,9 +1348,13 @@ impl App {
         self.record(r);
     }
     pub fn inserting(&self) -> bool {
-        self.form.is_some()
+        self.form.is_some() || self.menu_open
     }
-    fn menu_items(&self, ui: &mut egui::Ui, name: &str, items: &[Item]) -> Option<Command> {
+    fn menu_items(&mut self, ui: &mut egui::Ui, name: &str, items: &[Item]) -> Option<Command> {
+        let paper = self
+            .editor
+            .as_ref()
+            .is_some_and(|e| Target::on_paper(e, self.view, self.blank_start));
         let padded = matches!(name, "文件" | "格式" | "插入");
         if padded {
             ui.spacing_mut().button_padding = FILE_MENU_PADDING;
@@ -1324,22 +1362,49 @@ impl App {
         if name == "插入"
             && let Some(e) = &self.editor
         {
-            let target = if self.blank_start || e.block.is_some() || e.inline.is_some() {
-                "插入到排版正文"
-            } else if self.view == View::Proof || e.paper_cursor {
-                "请点选可编辑的排版正文"
-            } else {
+            let target = if !paper {
                 "插入到源码光标处"
+            } else if self.blank_start || e.block.is_some() || e.inline.is_some() {
+                "插入到排版正文"
+            } else {
+                "请点选可编辑的排版正文"
             };
             ui.small(target);
             ui.separator();
         }
         for item in items {
             match item.1 {
-                Command::Insert(Kind::Label | Kind::Reference)
-                    if self.view == View::Proof
-                        || self.editor.as_ref().is_some_and(|e| e.paper_cursor) =>
-                {
+                Command::Insert(kind) if paper && kind.paper().is_none() => {
+                    continue;
+                }
+                Command::Image if !paper && self.enabled(Command::Image) => {
+                    let action = ui
+                        .menu_button("图片", |ui| {
+                            if ui.button("填写图片路径").clicked() {
+                                Some(Command::Insert(Kind::FigurePath))
+                            } else if ui.button("选择图片文件…").clicked() {
+                                Some(Command::Image)
+                            } else {
+                                None
+                            }
+                        })
+                        .inner
+                        .flatten();
+                    if let Some(action) = action {
+                        ui.close_menu();
+                        return Some(action);
+                    }
+                    continue;
+                }
+                Command::Symbols if self.enabled(item.1) => {
+                    if let Some(symbol) = ui
+                        .menu_button(item.0, |ui| self.symbols.show(ui))
+                        .inner
+                        .flatten()
+                    {
+                        ui.close_menu();
+                        return Some(Command::InsertSymbol(symbol));
+                    }
                     continue;
                 }
                 Command::TableMenu if self.enabled(item.1) => {
@@ -1414,6 +1479,8 @@ impl App {
                 ui.separator();
             }
             let label = match item.1 {
+                Command::Insert(_) if !paper => item.0.trim_end_matches('…'),
+                Command::Image if paper => "图片…",
                 Command::SaveAs
                     if self
                         .editor
@@ -1494,6 +1561,7 @@ impl App {
     }
     pub fn header(&mut self, ctx: &Gui) {
         let mut cmd = None;
+        self.menu_open = false;
         egui::TopBottomPanel::top("menu")
             .exact_height(42.)
             .frame(
@@ -1555,6 +1623,7 @@ impl App {
                                     }
                                 });
                         });
+                        self.menu_open |= menu.inner.is_some();
                         if name == "文件" {
                             self.file_menu_open = menu.inner.is_some();
                         }
@@ -1589,6 +1658,11 @@ impl App {
                             self.blank_start = false;
                             self.proof_history =
                                 e.paper_cursor.then(|| (e.file.clone(), e.draft.clone()));
+                        }
+                        if !inserted {
+                            ctx.memory_mut(|m| {
+                                m.request_focus(insert::widget_id(e, self.blank_start))
+                            });
                         }
                         self.focus = !e.paper_cursor;
                     }

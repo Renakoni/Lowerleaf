@@ -363,7 +363,9 @@ pub fn pane(
                         format,
                         e.inline.is_none() && e.block.is_none() && !e.conflict,
                     );
-                    if let Some(range) = jump {
+                    if let Some(range) = jump
+                        && !out.response.changed()
+                    {
                         crate::ui::place_cursor(
                             &mut out,
                             &text,

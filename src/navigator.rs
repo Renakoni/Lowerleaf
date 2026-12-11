@@ -408,10 +408,37 @@ impl Navigator {
     }
     pub fn citations(&mut self, e: &Editor) -> Vec<(String, String)> {
         self.update(e);
-        self.refs
+        let mut entries: BTreeMap<_, _> = self
+            .refs
             .iter()
             .map(|r| (r.key.clone(), format!("{} · {}", r.title, r.file.display())))
-            .collect()
+            .collect();
+        if let Some(inputs) = &e.inputs {
+            for (file, text) in &inputs.texts {
+                if !project::is_tex(file) {
+                    continue;
+                }
+                let text = if file == &e.file { &e.draft } else { text };
+                let mut bibliography = false;
+                for line in text.lines().map(str::trim_start) {
+                    if line.starts_with(r"\begin{thebibliography}") {
+                        bibliography = true;
+                    }
+                    if line.starts_with(r"\end{thebibliography}") {
+                        bibliography = false;
+                    }
+                    if bibliography && let Some(args) = line.strip_prefix(r"\bibitem") {
+                        let args = tex_group(args, true).map_or(args, |(_, tail)| tail);
+                        if let Some((key, description)) = tex_group(args, false) {
+                            entries.entry(key.to_owned()).or_insert_with(|| {
+                                format!("{} · {}", description.trim(), file.display())
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        entries.into_iter().collect()
     }
 
     fn update(&mut self, e: &Editor) {
