@@ -55,6 +55,7 @@ pub(super) enum Command {
     Guide,
     FindFile,
     Text(Key),
+    FinishEditing,
     Forward,
     Save,
     SaveAs,
@@ -219,6 +220,7 @@ const EDIT: &[Item] = &[
     Item("复制", Command::Text(Key::C), None),
     Item("粘贴", Command::Text(Key::V), None),
     Item("全选", Command::Text(Key::A), None),
+    Item("完成排版页编辑", Command::FinishEditing, None),
     Item("在当前文件中查找", Command::FindFile, Some((CTRL, Key::F))),
     Item("在工程中查找", Command::Find, Some((SHIFT, Key::F))),
 ];
@@ -300,7 +302,7 @@ fn table_size_menu(ui: &mut egui::Ui) -> Option<Command> {
                 )
             });
             if response.clicked() {
-                ui.close_menu();
+                ui.close_kind(egui::UiKind::Menu);
                 return Some(Command::InsertTable {
                     rows: row,
                     cols: col,
@@ -396,7 +398,7 @@ impl App {
                         .inner
                         .flatten();
                     if let Some(action) = action {
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                         return Some(action);
                     }
                     continue;
@@ -407,14 +409,14 @@ impl App {
                         .inner
                         .flatten()
                     {
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                         return Some(Command::InsertSymbol(symbol));
                     }
                     continue;
                 }
                 Command::TableMenu if self.enabled(item.1) => {
                     if let Some(size) = ui.menu_button(item.0, table_size_menu).inner.flatten() {
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                         return Some(size);
                     }
                     continue;
@@ -429,7 +431,7 @@ impl App {
                         self.menu_items(ui, name, children)
                     });
                     if let Some(cmd) = menu.inner.flatten() {
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                         return Some(cmd);
                     }
                     continue;
@@ -458,19 +460,19 @@ impl App {
                                 .on_hover_text(crate::project::display_path(path))
                                 .clicked()
                             {
-                                ui.close_menu();
+                                ui.close_kind(egui::UiKind::Menu);
                                 return Some(Command::OpenRecent(i));
                             }
                         }
                         ui.separator();
                         if ui.button("清空最近打开记录").clicked() {
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                             return Some(Command::ClearRecent);
                         }
                         None
                     });
                     if let Some(cmd) = menu.inner.flatten() {
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                         return Some(cmd);
                     }
                     continue;
@@ -558,7 +560,7 @@ impl App {
                 _ => response,
             };
             if response.clicked() {
-                ui.close_menu();
+                ui.close_kind(egui::UiKind::Menu);
                 return Some(item.1);
             }
         }
@@ -581,7 +583,7 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().interact_size.y = 20.;
-                egui::menu::bar(ui, |ui| {
+                egui::MenuBar::new().ui(ui, |ui| {
                     ui.spacing_mut().button_padding = egui::vec2(5., 1.);
                     ui.spacing_mut().item_spacing.x = 1.;
                     let enabled = self.editor.is_some();

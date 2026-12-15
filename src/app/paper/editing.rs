@@ -12,7 +12,28 @@ use crate::{
     typeset::mapping::Page,
 };
 use anyhow::Result;
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, pos2, vec2};
+use eframe::egui::{self, Color32, Pos2, Rect, pos2, vec2};
+
+pub(super) fn block_input(
+    ui: &mut egui::Ui,
+    e: &mut Editor,
+    pos: Pos2,
+    width: f32,
+    range: std::ops::Range<usize>,
+    field: writing::BlockField,
+) -> egui::InnerResponse<usize> {
+    let bounds = Rect::from_min_size(pos - vec2(3., 2.), vec2(width + 6., 20.));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
+        egui::Frame::new()
+            .fill(Color32::WHITE)
+            .inner_margin(3)
+            .show(ui, |ui| {
+                ui.set_width(width.max(60.));
+                writing::edit_block(ui, e, range, field)
+            })
+            .inner
+    })
+}
 
 fn show_block(
     ui: &mut egui::Ui,
@@ -29,7 +50,6 @@ fn show_block(
     let scale = sheet.scale;
     let rect = sheet.paper_at(rect, b.anchor[1]);
     let pos = rect.min + vec2(b.anchor[0], b.anchor[1]) * scale;
-    let width = (rect.right() - pos.x - rect.width() * 0.11).max(80.);
     ui.painter().rect_filled(
         Rect::from_min_max(
             pos2(rect.left(), pos.y - 3.),
@@ -43,28 +63,22 @@ fn show_block(
         Color32::WHITE,
     );
     let tail = ui.painter().add(egui::Shape::Noop);
-    let bounds = Rect::from_min_size(pos - vec2(3., 2.), vec2(width, 20.));
     let opening = b.caret.take();
     let id = block_id(e, b.range.start);
-    let panel = ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
-        egui::Frame::new()
-            .fill(Color32::WHITE)
-            .inner_margin(3)
-            .show(ui, |ui| {
-                ui.set_width((width - 6.).max(60.));
-                let field = writing::BlockField {
-                    id,
-                    focus: opening.is_some() || format.is_some(),
-                    format,
-                    font: Some(FontId::new(
-                        (b.font_size * scale).max(5.),
-                        egui::FontFamily::Name("paper".into()),
-                    )),
-                    caret: opening,
-                };
-                b.range.end = writing::edit_block(ui, e, b.range.clone(), field);
-            });
-    });
+    let field = writing::BlockField {
+        id,
+        focus: opening.is_some() || format.is_some(),
+        format,
+        font_size: b.font_size * scale,
+        caret: opening,
+    };
+    let width = if b.whole_body {
+        rect.width() - 2. * b.anchor[0] * scale
+    } else {
+        (rect.right() - pos.x - rect.width() * 0.11).max(80.) - 6.
+    };
+    let panel = block_input(ui, e, pos, width, b.range.clone(), field);
+    b.range.end = panel.inner;
     // Move the untouched part of the proof below the live field.
     // Reuse its original pixels until TeX supplies the next page.
     let old_bottom = (rect.top() + b.anchor[2] * scale + 1.).min(rect.bottom());
@@ -143,22 +157,10 @@ pub(super) fn edit_page(
             .map(|(i, r)| (i, (pos.x - r.left()) / r.width().max(0.1)))
     };
     if e.inline.is_none() {
-        if let Some((old, new, ink)) = &e.live_image {
-            let bounds = |b: &[f32; 4]| {
-                Rect::from_min_max(
-                    rect.min + vec2(b[0], b[1]) * scale,
-                    rect.min + vec2(b[2], b[3]) * scale,
-                )
-            };
-            ui.painter().rect_filled(bounds(old), 0., Color32::WHITE);
-            ui.painter().image(
-                ink.id(),
-                bounds(new),
-                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                Color32::WHITE,
-            );
-        } else if sheet.extra() == 0.
+        if e.live_image.is_none()
+            && sheet.extra() == 0.
             && let Some((words, t)) = &e.echo
+            && !e.wait_for_paragraph(ui.ctx())
             && page.words.get(words.clone()).is_some()
         {
             let line = PaperLine::new(
@@ -211,6 +213,7 @@ pub(super) fn edit_page(
         {
             e.block = Some(crate::editor::PaperBlock {
                 range,
+                whole_body: false,
                 anchor: [
                     page.size[0] * 0.13,
                     page.size[1] * 0.10,

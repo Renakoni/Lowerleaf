@@ -14,6 +14,7 @@ fn until(editor: &mut Editor, ctx: &Gui, mut done: impl FnMut(&Editor) -> bool) 
     let previous_error = editor.error.clone();
     loop {
         editor.tick(ctx);
+        editor.present_preview(ctx);
         if done(editor) {
             return Ok(());
         }
@@ -489,13 +490,13 @@ fn resident_case(pages: usize, pt: usize, margin: &str) -> Result<()> {
     let iou = preview_agreement(
         &initial.pdf,
         &oracle.path().join("main.pdf"),
-        page,
+        (page, initial.pages[page - 1].size),
         old,
         bounds,
         &ink,
         None,
     )?;
-    println!("RESIDENT_MASK pages={pages} pt={pt} margin_bp={margin} 180dpi iou={iou:.3}");
+    println!("RESIDENT_MASK pages={pages} pt={pt} margin_bp={margin} proof-grid iou={iou:.3}");
     ensure!(iou >= 0.85, "preview ink has drifted from the native page");
     if pt == 12 {
         let following_y = |e: &Editor| -> Result<f32> {
@@ -512,15 +513,38 @@ fn resident_case(pages: usize, pt: usize, margin: &str) -> Result<()> {
             "A short paragraph {}.\n\n",
             "with a measured result ".repeat(12)
         );
+        // Growing a paragraph must not paint a partial reflow. Undo may
+        // restore a prior edition, but only if its complete page matches.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let reference = editor.edition.as_ref().unwrap().raster(0, &stop)?;
         for (text, grows) in [(long, true), (short, false)] {
+            let mut shown = editor.edition.as_ref().unwrap().raster(0, &stop)?;
+            let _ = ctx.tex_manager().write().take_delta();
             editor.draft = text;
             editor.edited(true);
-            let mut painted = false;
+            let mut writes = 0;
+            let mut wrong = false;
             until(&mut editor, &ctx, |e| {
-                painted |= e.live_image.is_some();
+                if let Some((_, _, patch)) = &e.live_image {
+                    for (id, update) in ctx.tex_manager().write().take_delta().set {
+                        if id != patch.id() {
+                            continue;
+                        }
+                        writes += 1;
+                        let eframe::egui::ImageData::Color(img) = update.image;
+                        let [x, y] = update.pos.unwrap_or([0, 0]);
+                        for (i, row) in img.pixels.chunks(img.width()).enumerate() {
+                            let at = (y + i) * shown.width() + x;
+                            shown.pixels[at..at + row.len()].copy_from_slice(row);
+                        }
+                        wrong |= shown.size != reference.size || shown.pixels != reference.pixels;
+                    }
+                    wrong |= grows || writes == 0;
+                }
                 ready(e)
             })?;
-            ensure!(!painted, "partial page shown across a line-count change");
+            println!("REFLOW grows={grows} page_updates={writes} mismatch={wrong}");
+            ensure!(!wrong, "partial page shown across a line-count change");
             let next_y = following_y(&editor)?;
             ensure!(
                 if grows { next_y > y + 10. } else { next_y == y },
@@ -546,7 +570,7 @@ fn resident_case(pages: usize, pt: usize, margin: &str) -> Result<()> {
 fn preview_agreement(
     before: &Path,
     after: &Path,
-    page: usize,
+    (page, [pw, ph]): (usize, [f32; 2]),
     old: [f32; 4],
     new: [f32; 4],
     ink: &eframe::egui::ColorImage,
@@ -555,7 +579,16 @@ fn preview_agreement(
     let raster = |pdf: &Path| -> Result<image::RgbImage> {
         let n = page.to_string();
         let out = command("pdftoppm")
-            .args(["-singlefile", "-png", "-f", &n, "-l", &n, "-r", "180"])
+            .args([
+                "-singlefile",
+                "-png",
+                "-f",
+                &n,
+                "-l",
+                &n,
+                "-scale-to",
+                "1700",
+            ])
             .arg(pdf)
             .output()?;
         ensure!(out.status.success(), "failed to rasterize comparison page");
@@ -568,9 +601,18 @@ fn preview_agreement(
         "page size changed"
     );
     let width = native.width() as usize;
+    let x = native.width() as f32 / pw;
+    let y = native.height() as f32 / ph;
+    let pixels = |[l, t, r, b]: [f32; 4]| [l * x, t * y, r * x, b * y];
+    let [l, t, r, b] = pixels(new);
+    ensure!(
+        (r - l - ink.width() as f32).abs() < 0.01 && (b - t - ink.height() as f32).abs() < 0.01,
+        "local texture does not match the native pixel grid"
+    );
     // Extractors report font metrics. Actual ascenders (e.g. TeX Gyre Pagella)
     // can extend past those bounds. Stop at native white scanlines in this column.
     let [xmin, ymin, xmax, ymax] = target
+        .map(pixels)
         .map(|r| {
             [
                 r[0].floor() as usize,
@@ -611,8 +653,8 @@ fn preview_agreement(
         bottom += 1;
     }
 
-    let old = old.map(|bp| (bp * 2.5 - 0.5).ceil() as i32);
-    let [left, upper, _, _] = new.map(|bp| (bp * 2.5).round() as i32);
+    let old = pixels(old).map(|v| (v - 0.5).ceil() as i32);
+    let [left, upper, _, _] = pixels(new).map(|v| v.round() as i32);
     let (mut intersection, mut union) = (0usize, 0usize);
     let (mut delta, mut correct_delta) = (0usize, 0usize);
     for (x, y, reference) in native.enumerate_pixels() {
@@ -688,17 +730,10 @@ fn texture_pixels(editor: &Editor, ctx: &Gui) -> Result<PreviewPixels> {
         .as_ref()
         .context("missing final preview")?;
     let (old, bounds) = (*old, *bounds);
-    let frame = ctx
-        .tex_manager()
-        .write()
-        .take_delta()
-        .set
-        .into_iter()
-        .find_map(|(id, delta)| (id == texture.id()).then_some(delta.image))
-        .context("missing preview texture pixels")?;
-    let eframe::egui::ImageData::Color(ink) = frame else {
-        anyhow::bail!("expected RGBA preview")
-    };
+    let delta = ctx.tex_manager().write().take_delta();
+    let ink = texture
+        .uploaded(&delta)
+        .context("missing preview update on the page texture")?;
     Ok((old, bounds, ink))
 }
 
@@ -777,13 +812,14 @@ fn paragraph_in_context() -> Result<()> {
             false,
         ),
         (
+            // The copies have different source files. Only the first belongs to intro.tex.
             "duplicate",
             "",
             "TARGET\n\nAmber measurements agree with the recorded sample.",
             ordinary,
             "recorded",
             "updated",
-            false,
+            true,
         ),
         (
             "off-page",
@@ -927,7 +963,7 @@ fn paragraph_in_context() -> Result<()> {
             iou = Some(preview_agreement(
                 &before.pdf,
                 &reference,
-                page,
+                (page, before.pages[page - 1].size),
                 old,
                 new,
                 &ink,
@@ -938,6 +974,7 @@ fn paragraph_in_context() -> Result<()> {
         if wants_frame != timing.is_some()
             || iou.is_some_and(|v| v < 0.85)
             || (!wants_frame && echo && name != "cross-page")
+            || (name == "duplicate" && echo)
         {
             failures.push(name);
         }
@@ -982,7 +1019,7 @@ fn native_band(before: &Path, after: &Path, page: usize, source: &str) -> Result
             }
             active = true;
             for (i, a) in ["xMin", "yMin", "xMax", "yMax"].iter().enumerate() {
-                let v = w.attribute(*a).context("missing bbox")?.parse::<f32>()? * 2.5;
+                let v = w.attribute(*a).context("missing bbox")?.parse::<f32>()?;
                 rect[i] = if i < 2 {
                     rect[i].min(v)
                 } else {

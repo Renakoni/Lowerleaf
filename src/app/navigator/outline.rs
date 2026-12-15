@@ -66,11 +66,13 @@ impl Outline {
             child.set_clip_rect(rect.intersect(ui.clip_rect()));
             child
         };
-        if self.entries.is_empty() {
-            return Ok((pane(ui, area, "file-pane"), None));
-        }
         let max_body = (area.height() - HEADER - GRIP - 40.).max(0.);
-        let height = prefs.outline_height.clamp(60_f32.min(max_body), max_body);
+        let height = if prefs.outline_height > 0. {
+            prefs.outline_height
+        } else {
+            (area.height() - HEADER - GRIP) / 2.
+        }
+        .clamp(60_f32.min(max_body), max_body);
         let id = ui.make_persistent_id("outline-pane");
         let resizing = ui.ctx().is_being_dragged(id.with("grip"));
         let open = ui.ctx().animate_bool_with_time_and_easing(

@@ -32,6 +32,7 @@ impl App {
         match cmd {
             Command::Reveal => e.untitled.is_none(),
             Command::QuickOpen => e.inputs.is_some() && !e.composing,
+            Command::FinishEditing => e.block.is_some() && !e.composing,
             Command::PageImage => {
                 e.raster_ready
                     && e.texture.is_some()
@@ -124,6 +125,7 @@ impl App {
             }
             Command::ClearRecent => self.recent = crate::app::recent::update(None)?,
             Command::QuickOpen => self.nav.quick_open(),
+            Command::FinishEditing => self.editor.as_mut().unwrap().block = None,
             Command::Reveal => {
                 let e = self.editor.as_ref().unwrap();
                 crate::project::reveal(&e.root.join(&e.file))?;
@@ -131,6 +133,7 @@ impl App {
             Command::Properties => {
                 let e = self.editor.as_ref().unwrap();
                 self.info = Some(Info::Properties(crate::app::settings::engine_name(
+                    e,
                     &e.current_text(&e.main)?,
                 )));
             }
@@ -263,25 +266,7 @@ impl App {
             }
             Command::Count => {
                 let doc = self.editor.as_ref().unwrap().edition.as_ref().unwrap();
-                let mut han = 0;
-                let mut words = 0;
-                for w in doc.pages.iter().flat_map(|p| &p.words) {
-                    let mut word = false;
-                    for c in w.text.chars() {
-                        if matches!(c,'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}'|'\u{20000}'..='\u{323af}')
-                        {
-                            han += 1;
-                            word = false;
-                        } else if c.is_alphanumeric() {
-                            if !word {
-                                words += 1;
-                            }
-                            word = true;
-                        } else if c != '\'' && c != '-' {
-                            word = false;
-                        }
-                    }
-                }
+                let (words, han) = doc.word_counts();
                 self.info = Some(Info::Count(doc.pages.len(), words, han));
             }
             Command::Shortcuts => self.info = Some(Info::Shortcuts),
@@ -348,6 +333,7 @@ impl App {
                 );
                 let (page, bounds) = doc.forward(&e.file, line)?;
                 e.reveal_page(page, Some(bounds))?;
+                self.tools.open = false;
                 self.view = View::Split;
             }
             Command::Open => {

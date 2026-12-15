@@ -1,5 +1,6 @@
 mod export;
 mod paper;
+mod patches;
 mod preview;
 
 use crate::{
@@ -23,6 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+type ParagraphImage = ([f32; 4], [f32; 4], preview::Patch);
+
 pub struct Editor {
     pub reviewing: bool,
     pub revisions: Revisions,
@@ -35,6 +38,7 @@ pub struct Editor {
     pub base: String,
     pub draft: String,
     pub conflict: bool,
+    clean_revision: Option<u64>,
     pub inputs: Option<Arc<Inputs>>,
     pub edition: Option<Arc<Edition>>,
     pub page: usize,
@@ -42,6 +46,7 @@ pub struct Editor {
     pub scroll_to_page: bool,
     pub texture: Option<TextureHandle>,
     pub first_page: Option<TextureHandle>,
+    pub first_page_size: egui::Vec2,
     proof: Option<Arc<egui::ColorImage>>,
     pub inline: Option<Inline>,
     pub block: Option<PaperBlock>,
@@ -50,10 +55,13 @@ pub struct Editor {
     pub highlight: Option<(usize, [f32; 4], Instant)>,
     next_caret: Option<NextCaret>,
     pub pending: bool,
+    pub eps_progress: Option<(usize, usize)>,
     pub error: Option<String>,
+    pub compile_log: crate::typeset::log::CompileLog,
     pub status: String,
     pub echo: Option<(Range<usize>, String)>,
-    pub live_image: Option<([f32; 4], [f32; 4], TextureHandle)>,
+    pub live_image: Option<ParagraphImage>,
+    prior_image: Option<ParagraphImage>,
     live: Option<live::Live>,
     live_attempted: bool,
     live_texts: std::collections::BTreeMap<PathBuf, String>,
@@ -127,6 +135,7 @@ impl Editor {
             base: base.clone(),
             draft: base,
             conflict: false,
+            clean_revision: None,
             inputs: None,
             edition: None,
             page: 0,
@@ -134,6 +143,7 @@ impl Editor {
             scroll_to_page: true,
             texture: None,
             first_page: None,
+            first_page_size: egui::Vec2::ZERO,
             proof: None,
             inline: None,
             block: None,
@@ -142,10 +152,13 @@ impl Editor {
             highlight: None,
             next_caret: None,
             pending: true,
+            eps_progress: None,
             error: None,
+            compile_log: Default::default(),
             status: String::new(),
             echo: None,
             live_image: None,
+            prior_image: None,
             live: None,
             live_attempted: false,
             live_texts: Default::default(),
@@ -180,6 +193,10 @@ impl Editor {
         self.base != self.draft
     }
     pub fn edited(&mut self, preview_visible: bool) {
+        if !self.pending {
+            self.clean_revision = self.error.is_none().then(|| self.worker.revision());
+        }
+        self.cancel_picture();
         self.first_page = None;
         self.worker.editing();
         self.next_caret = None;
@@ -191,6 +208,25 @@ impl Editor {
             self.send_live(&self.file.clone(), &self.draft.clone());
         } else {
             self.clear_preview();
+        }
+        // Returning to the last disk text before autosave needs no new
+        // request. A save, refresh or observed file change cancels this.
+        if !self.dirty()
+            && self.clean_revision == Some(self.worker.revision())
+            && !self.reviewing
+            && !self.conflict
+            && self.error.is_none()
+            && self.block.is_none()
+            && self.deferred.is_none()
+            && self.rendering.is_none()
+            && let (Some(inputs), Some(doc)) = (&self.inputs, &self.edition)
+            && Arc::ptr_eq(inputs, &doc.inputs)
+            && inputs.texts.get(&self.file) == Some(&self.draft)
+        {
+            self.changed = None;
+            self.pending = false;
+            self.clear_preview();
+            self.status = "排版已更新".into();
         }
     }
 
@@ -255,6 +291,7 @@ impl Editor {
             self.rendering = None;
             self.inputs = None;
             self.edition = None;
+            self.renderer.clear();
             self.texture = None;
             self.proof = None;
             self.raster_gen += 1;
@@ -309,6 +346,7 @@ impl Editor {
             return Err(err);
         }
         self.base = self.draft.clone();
+        self.submit_saved_preview();
         self.worker.saved();
         self.changed = None;
         self.conflict = false;
@@ -357,6 +395,7 @@ impl Editor {
     }
 
     pub fn tick(&mut self, ctx: &Gui) {
+        let composing = self.composing;
         ctx.input(|i| {
             for event in &i.events {
                 match event {
@@ -369,13 +408,13 @@ impl Editor {
                 }
             }
         });
-        self.sync_disk();
+        self.sync_disk(composing || self.composing);
         self.poll_compiler(ctx);
         self.poll_pages(ctx);
         self.poll_live(ctx);
     }
 
-    fn sync_disk(&mut self) {
+    fn sync_disk(&mut self, composing: bool) {
         if self.disk_check.elapsed() >= Duration::from_millis(350) {
             self.disk_check = Instant::now();
             if self.reviewing
@@ -392,7 +431,7 @@ impl Editor {
                 }
                 && text != self.base
             {
-                if self.dirty() || self.inline.is_some() || self.block.is_some() {
+                if composing || self.dirty() || self.inline.is_some() || self.block.is_some() {
                     self.conflict = true;
                     self.changed = None;
                 } else {
@@ -417,6 +456,17 @@ impl Editor {
         }
     }
 
+    pub fn prepare_eps(&mut self, file: PathBuf) {
+        self.prepare_figures(vec![file]);
+    }
+    pub fn prepare_figures(&mut self, files: Vec<PathBuf>) {
+        if let Some(inputs) = self.inputs.clone() {
+            self.pending = true;
+            self.error = None;
+            self.status = "正在转换 EPS 插图".into();
+            self.worker.prepare_eps(files, inputs);
+        }
+    }
     pub fn refresh(&mut self) -> Result<()> {
         self.apply()?;
         self.save()?;

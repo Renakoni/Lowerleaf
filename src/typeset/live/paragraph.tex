@@ -1,0 +1,200 @@
+% Only a fixed preamble, numbers and validated paragraphs enter this worker.
+\nofiles
+\pagestyle{empty}
+\newbox\LLbox
+\newcount\LLlines
+\newcount\LLid
+\makeatletter
+\ifdefined\XeTeXversion
+  % A second special drains XeTeX's DVI and OS buffers past the end marker.
+  \def\LLpad{0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-}
+  \loop\edef\LLpad{\LLpad\LLpad}\advance\LLid by 1\relax\ifnum\LLid<7\repeat
+  \def\LLend{\special{LLEND\the\LLid}\special{\LLpad}}
+\else
+  \ifdefined\directlua
+    \def\LLorigin{\pdfvariable horigin}
+    \pdfvariable compresslevel=0
+    \pdfvariable objcompresslevel=0
+    \def\LLend{\pdfextension literal direct{\@percentchar LLEND\the\LLid}}
+  \else
+    \let\LLorigin\pdfhorigin
+    \pdfcompresslevel=0
+    \pdfobjcompresslevel=0
+    \def\LLend{\pdfliteral direct{\@percentchar LLEND\the\LLid}}
+  \fi
+\fi
+\def\LLcount{\par\global\advance\LLlines by\prevgraf\relax}
+\def\LLnext{\LLcount\leavevmode}
+\def\LLset#1 #2 #3 #4 #5 #6 #7\LLstop{%
+  % #6 is the absolute column in sp, or -1 for a native default.
+  \global\hoffset=0sp\relax
+  \ifnum#6<0\relax\else
+    \global\hoffset=\dimexpr#6sp-\LLorigin\relax
+  \fi
+  \ifnum#2>0\relax
+    \hsize=#2sp\relax
+    % CTeX computes punctuation and inter-character stretch from linewidth.
+    % Preserve the original explicit indentation after refreshing its glue.
+    \ifdefined\CTEXsetfont\linewidth=\hsize\CTEXsetfont\fi
+    \parindent=#3sp\relax
+  \fi
+  % Surface even slight overflow. The surrounding document may prefer a new line.
+  \hfuzz=0pt\relax
+  % Mark overflowing rows only inside this worker. PDF rounds dimensions
+  % to decimal bp, so use a narrow but representable vertical stroke.
+  \ifnum#1>2\relax
+    \ifdefined\XeTeXversion\overfullrule=1sp\else\overfullrule=.02bp\fi
+  \fi
+  \ifnum#1=1\relax
+    \hbox to\hsize{\hfil#7\unskip\hfil}\global\LLlines=1\relax
+  \else
+    \ifnum#1=0\relax\leavevmode\fi
+    % Preserve the natural edges of a boxed paragraph.
+    \ifnum#1=4\relax\leavevmode\fi
+    \ifnum#1=3\relax
+      % Let the page builder choose baselineskip or lineskip as usual.
+      \ifnum#4<0\relax
+        \prevdepth=\dimexpr\baselineskip-\topskip\relax
+      \else
+        \prevdepth=#4sp\relax
+      \fi
+      \leavevmode
+    \fi
+    \global\LLlines=0\relax#7\LLcount
+    \ifnum#5>0\relax
+      \setbox0=\hbox{}\ht0=#5sp\relax\box0
+    \fi
+  \fi}
+% The upright number also adds the italic correction of the preceding name.
+\def\LLHeading#1 #2\relax{#1 \textup{#2}}
+\def\LLDefinition#1#2{\leavevmode{\normalfont\bfseries\LLHeading#1\relax\if\relax\detokenize{#2}\relax\else\space{\mdseries\upshape(#2)}\fi.\hskip 5pt plus 1pt minus 1pt\relax}\ignorespaces}
+\def\LLPlain#1#2{\itshape\LLDefinition{#1}{#2}}
+\def\LLprefix#1{\if\relax\detokenize{#1}\relax\else\hbox{#1\quad}\fi}
+\def\LLSection#1{\normalfont\Large\bfseries\LLprefix{#1}}
+\def\LLSubsection#1{\normalfont\large\bfseries\LLprefix{#1}}
+\def\LLMinor#1{\normalfont\normalsize\bfseries\LLprefix{#1}}
+\def\LLNumber#1{#1\null}
+\def\LLCitation#1{\leavevmode[{\hbox{#1}}]}
+% Inspect a copy of the finished vertical list. Preserve the actual shipout.
+\newbox\LLscratch
+\newbox\LLrow
+% Expand list accessors before \write changes TeX's current mode.
+\def\LLemit#1{\edef\LLvalue{#1}\typeout{LLV \LLvalue}}
+\def\LLnodes{%
+  \let\LLvnext\LLnodes
+  \ifnum\lastnodetype=1\relax
+    \setbox\LLrow=\lastbox
+    \typeout{LLV B \number\ht\LLrow,\number\dp\LLrow}%
+  \else\ifnum\lastnodetype=11\relax
+    \LLemit{G \number\dimexpr\lastskip\relax,\the\lastskip}\unskip
+  \else\ifnum\lastnodetype=12\relax
+    \LLemit{K \number\lastkern}\unkern
+  \else\ifnum\lastnodetype=13\relax
+    \LLemit{P \number\lastpenalty}\unpenalty
+  \else
+    \ifnum\lastnodetype=-1\relax\typeout{LLV END}%
+    \else\LLemit{UNKNOWN \number\lastnodetype}\fi
+    \let\LLvnext\relax
+  \fi\fi\fi\fi
+  \LLvnext}
+\def\LLinspect{\setbox\LLscratch=\vbox{\unvcopy\LLbox\LLnodes}}
+\newif\ifLLwatch
+\def\LLobserve{\global\LLwatchtrue}
+\def\LLFoot#1{\footnotemark[#1]}
+\def\LLSquare#1{\leavevmode[#1]}
+\def\LLloop{%
+  \typeout{LLREADY}%
+  \read-1 to\LLtext
+  \advance\LLid by 1\relax
+  \setbox\LLbox=\vbox{\expandafter\LLset\LLtext\LLstop}%
+  \typeout{LLBOX \the\LLid,\the\LLlines,\number\ht\LLbox,\number\dp\LLbox}%
+  \ifLLwatch\LLinspect\global\LLwatchfalse\fi
+  \shipout\vbox{\box\LLbox\LLend}%
+  \LLloop}
+\begin{document}
+\ifdefined\XeTeXversion
+  \def\LLnumber#1{-1,0}
+\else
+  \ifdefined\directlua
+    \def\LLnumber#1{\number\fontid#1,0}
+  \else
+    \def\LLnumber#1{\number\pdffontname#1,\number\dimexpr\pdffontsize#1\relax}
+  \fi
+\fi
+\def\LLfont#1{%
+  \typeout{LLTFM \LLnumber{#1},\fontname#1}%
+  \LLid=0
+  \loop
+    \typeout{LLW \the\LLid,\number\fontcharwd#1\LLid}%
+    \advance\LLid by 1\relax
+  \ifnum\LLid<128\repeat}
+\ifdefined\LLphysical
+  % pdfTeX cannot query the PDF number of a virtual font. Register the
+  % real face at both sizes while TeX keeps the original kerning and VF.
+  \ifdefined\XeTeXversion
+    \def\LLnumber#1{-1,\number\dimexpr\f@size pt\relax}
+    \def\LLregister{\LLfont{\font}}
+  \else
+    \ifdefined\directlua
+      \def\LLnumber#1{\number\fontid#1,\number\dimexpr\f@size pt\relax}
+    \fi
+    \def\LLregister{\font\LLraw=\LLphysical\space at \f@size pt\relax\LLfont{\LLraw}}
+  \fi
+  \ifdefined\LLCaptionFont\else\let\LLCaptionFont\relax\fi
+  {\LLregister}{\LLCaptionFont\LLregister}
+\else
+\setbox\LLbox=\hbox{M \textsc{Caps} \textbf{B} \textit{I} $m c^2$}%
+\@ifpackageloaded{unicode-math}{}{%
+  \setbox\LLbox=\hbox{$\mathbf{x\xdef\LLbf{\the\fam}}$}%
+  \LLfont{\textfont\LLbf}%
+  \ifdefined\symAMSb\LLfont{\textfont\symAMSb}\fi
+  % fontspec may take the math digits from a separate OT1 family.
+  \ifdefined\symlegacymaths
+    \LLfont{\textfont\symlegacymaths}\LLfont{\scriptfont\symlegacymaths}\LLfont{\scriptscriptfont\symlegacymaths}%
+  \fi
+  \LLfont{\textfont0}\LLfont{\scriptfont0}\LLfont{\scriptscriptfont0}%
+  \LLfont{\textfont1}\LLfont{\scriptfont1}\LLfont{\scriptscriptfont1}%
+  \LLfont{\textfont2}\LLfont{\scriptfont2}\LLfont{\scriptscriptfont2}\LLfont{\textfont3}}
+\ifdefined\directlua
+  \setbox\LLbox=\hbox{\textsuperscript{1}}%
+\fi
+\setbox\LLbox=\hbox{\normalfont\bfseries{\Large A}{\large A}}%
+\def\LLtu{TU}
+\ifdefined\LLCaptionFont
+  {\LLCaptionFont\setbox\LLbox=\hbox{A}%
+   \ifx\f@encoding\LLtu\else\LLfont{\font}\fi}
+\else
+  \let\LLCaptionFont\relax
+\fi
+\ifx\f@encoding\LLtu\else
+  \LLfont{\font}{\bfseries\LLfont{\font}}{\itshape\LLfont{\font}}{\scshape\LLfont{\font}}
+  {\bfseries{\Large\LLfont{\font}}{\large\LLfont{\font}}}
+\fi
+\ifdefined\directlua
+  \directlua{
+    for i,f in font.each() do
+      if f.filename then
+        texio.write_nl("LLFONT " .. i .. " " .. (f.filename:match("[^/]+$") or ""))
+      end
+    end
+  }
+\fi
+\fi
+\makeatother
+\ifdefined\LLcjk
+  \LLcjk
+  % CJKutf8 selects a different subfont for each block of 256 characters.
+  % Report each previously unseen slot before shipping out its first line.
+  \ifdefined\LLsong\typeout{LLSONG}\else\typeout{LLGBSN}\fi
+  \def\LLreport#1{%
+    \ifcsname LLreported:\LLnumber{\font}:\number#1\endcsname\else
+      \expandafter\gdef\csname LLreported:\LLnumber{\font}:\number#1\endcsname{}%
+      \typeout{LLCJK \LLnumber{\font},\fontname\font,\number#1,\number\fontcharwd\font#1}%
+    \fi}
+  \let\LLsymbol\CJKsymbol
+  \let\LLpunct\CJKpunctsymbol
+  \def\CJKsymbol#1{\LLreport{#1}\LLsymbol{#1}}
+  \def\CJKpunctsymbol#1{\LLreport{#1}\LLpunct{#1}}
+\fi
+\LLid=0
+\LLloop

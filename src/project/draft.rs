@@ -246,6 +246,68 @@ pub fn remember_main(root: &Path, main: &Path) -> Result<()> {
     tmp.persist(dir.join("main"))?;
     Ok(())
 }
+pub(crate) const ARXIV: &str = "00README.json";
+
+pub(crate) fn manifest(root: &Path) -> Option<String> {
+    let path = root.join(ARXIV);
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 128 * 1024 {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+// Only a single top-level manuscript can identify the active program.
+// Filenames in the submission metadata are matched against known files.
+pub(crate) fn submission(text: &str) -> Option<(PathBuf, String)> {
+    #[derive(serde::Deserialize)]
+    struct Source {
+        filename: PathBuf,
+        usage: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Process {
+        compiler: serde_json::Value,
+    }
+    #[derive(serde::Deserialize)]
+    struct Submission {
+        spec_version: Option<u32>,
+        process: Process,
+        sources: Vec<Source>,
+    }
+    let data: Submission = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    if data.spec_version.is_some_and(|n| n != 1) {
+        return None;
+    }
+    let compiler = data.process.compiler;
+    let program = match compiler.as_str() {
+        Some(command) => command,
+        None if compiler["lang"] == "latex"
+            && compiler["output"] == "pdf"
+            && compiler["postp"] == "none" =>
+        {
+            match compiler["engine"].as_str()? {
+                "etex" => "pdflatex",
+                "xetex" => "xelatex",
+                _ => return None,
+            }
+        }
+        None => return None,
+    };
+    let mut roots = data
+        .sources
+        .into_iter()
+        .filter(|s| match s.usage.as_deref() {
+            Some(usage) => usage == "toplevel",
+            None => super::is_tex(&s.filename),
+        });
+    let file = roots.next()?.filename;
+    (roots.next().is_none()
+        && super::is_tex(&file)
+        && file.components().all(|c| matches!(c, Component::Normal(_))))
+    .then(|| (file, program.to_owned()))
+}
+
 pub fn choose_main(root: &Path) -> Result<Option<PathBuf>> {
     if let Ok(rel) = fs::read_to_string(root.join(".lowerleaf/main")) {
         let rel = Path::new(rel.trim());
@@ -276,6 +338,13 @@ pub fn choose_main(root: &Path) -> Result<Option<PathBuf>> {
         {
             mains.push(p.to_owned());
         }
+    }
+    if let Some((entry, _)) = manifest(root).and_then(|s| submission(&s))
+        && let Some(known) = mains
+            .iter()
+            .find(|p| p.strip_prefix(root).is_ok_and(|rel| rel == entry))
+    {
+        return Ok(Some(known.clone()));
     }
     let conventional = root.join("main.tex");
     let entry = if mains.contains(&conventional) {
@@ -312,6 +381,77 @@ pub fn write_source(path: &Path, source: &str) -> Result<()> {
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path).context("无法保存源稿")?;
     Ok(())
+}
+
+// Some publisher templates have an ASCII document with legacy punctuation
+// or Chinese instructions in comments. Restrict conversion to the disposable
+// ZIP copy, never an open project, and require byte-for-byte reversibility.
+fn utf8_comments(data: &[u8]) -> Option<String> {
+    if std::str::from_utf8(data).is_ok() {
+        return None;
+    }
+    let last = data.iter().rposition(|b| !b.is_ascii())?;
+    let head = String::from_utf8_lossy(&data[..=last]);
+    if [
+        r"\catcode",
+        r"\verb",
+        r"\lstinline",
+        r"\begin{Verbatim",
+        r"\begin{lstlisting",
+        r"\begin{minted",
+        r"\begin{filecontents",
+        r"\begin{verbatim",
+        "^^",
+    ]
+    .iter()
+    .any(|s| head.contains(s))
+    {
+        return None;
+    }
+    for line in data
+        .split(|b| *b == b'\n' || *b == b'\r')
+        .filter(|s| !s.is_ascii())
+    {
+        let comment = line.iter().position(|b| *b == b'%')?;
+        let code = &line[..comment];
+        if !code.is_ascii() || code.ends_with(b"\\") {
+            return None;
+        }
+    }
+    let quotes = data
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii())
+        .collect::<Vec<_>>();
+    let encoding = if quotes
+        .chunks(2)
+        .all(|pair| matches!(pair, [0x91, 0x92] | [0x93, 0x94]))
+    {
+        encoding_rs::WINDOWS_1252
+    } else if data.split(u8::is_ascii).all(|run| {
+        run.chunks(2)
+            .all(|pair| matches!(pair, [0xa1..=0xa9 | 0xb0..=0xf7, 0xa1..=0xfe]))
+    }) {
+        encoding_rs::GBK
+    } else {
+        return None;
+    };
+    let text = encoding.decode_without_bom_handling_and_without_replacement(data)?;
+    if encoding == encoding_rs::GBK
+        && text
+            .chars()
+            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+            .take(16)
+            .count()
+            < 16
+    {
+        return None;
+    }
+    let (back, _, loss) = encoding.encode(&text);
+    if loss || back.as_ref() != data {
+        return None;
+    }
+    Some(text.into_owned())
 }
 
 fn unpack(path: &Path, root: &Path) -> Result<()> {
@@ -353,7 +493,15 @@ fn unpack(path: &Path, root: &Path) -> Result<()> {
         ensure!(entry.size() <= remaining, "模板解压后超过 256 MiB");
         fs::create_dir_all(target.parent().context("缺少文件夹")?)?;
         let mut out = fs::File::create_new(&target)?;
-        let size = io::copy(&mut (&mut entry).take(remaining + 1), &mut out)?;
+        let mut size = io::copy(&mut (&mut entry).take(remaining + 1), &mut out)?;
+        if size <= remaining && size <= 1024 * 1024 && crate::project::is_tex(&target) {
+            drop(out);
+            if let Some(text) = utf8_comments(&fs::read(&target)?) {
+                size = text.len() as u64;
+                ensure!(size <= remaining, "模板解压后超过 256 MiB");
+                fs::write(&target, text)?;
+            }
+        }
         remaining = remaining
             .checked_sub(size)
             .context("模板解压后超过 256 MiB")?;

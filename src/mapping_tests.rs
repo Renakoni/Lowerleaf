@@ -195,3 +195,75 @@ fn paper_insert_selection_maps_to_original_bytes() {
     let punctuation = block_range(child, true, 0..child.len(), 10..11).unwrap();
     assert_eq!(&child[punctuation], r"\%");
 }
+
+#[test]
+fn byte_diffs_never_split_a_unicode_scalar_or_overlap_repeated_ends() {
+    let repeated = "a甲à乙🙂子\r\n".repeat(475);
+    let positions = repeated
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([repeated.len()])
+        .collect::<Vec<_>>();
+    for i in (0..positions.len()).step_by(11) {
+        for insert in [
+            "",
+            "甲安",
+            "àá",
+            "🙃",
+            &repeated[..repeated.floor_char_boundary(1029)],
+        ] {
+            let mut new = repeated.clone();
+            let end = (i + i % 39).min(positions.len() - 1);
+            new.replace_range(positions[i]..positions[end], insert);
+            let (a, b) = mapping::changed_bytes(&repeated, &new);
+            assert_eq!(a.start, b.start);
+            assert_eq!(&repeated[..a.start], &new[..b.start]);
+            assert_eq!(&repeated[a.end..], &new[b.end..]);
+            assert_eq!(
+                repeated[..a.start].chars().count(),
+                repeated
+                    .chars()
+                    .zip(new.chars())
+                    .take_while(|(x, y)| x == y)
+                    .count()
+            );
+            assert_eq!(
+                repeated[a.end..].chars().count(),
+                repeated[a.start..]
+                    .chars()
+                    .rev()
+                    .zip(new[b.start..].chars().rev())
+                    .take_while(|(x, y)| x == y)
+                    .count()
+            );
+        }
+    }
+}
+
+#[test]
+fn streaming_boxes_preserve_empty_pages_unicode_and_local_row_numbers() -> Result<()> {
+    let cell = |s| format!(r#"<line><word xMin="1" yMin="2" xMax="3" yMax="4">{s}</word></line>"#);
+    let xml = format!(
+        "<html>\n<doc>\n<page width=\"5\" height=\"7\">\n</page>\n<page width=\"7\" height=\"5\">\n<block>{}{}</block><block>{}</block>\n</page>\n</doc>\n</html>\n",
+        cell("A&amp;B"),
+        cell("汉字"),
+        cell("\x01")
+    );
+    for input in [
+        xml.clone(),
+        xml.replace('\n', ""),
+        xml.replace('\n', "\r\n"),
+    ] {
+        let pages = mapping::pages(input.as_bytes())?;
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].words.is_empty());
+        let got = pages[1]
+            .words
+            .iter()
+            .map(|w| (w.text.as_str(), w.block, w.row))
+            .collect::<Vec<_>>();
+        assert_eq!(got, [("A&B", 0, 0), ("汉字", 0, 1), ("�", 1, 0)]);
+    }
+    assert!(mapping::pages(xml.trim_end_matches("</html>\n").as_bytes()).is_err());
+    Ok(())
+}

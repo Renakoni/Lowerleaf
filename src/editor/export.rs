@@ -47,7 +47,29 @@ impl Editor {
                 && self.current_inputs()? == *doc.inputs,
             "等待当前页面完成排版后再导出"
         );
-        Self::copy_output(&doc.raster_path(self.page, "page"), path)
+        let image = self.proof.as_ref().context("等待页面绘制完成")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("无输出目录")?)?;
+        let [w, h] = image.size;
+        let [pw, ph] = doc.pages[self.page].size;
+        let ppm =
+            (crate::typeset::Edition::RASTER_EDGE as f32 * 72. / (pw.max(ph) * 0.0254)) as u32;
+        let mut encoder = png::Encoder::new(&mut tmp, w as u32, h as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: ppm,
+            yppu: ppm,
+            unit: png::Unit::Meter,
+        }));
+        let mut writer = encoder.write_header()?;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for p in &image.pixels {
+            rgb.extend_from_slice(&[p.r(), p.g(), p.b()]);
+        }
+        writer.write_image_data(&rgb)?;
+        writer.finish()?;
+        tmp.persist(path)?;
+        Ok(())
     }
     pub fn export_accepted(root: &Path, main: &Path, path: &Path) -> Result<()> {
         ensure!(

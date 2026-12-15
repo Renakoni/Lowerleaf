@@ -10,7 +10,7 @@ pub struct Word {
 
 pub struct Page {
     pub size: [f32; 2],
-    pub words: Vec<Word>,
+    pub words: std::sync::Arc<[Word]>,
     pub paint: std::sync::OnceLock<super::paint::Paint>,
 }
 
@@ -46,7 +46,35 @@ impl Page {
     }
 }
 
-pub fn pages(xml: &str) -> anyhow::Result<Vec<Page>> {
+// pdftotext emits one page element at a time. Release the XML and its DOM
+// after each page. Keep the envelope for validation and accept compact XHTML
+// from versions that do not put the page terminator on its own line.
+pub fn pages(input: impl std::io::Read) -> anyhow::Result<Vec<Page>> {
+    use std::io::BufRead;
+    let mut input = std::io::BufReader::new(input);
+    let mut xml = Vec::new();
+    let mut start = None;
+    let mut pages = Vec::new();
+    loop {
+        let line = xml.len();
+        if input.read_until(b'\n', &mut xml)? == 0 {
+            break;
+        }
+        match xml[line..].trim_ascii() {
+            b"<doc>" => start = Some(xml.len()),
+            b"</page>" if let Some(first) = start => {
+                append_pages(std::str::from_utf8(&xml[first..])?, &mut pages)?;
+                xml.truncate(first);
+            }
+            _ => {}
+        }
+    }
+    append_pages(std::str::from_utf8(&xml)?, &mut pages)?;
+    anyhow::ensure!(!pages.is_empty(), "PDF 没有页面");
+    Ok(pages)
+}
+
+fn append_pages(xml: &str, pages: &mut Vec<Page>) -> anyhow::Result<()> {
     // Poppler can emit unmapped math glyphs as literal control characters in its XHTML.
     // Keep the word and its bounding box without treating the glyph as source text.
     let invalid = |c: char| {
@@ -72,7 +100,6 @@ pub fn pages(xml: &str) -> anyhow::Result<Vec<Page>> {
             .ok_or_else(|| anyhow::anyhow!("PDF 缺少坐标 {attr}"))?
             .parse()?)
     };
-    let mut pages = Vec::new();
     for page in doc.descendants().filter(|n| n.has_tag_name("page")) {
         let mut words = Vec::new();
         for (index, block) in page
@@ -103,11 +130,10 @@ pub fn pages(xml: &str) -> anyhow::Result<Vec<Page>> {
         pages.push(Page {
             paint: Default::default(),
             size: [number(page, "width")?, number(page, "height")?],
-            words,
+            words: words.into(),
         });
     }
-    anyhow::ensure!(!pages.is_empty(), "PDF 没有页面");
-    Ok(pages)
+    Ok(())
 }
 
 // One entry per printed character. Runs distinguish the inside/outside of a formatting command.
@@ -226,6 +252,14 @@ pub fn line_range(text: &str, one_based: usize) -> Option<Range<usize>> {
 /// Match the complete visible phrase, tolerating discretionary line-end hyphens
 /// and a second column interleaved by Poppler. Ambiguous placements do not bind.
 pub fn paragraph_words(words: &[Word], needle: &str) -> Option<(Vec<usize>, [f32; 4])> {
+    sequence_words(words, needle, false)
+}
+
+pub(super) fn sequence_words(
+    words: &[Word],
+    needle: &str,
+    across_blocks: bool,
+) -> Option<(Vec<usize>, [f32; 4])> {
     let mut hit = None;
     for (i, w) in words.iter().enumerate() {
         let mut rest = needle;
@@ -235,7 +269,7 @@ pub fn paragraph_words(words: &[Word], needle: &str) -> Option<(Vec<usize>, [f32
             .iter()
             .enumerate()
             .skip(i)
-            .take_while(|(_, n)| n.block == w.block)
+            .take_while(|(_, n)| across_blocks || n.block == w.block)
         {
             let printed = printed(&next.text);
             let full = rest.strip_prefix(&printed);
@@ -428,18 +462,39 @@ pub fn edited_word(source: &str, edit: Range<usize>, page: &Page) -> Option<(usi
 /// Smallest replacement with both ends on UTF-8 boundaries. Shared suffixes may
 /// begin in the middle of a code point (even when the two strings are valid).
 pub fn changed_bytes(before: &str, after: &str) -> (Range<usize>, Range<usize>) {
-    let prefix = before
-        .bytes()
-        .zip(after.bytes())
+    // Compare unchanged stretches in bulk, then locate the individual byte.
+    // The suffix can share bytes with the prefix in a repeated word.
+    const CHUNK: usize = 1024;
+    let (a, b) = (before.as_bytes(), after.as_bytes());
+    let common = a
+        .as_chunks::<CHUNK>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<CHUNK>().0)
         .take_while(|(a, b)| a == b)
-        .count();
+        .count()
+        * CHUNK;
+    let prefix = common
+        + a[common..]
+            .iter()
+            .zip(&b[common..])
+            .take_while(|(a, b)| a == b)
+            .count();
     let start = before.floor_char_boundary(prefix);
-    let suffix = before[start..]
-        .bytes()
-        .rev()
-        .zip(after[start..].bytes().rev())
+    let (a, b) = (&a[start..], &b[start..]);
+    let common = a
+        .rchunks_exact(CHUNK)
+        .zip(b.rchunks_exact(CHUNK))
         .take_while(|(a, b)| a == b)
-        .count();
+        .count()
+        * CHUNK;
+    let suffix = common
+        + a[..a.len() - common]
+            .iter()
+            .rev()
+            .zip(b[..b.len() - common].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
     (
         start..before.ceil_char_boundary(before.len() - suffix),
         start..after.ceil_char_boundary(after.len() - suffix),

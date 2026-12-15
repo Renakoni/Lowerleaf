@@ -54,14 +54,13 @@ impl Palette {
         let texture = self
             .texture
             .get_or_insert_with(|| {
-                let pixels = egui::ColorImage {
-                    size: [INK.width() as usize, INK.height() as usize],
-                    pixels: INK
-                        .as_raw()
+                let pixels = egui::ColorImage::new(
+                    [INK.width() as usize, INK.height() as usize],
+                    INK.as_raw()
                         .iter()
                         .map(|&a| Color32::from_white_alpha(a))
                         .collect(),
-                };
+                );
                 ui.ctx()
                     .load_texture("math-glyphs", pixels, egui::TextureOptions::LINEAR)
             })
@@ -164,7 +163,7 @@ impl Palette {
             self.query.clear();
             self.matches.clear();
             self.strokes.clear();
-            ui.close_menu();
+            ui.close_kind(egui::UiKind::Menu);
         }
         chosen
     }

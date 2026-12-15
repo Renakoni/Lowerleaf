@@ -32,13 +32,21 @@ fn group(s: &str, open: char, close: char) -> Option<(&str, &str)> {
     }
     None
 }
+#[derive(Default)]
+pub(super) struct Structure {
+    pub headings: Vec<Heading>,
+    pub figures: usize,
+    pub tables: usize,
+    pub equations: usize,
+}
+
 pub(super) fn outline(
     file: &Path,
     texts: &BTreeMap<PathBuf, String>,
     active: &Path,
     draft: &str,
     seen: &mut HashSet<PathBuf>,
-    out: &mut Vec<Heading>,
+    out: &mut Structure,
 ) {
     if !seen.insert(file.into()) {
         return;
@@ -50,11 +58,21 @@ pub(super) fn outline(
         return;
     };
     let mut pos = 0;
-    while let Some(i) = src[pos..].find(['\\', '%']) {
+    let mut display_math = false;
+    while let Some(i) = src[pos..].find(['\\', '%', '$']) {
         let at = pos + i;
         let rest = &src[at..];
         if rest.starts_with('%') {
             pos = at + rest.find('\n').unwrap_or(rest.len());
+            continue;
+        }
+        if rest.starts_with('$') {
+            pos = at + 1;
+            if rest.starts_with("$$") {
+                display_math = !display_math;
+                out.equations += usize::from(display_math);
+                pos += 1;
+            }
             continue;
         }
         let n = rest[1..]
@@ -62,6 +80,7 @@ pub(super) fn outline(
             .take_while(u8::is_ascii_alphabetic)
             .count();
         if n == 0 {
+            out.equations += usize::from(rest.starts_with(r"\["));
             pos = at + 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
             continue;
         }
@@ -92,6 +111,15 @@ pub(super) fn outline(
                 .map_or(src.len(), |i| src.len() - tail.len() + i + end.len());
             continue;
         }
+        if name == "begin" {
+            match value.trim_end_matches('*') {
+                "figure" | "wrapfigure" => out.figures += 1,
+                "table" | "longtable" | "wraptable" => out.tables += 1,
+                "equation" | "align" | "alignat" | "gather" | "multline" | "displaymath"
+                | "eqnarray" | "flalign" => out.equations += 1,
+                _ => {}
+            }
+        }
         if let Some(level) = [
             "part",
             "chapter",
@@ -104,7 +132,7 @@ pub(super) fn outline(
         .iter()
         .position(|&s| s == name)
         {
-            out.push(Heading {
+            out.headings.push(Heading {
                 file: file.into(),
                 level,
                 title: value.split_whitespace().collect::<Vec<_>>().join(" "),

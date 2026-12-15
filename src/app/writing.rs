@@ -1,4 +1,3 @@
-use crate::app::editing::writing_id;
 use crate::{
     editor::Editor,
     tex::{
@@ -7,12 +6,40 @@ use crate::{
         body, byte_index, displayed, projected_index, update_prose,
     },
 };
-use eframe::egui::{self, Color32, FontId, Id, TextEdit, Ui, vec2};
+use eframe::egui::{self, FontId, Id, TextEdit, Ui};
 use std::ops::Range;
 
+// Use the same scalar-to-byte mapping for egui edits as for source commands.
+// A normal String scans the whole prefix twice even for one backspace.
+struct Buffer(String);
+
+impl egui::TextBuffer for Buffer {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+    fn byte_index_from_char_index(&self, index: usize) -> usize {
+        byte_index(&self.0, index)
+    }
+    fn insert_text(&mut self, s: &str, index: usize) -> usize {
+        self.0.insert_str(byte_index(&self.0, index), s);
+        s.chars().count()
+    }
+    fn delete_char_range(&mut self, range: Range<usize>) {
+        let start = byte_index(&self.0, range.start);
+        let end = start + byte_index(&self.0[start..], range.len());
+        self.0.drain(start..end);
+    }
+}
+
 pub enum WidgetLayout<'a> {
-    Paper(FontId, usize),
-    Source(&'a mut dyn FnMut(&Ui, &str, f32) -> std::sync::Arc<egui::Galley>),
+    Paper(FontId),
+    Source(&'a mut dyn FnMut(&Ui, &dyn egui::TextBuffer, f32) -> std::sync::Arc<egui::Galley>),
 }
 pub fn widget(
     ui: &mut Ui,
@@ -40,7 +67,7 @@ pub fn widget(
         undo.add_undo(&(selection, text.clone()));
         state.set_undoer(undo);
         state.store(ui.ctx(), id);
-        let [a, b] = selection.sorted();
+        let [a, b] = selection.sorted_cursors();
         let range = a.index..b.index;
         let first = range.start.min(count);
         let selected: String = text.chars().skip(first).take(range.len()).collect();
@@ -53,18 +80,20 @@ pub fn widget(
                 .push(egui::Event::Text(format!("{left}{selected}{right}")))
         });
     }
-    let editor = TextEdit::multiline(text)
+    let mut buffer = Buffer(std::mem::take(text));
+    let editor = TextEdit::multiline(&mut buffer)
         .id(id)
         .frame(false)
         .interactive(interactive)
         .desired_width(f32::INFINITY)
         .desired_rows(match &layout {
             WidgetLayout::Source(_) => 30,
-            WidgetLayout::Paper(_, rows) => *rows,
+            WidgetLayout::Paper(_) => 1,
         });
     let mut out = match layout {
-        WidgetLayout::Paper(font, _) => {
-            let mut layout = |ui: &Ui, text: &str, width: f32| {
+        WidgetLayout::Paper(font) => {
+            let mut layout = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
+                let text = text.as_str();
                 let mut job = egui::text::LayoutJob::default();
                 job.wrap.max_width = width;
                 for line in text.split_inclusive('\n') {
@@ -96,6 +125,7 @@ pub fn widget(
             .layouter(layout)
             .show(ui),
     };
+    *text = buffer.0;
     if let Some(r) = inner {
         out.state.cursor.set_char_range(Some(CCursorRange::two(
             CCursor::new(r.start),
@@ -132,7 +162,7 @@ pub struct BlockField {
     pub id: Id,
     pub focus: bool,
     pub format: Option<Format>,
-    pub font: Option<FontId>,
+    pub font_size: f32,
     pub caret: Option<usize>,
 }
 
@@ -142,7 +172,7 @@ pub fn edit_block(ui: &mut Ui, e: &mut Editor, range: Range<usize>, field: Block
         id,
         focus,
         mut format,
-        font,
+        font_size,
         caret,
     } = field;
     let chapter = e.file != e.main;
@@ -185,7 +215,7 @@ pub fn edit_block(ui: &mut Ui, e: &mut Editor, range: Range<usize>, field: Block
     let selection = TextEdit::load_state(ui.ctx(), id)
         .and_then(|s| s.cursor.char_range())
         .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
-    let [a, b] = selection.sorted();
+    let [a, b] = selection.sorted_cursors();
     let span = byte_index(&text, a.index)..byte_index(&text, b.index);
     let unnumber = key == Some((egui::Key::Backspace, false))
         && span.is_empty()
@@ -219,15 +249,12 @@ pub fn edit_block(ui: &mut Ui, e: &mut Editor, range: Range<usize>, field: Block
         }
     }
     let typed=!e.composing && ui.input(|i| i.events.iter().any(|e|matches!(e,egui::Event::Text(t)|egui::Event::Ime(egui::ImeEvent::Commit(t)) if t.contains([' ','　','、']))));
-    let style = font.map_or_else(
-        || (FontId::new(19., egui::FontFamily::Name("paper".into())), 16),
-        |font| (font, 1),
-    );
+    let font = FontId::new(font_size.max(5.), egui::FontFamily::Name("paper".into()));
     let out = widget(
         ui,
         &mut text,
         id,
-        WidgetLayout::Paper(style.0, style.1),
+        WidgetLayout::Paper(font),
         focus,
         format,
         true,
@@ -293,43 +320,4 @@ pub fn edit_block(ui: &mut Ui, e: &mut Editor, range: Range<usize>, field: Block
     e.draft.replace_range(range, &source);
     e.edited(false);
     end
-}
-
-pub fn pane(ui: &mut Ui, e: &mut Editor, range: Range<usize>, focus: bool, format: Option<Format>) {
-    let available = ui.available_size();
-    let width = available.x.clamp(100., 880.);
-    let inset = (width * 0.105).clamp(22., 82.) as i8;
-    egui::ScrollArea::vertical()
-        .id_salt(("writing-scroll", &e.root, &e.file, e.edit_epoch))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.add_space(16.);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.;
-                ui.add_space(((ui.available_width() - width) * 0.5).max(0.));
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(255, 254, 251))
-                    .stroke(egui::Stroke::new(1_f32, Color32::from_rgb(225, 225, 217)))
-                    .inner_margin(egui::Margin::symmetric(inset, 42))
-                    .show(ui, |ui| {
-                        ui.set_width((width - 2. * inset as f32 - 2.).max(32.));
-                        ui.set_min_height((available.y - 114.).max(240.));
-                        let id = writing_id(e);
-                        ui.spacing_mut().interact_size = vec2(16., 22.);
-                        edit_block(
-                            ui,
-                            e,
-                            range,
-                            BlockField {
-                                id,
-                                focus,
-                                format,
-                                font: None,
-                                caret: None,
-                            },
-                        );
-                    });
-            });
-            ui.add_space(16.);
-        });
 }

@@ -1,4 +1,4 @@
-use super::preferences::Preferences;
+use super::preferences::{Preferences, Zoom};
 use crate::{editor::Editor, project, typeset};
 use anyhow::{Result, ensure};
 use eframe::egui;
@@ -7,17 +7,25 @@ use std::path::PathBuf;
 pub struct Settings {
     prefs: Preferences,
     engine: String,
+    detected: typeset::Selection,
     original: String,
     main: PathBuf,
     changed_main: bool,
     pub error: Option<String>,
 }
 impl Settings {
+    pub(super) fn suggest(p: &Preferences, e: &Editor, engine: &str) -> Result<Self> {
+        let mut s = Self::new(p, e)?;
+        s.engine = engine.to_owned();
+        Ok(s)
+    }
     pub fn new(p: &Preferences, e: &Editor) -> Result<Self> {
         let original = e.current_text(&e.main)?;
+        let detected = detect(e, &e.main, &original);
         Ok(Self {
             prefs: p.clone(),
-            engine: engine_name(&original).into(),
+            engine: detected.name.into(),
+            detected,
             original,
             main: e.main.clone(),
             changed_main: false,
@@ -29,7 +37,7 @@ impl Settings {
         ctx: &egui::Context,
         e: &mut Editor,
         p: &mut Preferences,
-        zoom: &mut f32,
+        zoom: &mut Zoom,
     ) -> Result<bool> {
         let mut apply = false;
         let mut cancel = false;
@@ -50,13 +58,28 @@ impl Settings {
                     );
                     ui.end_row();
                     ui.label("默认页面缩放");
-                    let mut percent = (self.prefs.zoom * 100.).round();
-                    ui.add(
-                        egui::Slider::new(&mut percent, 55.0..=250.)
-                            .integer()
-                            .suffix("%"),
-                    );
-                    self.prefs.zoom = percent / 100.;
+                    ui.horizontal(|ui| {
+                        let mode = &mut self.prefs.zoom;
+                        let fixed = matches!(mode, Zoom::Scale(_));
+                        ui.selectable_value(mode, Zoom::Width, "适合宽度");
+                        ui.selectable_value(mode, Zoom::Page, "整页");
+                        if ui.selectable_label(fixed, "固定").clicked() && !fixed {
+                            *mode = Zoom::Scale(1.);
+                        }
+                        if let Zoom::Scale(n) = mode {
+                            let mut percent = (*n * 100.).round();
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut percent)
+                                        .range(25.0..=400.)
+                                        .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                *n = percent / 100.;
+                            }
+                        }
+                    });
                     ui.end_row();
                     ui.label("工作区");
                     ui.checkbox(&mut self.prefs.numbers, "显示源码行号");
@@ -97,6 +120,17 @@ impl Settings {
                         ui.selectable_value(&mut self.engine, name.into(), name);
                     }
                 });
+            let selected = &self.detected;
+            if self.engine != selected.name {
+                ui.weak("应用后会将引擎选择写入主文件开头。");
+            } else if let Some(other) = selected.suggestion {
+                ui.weak(format!(
+                    "当前指定了 {}。{}可尝试 {other}。",
+                    selected.name, selected.reason
+                ));
+            } else {
+                ui.weak(selected.reason);
+            }
             if let Some(msg) = &self.error {
                 ui.label(msg);
             }
@@ -108,12 +142,13 @@ impl Settings {
         });
         if self.changed_main {
             self.original = e.current_text(&self.main)?;
-            self.engine = engine_name(&self.original).into();
+            self.detected = detect(e, &self.main, &self.original);
+            self.engine = self.detected.name.into();
             self.changed_main = false;
         }
         if apply {
             let path = e.root.join(&self.main);
-            if self.engine != engine_name(&self.original) {
+            if self.engine != self.detected.name {
                 ensure!(
                     e.current_text(&self.main)? == self.original,
                     "主文件已在外部更新，请重新打开设置"
@@ -130,15 +165,8 @@ impl Settings {
                     "\n"
                 };
                 let directive = format!("% !TeX program = {}{eol}", self.engine.to_lowercase());
-                if let Some(l) = lines.iter_mut().take(12).find(|l| {
-                    l.split_once('=').is_some_and(|(k, _)| {
-                        matches!(
-                            k.trim().to_lowercase().replace([' ', '\t'], "").as_str(),
-                            "%!texprogram" | "%!ts-program" | "%!texengine"
-                        )
-                    })
-                }) {
-                    *l = directive;
+                if let Some((line, _)) = typeset::directive(&self.original) {
+                    lines[line] = directive;
                 } else {
                     lines.insert(0, directive);
                 }
@@ -174,17 +202,30 @@ impl Settings {
                 *e = next;
             }
             self.prefs.save()?;
-            *zoom = self.prefs.zoom;
+            if self.prefs.zoom != p.zoom {
+                *zoom = self.prefs.zoom;
+            }
             *p = self.prefs.clone();
             return Ok(true);
         }
         Ok(cancel || modal.should_close())
     }
 }
-pub(crate) fn engine_name(s: &str) -> &'static str {
-    match typeset::engine(s) {
-        "-pdf" => "pdfLaTeX",
-        "-xelatex" => "XeLaTeX",
-        _ => "LuaLaTeX",
+fn detect(e: &Editor, main: &std::path::Path, s: &str) -> typeset::Selection {
+    if let Some(inputs) = e.inputs.as_ref() {
+        inputs.selection(main, s)
+    } else {
+        typeset::project_selection(s, main, project::draft::manifest(&e.root).as_deref())
     }
+}
+pub(crate) fn engine_name(e: &Editor, s: &str) -> &'static str {
+    detect(e, &e.main, s).name
+}
+
+pub(super) fn suggested_engine(e: &Editor) -> Option<&'static str> {
+    e.inputs
+        .as_ref()
+        .and_then(|i| i.texts.get(&e.main))
+        .and_then(|s| detect(e, &e.main, s).suggestion)
+        .or_else(|| e.compile_log.suggested_engine())
 }

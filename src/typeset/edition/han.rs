@@ -1,0 +1,404 @@
+//! Equal-width Han substitutions in horizontal, embedded CID fonts.
+//! An interim image only. Never edit or export the source PDF.
+mod banks;
+mod supplement;
+use super::*;
+use anyhow::ensure;
+use lopdf::{Dictionary, Document, Encoding, Object, ObjectId};
+use std::{collections::BTreeSet, sync::atomic::Ordering};
+
+pub(crate) struct Change {
+    line: usize,
+    paragraph_end: bool,
+    context: String,
+    skip: usize,
+    text: String,
+}
+
+fn han(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+pub(crate) fn change(before: &str, after: &str) -> Option<Change> {
+    if before.len() != after.len() || before.len() > 1024 * 1024 {
+        return None;
+    }
+    let (old, new) = mapping::changed_bytes(before, after);
+    let word = &after[new];
+    if word.is_empty()
+        || word.len() > 24
+        || word.len() != old.len()
+        || !word.chars().chain(before[old.clone()].chars()).all(han)
+    {
+        return None;
+    }
+    let at = &before[..old.start];
+    // A skipped line can share its SyncTeX position with a printed macro.
+    // Do not try to evaluate conditionals in the source of a draft.
+    if at
+        .lines()
+        .any(|s| !s.trim_start().starts_with('%') && (s.contains(r"\if") || s.contains(r"\If")))
+    {
+        return None;
+    }
+    let prefix = at.rsplit('\n').next()?.trim_start();
+    // A direct caption argument or plain prose on this line. Never change
+    // a command name, an optional argument, a comment or a math expression.
+    let lead = prefix
+        .strip_prefix(r"\caption{")
+        .or_else(|| prefix.strip_prefix(r"\bicaption{"));
+    if let Some(arg) = lead {
+        if arg.contains(['{', '}', '\\', '%', '$', '#']) {
+            return None;
+        }
+    } else {
+        let mut rest = prefix;
+        while let Some((a, b)) = rest.split_once(r"\lstinline{") {
+            if a.contains(['{', '}', '\\']) {
+                return None;
+            }
+            let (code, tail) = b.split_once('}')?;
+            if !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            rest = tail;
+        }
+        if prefix.contains(['%', '$', '#']) || rest.contains(['{', '}', '\\']) {
+            return None;
+        }
+    }
+    let skip = at.chars().rev().take(5).take_while(|&c| han(c)).count();
+    let tail = before[old.end..]
+        .chars()
+        .take(5)
+        .take_while(|&c| han(c))
+        .count();
+    let context = &before[old.start - 3 * skip..old.end + 3 * tail];
+    if context.len() < 9 || before.find(context) != before.rfind(context) {
+        return None;
+    }
+    // Some engines attribute every node in a finished paragraph to
+    // the blank line that triggered line breaking.
+    let paragraph_end = before[old.end..].split_once('\n').is_some_and(|(_, next)| {
+        next.split('\n')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+    });
+    Some(Change {
+        paragraph_end,
+        line: at.bytes().filter(|&c| c == b'\n').count() + 1,
+        context: context.to_owned(),
+        skip,
+        text: word.to_owned(),
+    })
+}
+
+// Default and explicit CID advances. Reject all vertical or ambiguous cases.
+fn full_width(pdf: &Document, font: &Dictionary, code: u16) -> Result<()> {
+    let code = i64::from(code);
+    let mut width = if font.has(b"DW") {
+        font.get_deref(b"DW", pdf)?.as_i64()?
+    } else {
+        1000
+    };
+    if font.has(b"W") {
+        let mut entries = font.get_deref(b"W", pdf)?.as_array()?.iter();
+        let mut next = 0;
+        while let Some(value) = entries.next() {
+            let first = value.as_i64()?;
+            ensure!(first >= next && first <= 65535);
+            match entries.next().context("widths")? {
+                Object::Array(a) => {
+                    next = first + a.len() as i64;
+                    if (first..next).contains(&code) {
+                        width = a[(code - first) as usize].as_i64()?;
+                    }
+                }
+                last => {
+                    let last = last.as_i64()?;
+                    ensure!((first..=65535).contains(&last));
+                    next = last + 1;
+                    let advance = entries.next().context("advance")?.as_i64()?;
+                    if (first..next).contains(&code) {
+                        width = advance;
+                    }
+                }
+            }
+        }
+    }
+    ensure!(width == 1000);
+    Ok(())
+}
+
+struct Codes {
+    old: Vec<u16>,
+    new: Vec<u16>,
+    extra: Option<supplement::Additional>,
+}
+
+fn codes(pdf: &Document, face: &Dictionary, change: &Change) -> Result<Codes> {
+    ensure!(
+        face.get(b"Subtype")?.as_name()? == b"Type0"
+            && face.get(b"Encoding")?.as_name()? == b"Identity-H"
+            && face.has(b"ToUnicode")
+    );
+    let [child] = face
+        .get_deref(b"DescendantFonts", pdf)?
+        .as_array()?
+        .as_slice()
+    else {
+        anyhow::bail!("descendants")
+    };
+    let font = pdf.dereference(child)?.1.as_dict()?;
+    let desc = font.get_deref(b"FontDescriptor", pdf)?.as_dict()?;
+    match font.get(b"Subtype")?.as_name()? {
+        b"CIDFontType2" => {
+            ensure!(desc.has(b"FontFile2") && font.get(b"CIDToGIDMap")?.as_name()? == b"Identity")
+        }
+        b"CIDFontType0" => ensure!(desc.has(b"FontFile3")),
+        _ => anyhow::bail!("font"),
+    }
+    let encoding = face.get_font_encoding(pdf)?;
+    let Encoding::UnicodeMapEncoding(map) = &encoding else {
+        anyhow::bail!("cmap")
+    };
+    let convert = |ch: char| -> Result<u16> {
+        let [item] = map
+            .get_source_codes_for_unicode(&[ch as u16])
+            .context("missing")?
+        else {
+            anyhow::bail!("ambiguous")
+        };
+        ensure!(
+            item.code_len == 2
+                && item.source_code != 0
+                && map.get(item.source_code, 2).as_deref() == Some(&[ch as u16][..])
+        );
+        Ok(item.source_code.try_into()?)
+    };
+    let old = change
+        .context
+        .chars()
+        .map(convert)
+        .collect::<Result<Vec<_>>>()?;
+    let (new, extra) = match change.text.chars().map(convert).collect::<Result<Vec<_>>>() {
+        Ok(result) => (result, None),
+        Err(_) if desc.has(b"FontFile2") => {
+            let (new, additional) = supplement::supply(pdf, desc, &encoding, &change.text)?;
+            (new, Some(additional))
+        }
+        Err(e) => return Err(e),
+    };
+    for &code in old.iter().skip(change.skip).take(new.len()).chain(&new) {
+        full_width(pdf, font, code)?;
+    }
+    Ok(Codes { old, new, extra })
+}
+
+fn spans(data: &[u8], name: &[u8], mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let mut active = false;
+    let mut stack = Vec::new();
+    for op in lopdf::content::Content::decode(data)?.operations {
+        let args = &op.operands;
+        match op.operator.as_str() {
+            "q" => stack.push(active),
+            "Q" => active = stack.pop().context("stack")?,
+            "Tf" => active = args.first().context("font")?.as_name()? == name,
+            "Tj" | "TJ" if active => {
+                ensure!(args.len() == 1);
+                let parts = if op.operator == "TJ" {
+                    args[0].as_array()?
+                } else {
+                    args
+                };
+                for part in parts {
+                    if let Object::String(bytes, lopdf::StringFormat::Hexadecimal) = part {
+                        ensure!(bytes.len() % 2 == 0);
+                        visit(bytes)?;
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+fn used(pdf: &Document, face: &Dictionary, glyphs: &[u16], stop: &AtomicBool) -> Result<()> {
+    let mut missing: BTreeSet<u16> = glyphs.iter().copied().collect();
+    for page in pdf.page_iter() {
+        ensure!(!stop.load(Ordering::Relaxed));
+        for (name, font) in pdf.get_page_fonts(page)? {
+            if !std::ptr::eq(face, font) {
+                continue;
+            }
+            spans(&pdf.get_page_content(page)?, &name, |bytes| {
+                for pair in bytes.as_chunks::<2>().0 {
+                    missing.remove(&u16::from_be_bytes(*pair));
+                }
+                Ok(())
+            })?;
+            if missing.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!("unused glyph")
+}
+
+struct Sheet {
+    data: Vec<u8>,
+    original: Option<Vec<u8>>,
+    extra: Option<supplement::Additional>,
+}
+
+fn substitute(pdf: &Document, page: ObjectId, change: &Change, stop: &AtomicBool) -> Result<Sheet> {
+    use std::fmt::Write;
+    let mut data = pdf.get_page_content(page)?;
+    let mut found = None;
+    for (name, face) in pdf.get_page_fonts(page)? {
+        let Ok(Codes {
+            old,
+            new,
+            mut extra,
+        }) = codes(pdf, face, change)
+        else {
+            continue;
+        };
+        spans(&data, &name, |bytes| {
+            let ids = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_be_bytes(*b))
+                .collect::<Vec<_>>();
+            for (i, fragment) in ids.windows(old.len()).enumerate() {
+                if fragment != old {
+                    continue;
+                }
+                ensure!(found.is_none());
+                let mut marker = String::from("<");
+                for id in &ids {
+                    write!(marker, "{id:04x}")?;
+                }
+                marker.push('>');
+                let mut matches = data
+                    .windows(marker.len())
+                    .enumerate()
+                    .filter(|(_, w)| w.eq_ignore_ascii_case(marker.as_bytes()));
+                let (start, _) = matches.next().context("original bytes")?;
+                ensure!(matches.next().is_none());
+                found = Some((
+                    start + 1 + 4 * (i + change.skip),
+                    face,
+                    new.clone(),
+                    extra.take(),
+                ));
+            }
+            Ok(())
+        })?;
+    }
+    let Some((start, face, new, extra)) = found else {
+        return banks::substitute(pdf, page, &data, change);
+    };
+    let prior = new
+        .iter()
+        .copied()
+        .filter(|c| extra.as_ref().is_none_or(|f| !f.glyphs.contains(c)))
+        .collect::<Vec<_>>();
+    if !prior.is_empty() {
+        used(pdf, face, &prior, stop)?;
+    }
+    for (p, c) in data[start..].as_chunks_mut::<4>().0.iter_mut().zip(new) {
+        p.copy_from_slice(format!("{c:04x}").as_bytes());
+    }
+    Ok(Sheet {
+        data,
+        extra,
+        original: None,
+    })
+}
+
+impl Change {
+    pub(crate) fn render(
+        &self,
+        doc: &Edition,
+        base: &eframe::egui::ColorImage,
+        file: &Path,
+        n: usize,
+        stop: &AtomicBool,
+    ) -> Result<eframe::egui::ColorImage> {
+        ensure!(
+            doc.pages.len() <= 256
+                && doc.pdf.metadata()?.len() <= 16 * 1024 * 1024
+                && (doc.contains_source_line(n, file, self.line)
+                    || self.paragraph_end && doc.contains_source_line(n, file, self.line + 1)),
+            "source position"
+        );
+        ensure!(
+            !doc.inputs.texts.iter().any(|(path, s)| path != file
+                && crate::project::is_tex(path)
+                && s.contains(&self.context)),
+            "source context"
+        );
+        let page = &doc.pages[n];
+        let reading: String = page.words.iter().map(|w| w.text.as_str()).collect();
+        ensure!(
+            reading.contains(&self.context)
+                && reading.find(&self.context) == reading.rfind(&self.context),
+            "paper context"
+        );
+        ensure!(!stop.load(Ordering::Relaxed));
+        let mut job = lopdf::IncrementalDocument::load(&doc.pdf)?;
+        ensure!(!stop.load(Ordering::Relaxed));
+        let pdf = job.get_prev_documents();
+        let page = pdf.page_iter().nth(n).context("page")?;
+        let streams = pdf.get_page_contents(page);
+        ensure!(streams.len() == 1);
+        let sheet = substitute(pdf, page, self, stop)?;
+        ensure!(!stop.load(Ordering::Relaxed));
+        let dir = tempdir()?;
+        let path = dir.path().join("preview.pdf");
+        // The re-encoded original for a banked font stays identical
+        // across successive edits of this page. A new edition, another
+        // stream or an extended subset still needs a fresh comparison.
+        let key = sheet.original.as_ref().map(|original| {
+            use sha2::{Digest, Sha256};
+            (n, <[u8; 32]>::from(Sha256::digest(original)))
+        });
+        if sheet.extra.is_some()
+            || (key.is_some() && !doc.checked_stream.lock().is_ok_and(|saved| *saved == key))
+        {
+            ensure!(!stop.load(Ordering::Relaxed));
+            if let Some(font) = sheet.extra {
+                job.new_document.objects.insert(font.id, font.stream.into());
+            }
+            if let Some(original) = sheet.original {
+                job.new_document.objects.insert(
+                    streams[0],
+                    lopdf::Stream::new(Dictionary::new(), original).into(),
+                );
+            }
+            job.clone().save(&path)?;
+            let restored = Edition::raster_pdf(&path, n, stop)?;
+            ensure!(
+                restored.size == base.size && restored.pixels == base.pixels,
+                "changed original"
+            );
+            if key.is_some()
+                && let Ok(mut saved) = doc.checked_stream.lock()
+            {
+                *saved = key;
+            }
+        }
+        job.new_document.objects.insert(
+            streams[0],
+            lopdf::Stream::new(Dictionary::new(), sheet.data).into(),
+        );
+        job.save(&path)?;
+        ensure!(!stop.load(Ordering::Relaxed));
+        Edition::raster_pdf(&path, n, stop)
+    }
+}

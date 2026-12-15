@@ -1,10 +1,9 @@
 use super::{
     App, Next,
-    editing::{View, active_widget_id, writing_id},
+    editing::{View, active_widget_id, block_id},
     menus::{CTRL, Command, MENUS, SHIFT, menu_commands},
-    paper::{page_view, toolbar::proof_toolbar},
-    theme::{self, DESK, GREEN, PANEL},
-    writing,
+    paper::{BLANK_FONT, BLANK_MARGIN, blank_page, page_view, toolbar::proof_toolbar},
+    theme::{self, GREEN, PANEL},
 };
 use crate::{editor::Editor, tex};
 use eframe::egui::{self, Color32, Context as Gui, Key, Modifiers};
@@ -38,9 +37,10 @@ impl App {
             self.record(r);
         }
 
-        if !self.queued_keys.is_empty()
-            || self.blank_start
-            || self.editor.as_ref().is_some_and(|e| e.block.is_some())
+        let block = self.blank_start || self.editor.as_ref().is_some_and(|e| e.block.is_some());
+        if block
+            || !self.queued_keys.is_empty()
+            || ctx.input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Ime(_))))
         {
             ctx.input_mut(|i| {
                 self.queued_keys.append(&mut i.events);
@@ -49,7 +49,19 @@ impl App {
                 // caret. A busy frame can contain an entire title and two Returns.
                 let mut edited = false;
                 let mut boundary = false;
+                let mut inserted = false;
                 for (at, event) in i.events.iter().enumerate() {
+                    // Finish the previous insertion before borrowing a new
+                    // IME candidate buffer, even when both arrive in one frame.
+                    if inserted && matches!(event, egui::Event::Ime(egui::ImeEvent::Preedit(text)) if !text.is_empty()) {
+                        self.queued_keys = i.events.split_off(at);
+                        break;
+                    }
+                    inserted |= matches!(event, egui::Event::Text(_) | egui::Event::Paste(_)
+                        | egui::Event::Ime(egui::ImeEvent::Commit(_)));
+                    if !block {
+                        continue;
+                    }
                     let command = matches!(
                         event,
                         egui::Event::Key {
@@ -98,6 +110,7 @@ impl App {
             || self.form.is_some()
             || self.settings.is_some()
             || self.convert.is_some()
+            || self.eps.is_some()
             || self.info.is_some()
         {
             return;
@@ -184,7 +197,7 @@ impl App {
 impl App {
     fn document_alerts(&mut self, ctx: &Gui) {
         if let Some(e) = &mut self.editor {
-            if let Some(error) = &e.error {
+            if e.error.is_some() || e.eps_progress.is_some() {
                 egui::TopBottomPanel::bottom("error-log")
                     .frame(
                         egui::Frame::new()
@@ -192,15 +205,52 @@ impl App {
                             .inner_margin(egui::Margin::symmetric(14, 5)),
                     )
                     .show(ctx, |ui| {
-                        ui.toggle_value(&mut self.details, "查看日志");
-                        if self.details {
-                            egui::ScrollArea::vertical()
-                                .max_height(140.)
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    ui.monospace(error);
-                                });
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some((i, n)) = e.eps_progress {
+                                ui.label(format!("已转换 EPS 插图  {i} / {n}"));
+                                return;
+                            }
+                            if ui.button("查看日志").clicked() {
+                                self.tools.show_logs();
+                            }
+                            if e.pending || e.conflict || e.dirty() || e.reviewing {
+                                return;
+                            }
+                            if let Some(engine) = super::settings::suggested_engine(e) {
+                                if ui
+                                    .button(format!("尝试 {engine}…"))
+                                    .on_hover_text("打开设置，应用后切换排版引擎")
+                                    .clicked()
+                                {
+                                    match super::Settings::suggest(&self.prefs, e, engine) {
+                                        Ok(dialog) => self.settings = Some(dialog),
+                                        Err(err) => self.message = Some(err.to_string()),
+                                    }
+                                }
+                            } else if let Some(eps) = e
+                                .inputs
+                                .as_deref()
+                                .and_then(|i| e.compile_log.missing_eps(i))
+                            {
+                                if ui
+                                    .button("转换 EPS 插图")
+                                    .on_hover_text(format!(
+                                        "使用本机 epstopdf 转换 {}。仅在当前排版目录中生成 PDF。",
+                                        eps.display()
+                                    ))
+                                    .clicked()
+                                {
+                                    e.prepare_eps(eps.clone());
+                                }
+                                if let Some(inputs) = &e.inputs
+                                    && super::eps::multiple(inputs)
+                                    && ui.button("批量选择…").clicked()
+                                {
+                                    self.eps = Some(super::eps::Batch::new(inputs, &eps));
+                                }
+                                ui.weak("仅转换可信文件");
+                            }
+                        });
                     });
             }
             if e.conflict {
@@ -243,6 +293,23 @@ impl App {
     }
 
     fn document_panes(&mut self, ctx: &Gui, allow_page_transition: bool) {
+        // In split view the tools replace the paper, so finish any active paper edit first.
+        if self.tools.open
+            && self.view == View::Split
+            && let Some(e) = &self.editor
+            && (e.paper_cursor || e.inline.is_some() || e.block.is_some())
+        {
+            if e.composing
+                || e.inline.as_ref().is_some_and(|edit| edit.composing)
+                || self.paper_table.is_some()
+            {
+                self.tools.open = false;
+                self.message = Some("请先完成当前编辑".into());
+            } else if let Err(err) = self.run(Command::View(View::Split), ctx) {
+                self.tools.open = false;
+                self.message = Some(err.to_string());
+            }
+        }
         let can_export = self.enabled(Command::Export);
         if let Some(e) = &mut self.editor {
             let w = ctx.available_rect().width();
@@ -269,6 +336,15 @@ impl App {
             }
             if self.view != View::Proof {
                 self.blank_start = false;
+            }
+            let show_tools = self.tools.open;
+            if show_tools && self.view != View::Split {
+                let max = (ctx.available_rect().width() * 0.5).min(520.);
+                egui::SidePanel::right("tools")
+                    .default_width(350.)
+                    .width_range(240_f32.min(max)..=max)
+                    .frame(egui::Frame::new().fill(PANEL))
+                    .show(ctx, |ui| self.tools.pane(ui, e, &mut self.nav));
             }
             let focus = self.focus
                 && !self.nav.modal_open()
@@ -301,18 +377,25 @@ impl App {
                     .frame(source_frame)
                     .show(ctx, |ui| source(ui, e));
             }
-            if self.view == View::Source {
+            if show_tools && self.view == View::Split {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(PANEL))
+                    .show(ctx, |ui| self.tools.pane(ui, e, &mut self.nav));
+            } else if self.view == View::Source {
                 egui::CentralPanel::default()
                     .frame(source_frame)
                     .show(ctx, |ui| source(ui, e));
             } else {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(DESK))
+                    .frame(egui::Frame::new().fill(Color32::WHITE))
                     .show(ctx, |ui| {
+                        let spacing = ui.spacing().item_spacing.y;
+                        ui.spacing_mut().item_spacing.y = 0.;
                         match proof_toolbar(ui, e, &mut self.zoom, can_export) {
                             Ok(want) => export = want,
                             Err(err) => self.message = Some(err.to_string()),
                         }
+                        ui.spacing_mut().item_spacing.y = spacing;
                         *ui.visuals_mut() = egui::Visuals::light();
                         ui.visuals_mut().text_cursor.stroke.color = GREEN;
                         if let Some(table) = &mut self.paper_table {
@@ -339,27 +422,21 @@ impl App {
                         if let Some(range) = range
                             && allow_page_transition
                             && e.texture.is_some()
+                            && e.error.is_none()
                             && !e.pending
                             && !e.composing
                         {
-                            let caret = egui::TextEdit::load_state(ctx, writing_id(e))
-                                .and_then(|s| s.cursor.char_range())
-                                .map_or(0, |c| c.primary.index);
                             let page = &e.edition.as_ref().unwrap().pages[e.page];
-                            let anchor = [
-                                76.5,
-                                76.5,
-                                page.words
-                                    .iter()
-                                    .filter(|w| w.bounds[1] < page.size[1] * 0.88)
-                                    .map(|w| w.bounds[3])
-                                    .fold(88.5, f32::max),
-                            ];
+                            let anchor = crate::editor::PaperBlock::body_anchor(page, BLANK_MARGIN);
+                            if focus {
+                                ctx.memory_mut(|m| m.request_focus(block_id(e, range.start)));
+                            }
                             e.block = Some(crate::editor::PaperBlock {
                                 range,
+                                whole_body: true,
                                 anchor,
-                                font_size: 11.,
-                                caret: Some(caret),
+                                font_size: BLANK_FONT,
+                                caret: None,
                                 original: e.draft.clone(),
                             });
                             self.blank_start = false;
@@ -368,11 +445,11 @@ impl App {
                         if self.blank_start
                             && let Some(range) = tex::body(&e.draft, e.file != e.main)
                         {
-                            writing::pane(ui, e, range, focus, format);
+                            blank_page(ui, e, range, &mut self.zoom, focus, format);
                         } else if let Err(err) = page_view(
                             ui,
                             e,
-                            self.zoom,
+                            &mut self.zoom,
                             &mut self.view,
                             format,
                             &mut self.nav.reviews,

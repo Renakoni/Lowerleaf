@@ -8,6 +8,8 @@ pub(super) enum Icon {
     Working,
     Previous,
     Next,
+    ZoomOut,
+    ZoomIn,
     Download,
     Locate,
 }
@@ -91,6 +93,12 @@ impl Icon {
                 .paint_at(ui, egui::Rect::from_center_size(center, Vec2::splat(15.))),
             Self::Previous => line(&[p(2., -4.5), p(-2.5, 0.), p(2., 4.5)]),
             Self::Next => line(&[p(-2., -4.5), p(2.5, 0.), p(-2., 4.5)]),
+            Self::ZoomOut | Self::ZoomIn => {
+                line(&[p(-5., 0.), p(5., 0.)]);
+                if matches!(self, Self::ZoomIn) {
+                    line(&[p(0., -5.), p(0., 5.)]);
+                }
+            }
             Self::Download => {
                 line(&[p(0., -7.), p(0., 2.)]);
                 line(&[p(-3.5, -1.), p(0., 2.5), p(3.5, -1.)]);

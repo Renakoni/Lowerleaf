@@ -1,0 +1,5 @@
+Lowerleaf uses fontdone 2.14.3 to render glyphs in live paragraph previews.
+The FreeType License and the crate author's notice accompany this file.
+
+Portions of this software are copyright © 1996-2026 The FreeType
+Project (https://freetype.org). All rights reserved.

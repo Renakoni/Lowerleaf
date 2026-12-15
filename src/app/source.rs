@@ -1,3 +1,5 @@
+mod layout;
+
 use crate::{
     app::editing::{disk_offset, editing_id},
     app::toolbar::Icon,
@@ -119,10 +121,10 @@ fn review_layout(
     placed: &mut Vec<Placed>,
 ) -> Arc<egui::Galley> {
     placed.clear();
-    let mut job = syntax(ui, text, width);
     if hunks.is_empty() {
-        return ui.fonts(|f| f.layout_job(job));
+        return layout::layout(ui, text, width);
     }
+    let mut job = syntax(ui, text, width);
     let (before, after) = crate::typeset::mapping::changed_bytes(base, text);
     let shift = |p: usize| p - before.len() + after.len();
     let mut highlights = Vec::new();
@@ -188,7 +190,7 @@ fn review_layout(
             starts.partition_point(|v| *v < end)
         };
         p.rows = row..last;
-        p.top = g.rows.get(row).map_or(g.rect.bottom(), |r| r.rect.top()) + gaps[row];
+        p.top = g.rows.get(row).map_or(g.rect.bottom(), |r| r.rect().top()) + gaps[row];
         gaps[row] += 27. + p.old.as_ref().map_or(0., |g| g.size().y + 4.);
     }
     let mut offset = 0.;
@@ -203,15 +205,7 @@ fn review_layout(
             continue;
         }
         if let Some(row) = g.rows.get_mut(i) {
-            let delta = egui::vec2(0., offset);
-            row.rect = row.rect.translate(delta);
-            row.visuals.mesh_bounds = row.visuals.mesh_bounds.translate(delta);
-            for vertex in &mut row.visuals.mesh.vertices {
-                vertex.pos += delta;
-            }
-            for glyph in &mut row.glyphs {
-                glyph.pos += delta;
-            }
+            row.pos.y += offset;
         }
     }
     g.rect.max.y += offset;
@@ -220,22 +214,65 @@ fn review_layout(
 }
 
 fn changed_crlf(src: &mut String, before: &str, after: &str) {
-    let front = before
-        .chars()
-        .zip(after.chars())
-        .take_while(|(a, b)| a == b)
-        .map(|(c, _)| c.len_utf8())
-        .sum::<usize>();
-    let back = before[front..]
-        .chars()
-        .rev()
-        .zip(after[front..].chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(c, _)| c.len_utf8())
-        .sum::<usize>();
-    let range = disk_offset(src, front)..disk_offset(src, before.len() - back);
-    let add = after[front..after.len() - back].replace('\n', "\r\n");
-    src.replace_range(range, &add);
+    let (old, new) = crate::typeset::mapping::changed_bytes(before, after);
+    let range = disk_offset(src, old.start)..disk_offset(src, old.end);
+    src.replace_range(range, &after[new].replace('\n', "\r\n"));
+}
+
+// TextEdit uses the working buffer and its undoer for IME candidates. Keep
+// both private until the IME commits, including across a long autosave gap.
+#[derive(Clone, Default)]
+struct Candidate {
+    saved: egui::text_edit::TextEditState,
+    text: String,
+}
+
+fn candidate(ui: &egui::Ui, id: egui::Id, e: &Editor) -> Option<Candidate> {
+    use egui::{Event, ImeEvent};
+    let previous = ui.data_mut(|d| d.remove_temp::<Candidate>(id));
+    let focused = ui.memory(|m| m.has_focus(id));
+    let load = || egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    if focused && e.composing {
+        return Some(previous.unwrap_or_else(|| {
+            let saved = load();
+            let mut temporary = egui::text_edit::TextEditState::default();
+            temporary.cursor = saved.cursor;
+            temporary.store(ui.ctx(), id);
+            Candidate {
+                saved,
+                text: e.draft.replace("\r\n", "\n"),
+            }
+        }));
+    }
+    if let Some(previous) = previous {
+        previous.saved.store(ui.ctx(), id);
+    }
+    if focused
+        && ui.input_mut(|i| {
+            // An empty preedit can precede the first candidate or cancel the
+            // last one. Let only a commit replace the original selection.
+            i.events
+                .retain(|ev| !matches!(ev, Event::Ime(ImeEvent::Preedit(_))));
+            // TextEdit checks each commit against the caret at Enabled. Two
+            // commits delivered in one frame have different starting positions.
+            let count = i.events.len();
+            for at in (0..count).rev() {
+                if matches!(i.events[at], Event::Ime(ImeEvent::Commit(_))) {
+                    i.events.insert(at, Event::Ime(ImeEvent::Enabled));
+                }
+            }
+            i.events.len() != count
+        })
+    {
+        let mut state = load();
+        if let Some(cursor) = state.cursor.char_range() {
+            let mut undo = state.undoer();
+            undo.add_undo(&(cursor, e.draft.replace("\r\n", "\n")));
+            state.set_undoer(undo);
+            state.store(ui.ctx(), id);
+        }
+    }
+    None
 }
 
 pub fn pane(
@@ -352,15 +389,18 @@ pub fn pane(
                         };
                         Some(offset(r.start)?..offset(r.end)?)
                     });
-                    let mut text = if crlf {
+                    let mut candidate = candidate(ui, id, e);
+                    let mut text = if let Some(c) = &mut candidate {
+                        std::mem::take(&mut c.text)
+                    } else if crlf {
                         e.draft.replace("\r\n", "\n")
                     } else {
                         std::mem::take(&mut e.draft)
                     };
                     let back = ui.painter().add(egui::Shape::Noop);
                     let mut placed = Vec::new();
-                    let mut layout = |ui: &egui::Ui, text: &str, width: f32| {
-                        review_layout(ui, text, width, &base, &hunks, &mut placed)
+                    let mut layout = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
+                        review_layout(ui, text.as_str(), width, &base, &hunks, &mut placed)
                     };
                     let mut out = writing::widget(
                         ui,
@@ -382,11 +422,14 @@ pub fn pane(
                             !e.paper_cursor && e.inline.is_none() && e.block.is_none(),
                         );
                     }
-                    let changed = out.response.changed();
+                    let changed = out.response.changed() && candidate.is_none();
                     if changed || out.response.clicked() {
                         e.paper_cursor = false;
                     }
-                    if !crlf {
+                    if let Some(mut c) = candidate {
+                        c.text = text;
+                        ui.data_mut(|d| d.insert_temp(id, c));
+                    } else if !crlf {
                         e.draft = text;
                     } else if changed {
                         let before = e.draft.replace("\r\n", "\n");
@@ -402,27 +445,27 @@ pub fn pane(
                             )
                         };
                         for (index, r) in notes.source_notes(&e.file, &e.draft) {
-                            let first = out.galley.from_ccursor(onscreen(r.start)).rcursor;
-                            let last = out.galley.from_ccursor(onscreen(r.end)).rcursor;
+                            let first = out.galley.layout_from_cursor(onscreen(r.start));
+                            let last = out.galley.layout_from_cursor(onscreen(r.end));
                             for n in first.row..=last.row {
                                 let row = &out.galley.rows[n];
                                 let l = if n == first.row {
                                     row.x_offset(first.column)
                                 } else {
-                                    row.rect.left()
+                                    row.rect().left()
                                 };
                                 let end = if n == last.row {
                                     row.x_offset(last.column)
                                 } else {
-                                    row.rect.right()
+                                    row.rect().right()
                                 };
                                 if end > l {
                                     notes.underline(
                                         ui,
                                         index,
                                         egui::Rect::from_min_max(
-                                            egui::pos2(l, row.rect.top()),
-                                            egui::pos2(end, row.rect.bottom()),
+                                            egui::pos2(l, row.rect().top()),
+                                            egui::pos2(end, row.rect().bottom()),
                                         )
                                         .translate(out.galley_pos.to_vec2()),
                                     );
@@ -435,7 +478,7 @@ pub fn pane(
                     {
                         notes.caret_screen = Some(
                             out.galley
-                                .pos_from_ccursor(sel.primary)
+                                .pos_from_cursor(sel.primary)
                                 .translate(out.galley_pos.to_vec2())
                                 .right_bottom(),
                         );
@@ -452,11 +495,11 @@ pub fn pane(
                             && !p.rows.is_empty()
                         {
                             let r = egui::Rect::from_min_max(
-                                egui::pos2(left, out.galley_pos.y + row.rect.top()),
+                                egui::pos2(left, out.galley_pos.y + row.rect().top()),
                                 egui::pos2(
                                     end_x,
                                     out.galley_pos.y
-                                        + out.galley.rows[p.rows.end - 1].rect.bottom(),
+                                        + out.galley.rows[p.rows.end - 1].rect().bottom(),
                                 ),
                             );
                             background.push(egui::Shape::rect_filled(r, 0., NEW));
@@ -532,20 +575,18 @@ pub fn pane(
                     let mut number = 1;
                     let mut start = true;
                     for row in &out.galley.rows {
-                        let y = out.galley_pos.y + row.rect.center().y;
+                        let y = out.galley_pos.y + row.rect().center().y;
                         if start
                             && y >= ui.clip_rect().top() - 12.
                             && y <= ui.clip_rect().bottom() + 12.
                         {
-                            if prefs.numbers {
-                                ui.painter().text(
-                                    egui::pos2(left + gutter - 2., y),
-                                    egui::Align2::RIGHT_CENTER,
-                                    number.to_string(),
-                                    FontId::monospace(12.),
-                                    Color32::from_rgb(139, 153, 170),
-                                );
-                            }
+                            ui.painter().text(
+                                egui::pos2(left + gutter - 2., y),
+                                egui::Align2::RIGHT_CENTER,
+                                number.to_string(),
+                                FontId::monospace(12.),
+                                Color32::from_rgb(139, 153, 170),
+                            );
                         }
                         start = row.ends_with_newline;
                         if start {

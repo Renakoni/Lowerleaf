@@ -39,6 +39,11 @@ impl App {
                     }
                 }
             }
+            if let Some(batch) = &mut self.eps
+                && batch.show(ctx, e)
+            {
+                self.eps = None;
+            }
             if let Some(settings) = &mut self.settings {
                 match settings.show(ctx, e, &mut self.prefs, &mut self.zoom) {
                     Ok(true) => self.settings = None,

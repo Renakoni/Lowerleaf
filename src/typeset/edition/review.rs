@@ -204,16 +204,17 @@ impl Edition {
                     {
                         continue;
                     }
-                    let tex = original
-                        .raster_named(old.page, &AtomicBool::new(false), "original")
-                        .ok()
-                        .map(|image| {
-                            ctx.load_texture(
-                                "original-proof",
-                                image,
-                                eframe::egui::TextureOptions::LINEAR,
-                            )
-                        });
+                    let tex =
+                        original
+                            .raster(old.page, &AtomicBool::new(false))
+                            .ok()
+                            .map(|image| {
+                                ctx.load_texture(
+                                    "original-proof",
+                                    image,
+                                    eframe::egui::TextureOptions::LINEAR,
+                                )
+                            });
                     original
                         .review_textures
                         .lock()

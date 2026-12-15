@@ -2,6 +2,10 @@ mod commands;
 mod convert;
 mod dialogs;
 mod editing;
+#[cfg(test)]
+#[path = "../../research/bench/editor.rs"]
+mod editor_bench;
+mod eps;
 mod export;
 mod frame;
 pub(crate) mod insert;
@@ -16,13 +20,14 @@ mod source;
 mod symbols;
 mod theme;
 mod toolbar;
+mod tools;
 mod versions;
 mod writing;
 
 use self::{
     editing::{View, active_widget_id, block_id, editing_id, writing_id},
     insert::Target,
-    preferences::Preferences,
+    preferences::{Preferences, Zoom},
     settings::Settings,
 };
 use crate::{
@@ -52,8 +57,8 @@ pub struct App {
     view: View,
     focus: bool,
     format: Option<Format>,
-    zoom: f32,
-    details: bool,
+    zoom: Zoom,
+    tools: tools::Tools,
     message: Option<String>,
     nav: navigator::Navigator,
     versions: versions::Versions,
@@ -67,6 +72,7 @@ pub struct App {
     symbols: symbols::Palette,
     settings: Option<Settings>,
     convert: Option<convert::Convert>,
+    eps: Option<eps::Batch>,
     info: Option<Info>,
     edit_key: Option<(egui::Id, Key)>,
     proof_history: Option<(PathBuf, String)>,
@@ -85,8 +91,8 @@ impl App {
             view: View::Source,
             focus: true,
             format: None,
-            zoom: 1.,
-            details: false,
+            zoom: Zoom::Width,
+            tools: Default::default(),
             message: None,
             nav: Default::default(),
             versions: Default::default(),
@@ -100,6 +106,7 @@ impl App {
             symbols: Default::default(),
             settings: None,
             convert: None,
+            eps: None,
             info: None,
             edit_key: None,
             proof_history: None,
@@ -140,6 +147,7 @@ impl App {
         self.paper_table = None;
         self.settings = None;
         self.convert = None;
+        self.eps = None;
         self.info = None;
         self.proof_history = None;
         self.edit_key = None;
@@ -160,7 +168,7 @@ impl App {
         self.view = view;
         self.focus = true;
         self.zoom = self.prefs.zoom;
-        self.details = false;
+        self.tools = Default::default();
         self.format = None;
     }
     fn perform(&mut self, action: Next, ctx: &Gui) -> Result<()> {
@@ -238,7 +246,7 @@ impl App {
 
     pub(crate) fn activity_bar(&mut self, ctx: &Gui) {
         if self.editor.is_some()
-            && let Some(open) = self.nav.rail(ctx, self.prefs.sidebar)
+            && let Some(open) = self.nav.rail(ctx, self.prefs.sidebar, &mut self.tools)
         {
             let result = self.set_sidebar(ctx, open);
             self.record(result);

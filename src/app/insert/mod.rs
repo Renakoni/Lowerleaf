@@ -122,7 +122,7 @@ impl Target {
         let state = egui::TextEdit::load_state(ctx, id)
             .and_then(|s| s.cursor.char_range())
             .context("请先点击要插入的位置")?;
-        let [a, b] = state.sorted();
+        let [a, b] = state.sorted_cursors();
         let chars = a.index..b.index;
         let range = if paper {
             if let Some(edit) = &e.inline {

@@ -1,0 +1,37 @@
+% One-column articles, without writes to an aux file.
+\nofiles
+\begin{document}
+\makeatletter
+\ifdefined\XeTeXversion
+  \def\LLtag{\special{pdf:literal direct /LLPAGE\LLserial:\the\LLpages\space BMC EMC}}
+  \def\LLpad{\special{pdf:literal direct /LLdrain << /Text (\LLnoise) >> DP}}
+\else
+  \ifdefined\directlua
+    \def\LLliteral{\pdfextension literal page}
+  \else
+    \def\LLliteral{\pdfliteral page}
+  \fi
+  \def\LLtag{\LLliteral{\@percentchar LLPAGE\LLserial:\the\LLpages}}
+  \def\LLpad{\LLliteral{\@percentchar LLdrain \LLnoise}}
+\fi
+\def\LLnoise{abcdef0123456789}
+\count@=0
+\loop\edef\LLnoise{\LLnoise\LLnoise}\advance\count@ by 1\ifnum\count@<10\repeat
+\newcount\LLpages
+\def\LLflush{\csname tex_shipout:D\endcsname\vbox{\LLpad}}
+\AddToHook{shipout/background}{\global\advance\LLpages by1\relax\LLtag}
+\def\LLnext{%
+  \begingroup
+  \global\LLpages=0\global\c@page=1\global\c@figure=0
+  \input{llbody.tex}\par\clearpage
+  \LLflush\ifdefined\XeTeXversion\LLflush\fi
+  \typeout{LLPAGES \the\LLpages}\endgroup}
+\def\LLloop{%
+  \typeout{LLREADY}\read-1 to\LLrun
+  \ifnum\LLrun=1
+    \LLnext
+    \expandafter\LLloop
+  \fi}
+\makeatother
+\LLloop
+\end{document}

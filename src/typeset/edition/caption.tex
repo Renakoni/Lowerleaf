@@ -1,0 +1,25 @@
+\nofiles
+\begin{document}
+\makeatletter
+\newcount\LLrows
+\newcount\LLid
+\newbox\LLpage
+\ifdefined\directlua
+  \def\LLend{\pdfextension literal direct{\@percentchar LLEND\the\LLid}}
+\else
+  \def\LLend{\pdfliteral direct{\@percentchar LLEND\the\LLid}}
+\fi
+\long\def\LLone#1#2#3#4{%
+  \begingroup
+  \setbox\LLpage=\vtop{\hsize=#3sp\relax\linewidth=\hsize\columnwidth=\hsize
+    \@parboxrestore\parindent=0pt\relax#4\par\global\LLrows=\prevgraf}%
+  \typeout{LLSIZE \number\ht\LLpage,\number\dp\LLpage,\number\LLrows}%
+  \hoffset=\dimexpr#1sp-1in\relax\voffset=\dimexpr#2sp-1in-\ht\LLpage\relax
+  \global\advance\LLid by 1\relax
+  \csname tex_shipout:D\endcsname\vbox{\box\LLpage\LLend}%
+  \endgroup}
+\def\LLloop{%
+  \typeout{LLREADY}%
+  \read-1 to\LLgo
+  \input{pair.tex}%
+  \LLloop}

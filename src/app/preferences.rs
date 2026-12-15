@@ -2,6 +2,14 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::PathBuf};
 
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum Zoom {
+    #[default]
+    Width,
+    Page,
+    Scale(f32),
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -10,17 +18,17 @@ pub struct Preferences {
     pub outline_collapsed: bool,
     pub numbers: bool,
     pub font_size: f32,
-    pub zoom: f32,
+    pub zoom: Zoom,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             sidebar: false,
-            outline_height: 200.,
+            outline_height: 0.,
             outline_collapsed: false,
             numbers: true,
             font_size: 14.,
-            zoom: 1.,
+            zoom: Zoom::Width,
         }
     }
 }
@@ -37,10 +45,26 @@ impl Preferences {
         let mut p: Self = Self::path()
             .ok()
             .and_then(|p| fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|mut settings| {
+                // Numeric zoom identifies settings with the old fixed outline default.
+                if let Some(n) = settings["zoom"].as_f64() {
+                    settings["zoom"] = if n == 1. {
+                        serde_json::json!(Zoom::Width)
+                    } else {
+                        serde_json::json!(Zoom::Scale(n as f32))
+                    };
+                    if settings["outline_height"].as_f64() == Some(200.) {
+                        settings["outline_height"] = 0.into();
+                    }
+                }
+                serde_json::from_value(settings).ok()
+            })
             .unwrap_or_default();
         p.font_size = p.font_size.clamp(11., 24.);
-        p.zoom = p.zoom.clamp(0.55, 2.5);
+        if let Zoom::Scale(scale) = &mut p.zoom {
+            *scale = scale.clamp(0.25, 4.);
+        }
         p
     }
     pub fn save(&self) -> Result<()> {

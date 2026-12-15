@@ -77,7 +77,6 @@ pub(super) fn inline_input(
         let galley = ui.fonts(|f| f.layout_no_wrap(token, font.clone(), INK));
         let caret = galley
             .cursor_from_pos(vec2(fraction * galley.size().x, galley.size().y / 2.))
-            .ccursor
             .index;
         let mut state = egui::text_edit::TextEditState::default();
         state
@@ -98,7 +97,8 @@ pub(super) fn inline_input(
     });
     let commit_key = !ime_event && !edit.composing;
     let original = &edit.proof_text;
-    let mut layout = |ui: &egui::Ui, text: &str, _: f32| {
+    let mut layout = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
+        let text = text.as_str();
         let color = if !edit.docked && text == original {
             Color32::TRANSPARENT
         } else if edit.docked {
@@ -170,7 +170,6 @@ pub(super) fn select_word(
                 ui.fonts(|f| f.layout_no_wrap(mapping::printed(&w.text), font.clone(), INK));
             let at = galley
                 .cursor_from_pos(vec2(fraction * galley.size().x, galley.size().y / 2.))
-                .ccursor
                 .index
                 .min(count);
             let font_size =
@@ -180,6 +179,7 @@ pub(super) fn select_word(
             {
                 e.block = Some(crate::editor::PaperBlock {
                     range: linespan,
+                    whole_body: false,
                     anchor,
                     font_size,
                     caret: Some(offset + at),

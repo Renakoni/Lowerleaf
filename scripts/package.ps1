@@ -27,6 +27,10 @@ try {
     $share = Join-Path $bundle 'engine/share/rtex/tex'
     New-Item -ItemType Directory -Path $bin,$share -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $meta.target_directory 'release/lowerleaf.exe') -Destination (Join-Path $bundle 'Lowerleaf.exe') -Force
+    Copy-Item -LiteralPath (Join-Path $project 'assets/LICENSE-stet-fonts.txt') -Destination $bundle -Force
+    Copy-Item -LiteralPath (Join-Path $project 'assets/LICENSE-lopdf.txt') -Destination $bundle -Force
+    Copy-Item -LiteralPath (Join-Path $project 'assets/LICENSE-encoding_rs.txt') -Destination $bundle -Force
+    Copy-Item -LiteralPath (Join-Path $project 'assets/fontdone') -Destination $bundle -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $engine 'bin/rtex.exe') -Destination $bin -Force
     Get-ChildItem -LiteralPath (Join-Path $engine 'share/rtex/tex') | Copy-Item -Destination $share -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $engine 'LICENSE') -Destination (Join-Path $bundle 'engine/LICENSE') -Force

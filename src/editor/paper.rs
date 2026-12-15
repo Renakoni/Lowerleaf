@@ -70,6 +70,7 @@ impl Inline {
 
 pub struct PaperBlock {
     pub range: Range<usize>,
+    pub whole_body: bool,
     pub anchor: [f32; 3],
     pub font_size: f32,
     pub caret: Option<usize>,
@@ -77,6 +78,16 @@ pub struct PaperBlock {
 }
 
 impl PaperBlock {
+    pub fn body_anchor(page: &mapping::Page, margin: f32) -> [f32; 3] {
+        let bottom = page
+            .words
+            .iter()
+            .filter(|w| w.bounds[1] < page.size[1] * 0.88)
+            .map(|w| w.bounds[3])
+            .fold(margin + 12., f32::max);
+        [margin, margin, bottom]
+    }
+
     // PDF extractors often put the generated section number in its own block.
     // Include that adjacent box in the area replaced by the editable title.
     pub fn line_band(
@@ -141,6 +152,11 @@ impl PaperBlock {
             return None;
         }
         let active = source.get(self.range.clone())?.trim_end();
+        // A new manuscript is edited from the text area's origin. The first
+        // printed glyph may be indented or centered, or there may be no ink yet.
+        if self.whole_body && page == 0 && doc.pages.len() == 1 {
+            return Some(Self::body_anchor(&doc.pages[0], self.anchor[0]));
+        }
         let n = source[..self.range.start]
             .bytes()
             .filter(|b| *b == b'\n')

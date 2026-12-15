@@ -3,7 +3,6 @@ use std::fs;
 
 pub(super) const INK: Color32 = Color32::from_rgb(35, 45, 42);
 pub(super) const GREEN: Color32 = Color32::from_rgb(30, 109, 87);
-pub(super) const DESK: Color32 = Color32::from_rgb(208, 214, 218);
 pub(super) const RAIL_WIDTH: f32 = 42.;
 pub(super) const CHROME: Color32 = Color32::from_rgb(33, 37, 41);
 pub(super) const PANEL: Color32 = Color32::from_rgb(40, 45, 49);

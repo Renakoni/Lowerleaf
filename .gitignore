@@ -1,2 +1,16 @@
 /target/
 /dist/
+/.playwright-mcp/
+
+# Local research drafts, surveys, benchmark scripts, and raw results
+/FEASIBILITY.zh-CN.md
+/HANDOFF.md
+/research/*
+!/research/bench/
+/research/bench/*
+!/research/bench/editor.rs
+!/research/bench/keys.rs
+!/research/bench/maps.rs
+
+__pycache__/
+*.pyc

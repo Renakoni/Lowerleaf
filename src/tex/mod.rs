@@ -199,10 +199,34 @@ pub(crate) fn update_prose(raw: &str, old: &str, new: &str, offsets: &[usize]) -
     result
 }
 
-pub fn byte_index(text: &str, index: usize) -> usize {
-    text.char_indices()
+pub fn byte_index(text: &str, mut index: usize) -> usize {
+    // Each scalar takes at least one byte. Count a guaranteed prefix with
+    // the standard library's bulk counter, then advance through the residue.
+    let mut at = 0usize;
+    while index >= 4 && at < text.len() {
+        let end = text.floor_char_boundary(at.saturating_add(index));
+        index -= text[at..end].chars().count();
+        at = end;
+    }
+    text[at..]
+        .char_indices()
         .nth(index)
-        .map_or(text.len(), |(i, _)| i)
+        .map_or(text.len(), |(i, _)| at + i)
+}
+
+#[test]
+fn byte_index_matches_unicode_scalar_offsets() {
+    for s in ["", "a\r\n中🙂\u{301}é", &"字✨🚀\\foo{分隔}\n".repeat(300)] {
+        for (i, offset) in s
+            .char_indices()
+            .map(|(n, _)| n)
+            .chain([s.len(); 3])
+            .enumerate()
+        {
+            assert_eq!(byte_index(s, i), offset);
+        }
+        assert_eq!(byte_index(s, usize::MAX), s.len());
+    }
 }
 
 pub(crate) fn displayed(tex: &str) -> (String, Vec<usize>) {

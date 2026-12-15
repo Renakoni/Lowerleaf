@@ -25,7 +25,8 @@ pub fn active_widget_id(e: &Editor, blank: bool) -> egui::Id {
 }
 
 pub fn writing_id(e: &Editor) -> egui::Id {
-    egui::Id::new(("writing", &e.root, &e.file, e.edit_epoch))
+    let start = crate::tex::body(&e.draft, e.file != e.main).map_or(0, |body| body.start);
+    block_id(e, start)
 }
 
 pub fn block_id(e: &Editor, start: usize) -> egui::Id {
@@ -73,10 +74,9 @@ pub(crate) fn place_cursor(
     if focus {
         out.response.request_focus();
     }
-    let cursor = out.galley.from_ccursor(a);
     ui.scroll_to_rect(
         out.galley
-            .pos_from_cursor(&cursor)
+            .pos_from_cursor(a)
             .translate(out.galley_pos.to_vec2()),
         Some(egui::Align::Center),
     );

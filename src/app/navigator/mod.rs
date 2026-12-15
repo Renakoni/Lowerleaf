@@ -177,6 +177,7 @@ pub struct Navigator {
     snapshot: Option<Arc<Inputs>>,
     tree: Folder,
     outline: Outline,
+    structure: [usize; 4],
     outline_jump: Option<(egui::Id, View, usize)>,
     active: PathBuf,
     last_text: String,
@@ -187,7 +188,12 @@ impl Navigator {
         self.focus_query = self.tab == Tab::Search;
     }
 
-    pub fn rail(&mut self, ctx: &egui::Context, expanded: bool) -> Option<bool> {
+    pub fn rail(
+        &mut self,
+        ctx: &egui::Context,
+        expanded: bool,
+        tools: &mut super::tools::Tools,
+    ) -> Option<bool> {
         egui::SidePanel::left("activity-bar")
             .exact_width(crate::app::theme::RAIL_WIDTH)
             .resizable(false)
@@ -198,14 +204,7 @@ impl Navigator {
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 3.;
-                let mut visibility = None;
-                for (tab, label) in [
-                    (Tab::Files, "工程文件"),
-                    (Tab::Search, "搜索"),
-                    (Tab::History, "版本历史"),
-                    (Tab::Review, "批注"),
-                ] {
-                    let selected = expanded && self.tab == tab;
+                let button = |ui: &mut egui::Ui, label: &str, selected: bool| {
                     let (rect, response) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 34.),
                         egui::Sense::click(),
@@ -233,21 +232,53 @@ impl Navigator {
                             egui::StrokeKind::Inside,
                         );
                     }
-                    tab.icon(
-                        ui.painter(),
+                    let color = if selected {
+                        ui.visuals().hyperlink_color
+                    } else if response.hovered() || response.has_focus() {
+                        visuals.fg_stroke.color
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    (
                         rect.center(),
-                        if selected {
-                            ui.visuals().hyperlink_color
-                        } else if response.hovered() || response.has_focus() {
-                            visuals.fg_stroke.color
-                        } else {
-                            ui.visuals().weak_text_color()
-                        },
-                    );
-                    if response.on_hover_text(label).clicked() {
+                        color,
+                        response.on_hover_text(label).clicked(),
+                    )
+                };
+                let mut visibility = None;
+                for (tab, label) in [
+                    (Tab::Files, "工程文件"),
+                    (Tab::Search, "搜索"),
+                    (Tab::History, "版本历史"),
+                    (Tab::Review, "批注"),
+                ] {
+                    let selected = expanded && self.tab == tab;
+                    let (center, color, clicked) = button(ui, label, selected);
+                    tab.icon(ui.painter(), center, color);
+                    if clicked {
                         self.tab = tab;
                         visibility = Some(!selected);
                     }
+                }
+                ui.add_space(5.);
+                ui.separator();
+                ui.add_space(5.);
+                let (center, color, clicked) = button(ui, "信息与日志", tools.open);
+                for x in [-4.5, 4.5] {
+                    for y in [-4.5, 4.5] {
+                        ui.painter().rect_stroke(
+                            egui::Rect::from_center_size(
+                                center + egui::vec2(x, y),
+                                egui::Vec2::splat(7.),
+                            ),
+                            1.5,
+                            (1.4, color),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+                if clicked {
+                    tools.open = !tools.open;
                 }
                 visibility
             })
@@ -335,6 +366,11 @@ impl Navigator {
         entries.into_iter().collect()
     }
 
+    pub(super) fn structure(&mut self, e: &Editor) -> [usize; 4] {
+        self.update(e);
+        self.structure
+    }
+
     fn update(&mut self, e: &Editor) {
         let Some(inputs) = &e.inputs else { return };
         let changed = self
@@ -354,16 +390,22 @@ impl Navigator {
         if changed || self.active != e.file || self.last_text != e.draft {
             self.active = e.file.clone();
             self.last_text.clone_from(&e.draft);
-            let mut headings = Vec::new();
+            let mut index = index::Structure::default();
             outline(
                 &e.main,
                 &inputs.texts,
                 &e.file,
                 &e.draft,
                 &mut HashSet::new(),
-                &mut headings,
+                &mut index,
             );
-            self.outline.replace(headings, &e.root, &e.main);
+            self.structure = [
+                index.headings.len(),
+                index.figures,
+                index.tables,
+                index.equations,
+            ];
+            self.outline.replace(index.headings, &e.root, &e.main);
             self.refs.clear();
             for (p, s) in &inputs.texts {
                 if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bib")) {
@@ -522,14 +564,14 @@ impl Navigator {
                         ui.menu_button("＋", |ui| {
                             if ui.button("新建文件…").clicked() {
                                 self.new_file();
-                                ui.close_menu();
+                                ui.close_kind(egui::UiKind::Menu);
                             }
                             if ui.button("新建文件夹…").clicked() {
                                 self.new_folder();
-                                ui.close_menu();
+                                ui.close_kind(egui::UiKind::Menu);
                             }
                             if ui.button("导入文件…").clicked() {
-                                ui.close_menu();
+                                ui.close_kind(egui::UiKind::Menu);
                                 self.import_file();
                             }
                             if ui
@@ -540,7 +582,7 @@ impl Navigator {
                                 .clicked()
                             {
                                 self.dialog = Some(Dialog::Master(e.file.clone()));
-                                ui.close_menu();
+                                ui.close_kind(egui::UiKind::Menu);
                             }
                         });
                     });
