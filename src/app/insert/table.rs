@@ -1,4 +1,5 @@
 use super::Target;
+use crate::i18n::Text;
 use crate::{app::editing::disk_offset, editor::Editor, typeset::mapping};
 use anyhow::Result;
 use eframe::egui;
@@ -55,8 +56,8 @@ impl PaperTable {
         let mut done = false;
         let panel = ui.group(|ui| {
             ui.horizontal(|ui| {
-                ui.label("表格");
-                done = ui.small_button("完成").clicked();
+                ui.label(Text::Table.get());
+                done = ui.small_button(Text::Done.get()).clicked();
             });
             egui::ScrollArea::both()
                 .id_salt("current-table")
@@ -132,6 +133,10 @@ impl Target {
         cols: usize,
     ) -> Result<Option<PaperTable>> {
         self.valid(e)?;
+        if e.typst_source() {
+            self.typst_table(ctx, e, rows, cols)?;
+            return Ok(None);
+        }
         let at = self.block_insertion(e)?;
         let mut table = PaperTable {
             file: e.file.clone(),

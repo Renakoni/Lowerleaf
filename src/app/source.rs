@@ -1,14 +1,14 @@
+mod folds;
 mod layout;
+mod pairs;
+mod typst;
 
+use crate::i18n::Text;
 use crate::{
-    app::editing::{disk_offset, editing_id},
-    app::toolbar::Icon,
-    app::writing,
-    editor::Editor,
-    project::revisions::Change,
+    app::editing::disk_offset, app::writing, editor::Editor, project::revisions::Change,
     tex::Format,
 };
-use eframe::egui::{self, Color32, FontId, RichText};
+use eframe::egui::{self, Color32, FontId};
 
 use std::{ops::Range, sync::Arc};
 
@@ -219,76 +219,25 @@ fn changed_crlf(src: &mut String, before: &str, after: &str) {
     src.replace_range(range, &after[new].replace('\n', "\r\n"));
 }
 
-// TextEdit uses the working buffer and its undoer for IME candidates. Keep
-// both private until the IME commits, including across a long autosave gap.
-#[derive(Clone, Default)]
-struct Candidate {
-    saved: egui::text_edit::TextEditState,
-    text: String,
-}
-
-fn candidate(ui: &egui::Ui, id: egui::Id, e: &Editor) -> Option<Candidate> {
-    use egui::{Event, ImeEvent};
-    let previous = ui.data_mut(|d| d.remove_temp::<Candidate>(id));
-    let focused = ui.memory(|m| m.has_focus(id));
-    let load = || egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-    if focused && e.composing {
-        return Some(previous.unwrap_or_else(|| {
-            let saved = load();
-            let mut temporary = egui::text_edit::TextEditState::default();
-            temporary.cursor = saved.cursor;
-            temporary.store(ui.ctx(), id);
-            Candidate {
-                saved,
-                text: e.draft.replace("\r\n", "\n"),
-            }
-        }));
-    }
-    if let Some(previous) = previous {
-        previous.saved.store(ui.ctx(), id);
-    }
-    if focused
-        && ui.input_mut(|i| {
-            // An empty preedit can precede the first candidate or cancel the
-            // last one. Let only a commit replace the original selection.
-            i.events
-                .retain(|ev| !matches!(ev, Event::Ime(ImeEvent::Preedit(_))));
-            // TextEdit checks each commit against the caret at Enabled. Two
-            // commits delivered in one frame have different starting positions.
-            let count = i.events.len();
-            for at in (0..count).rev() {
-                if matches!(i.events[at], Event::Ime(ImeEvent::Commit(_))) {
-                    i.events.insert(at, Event::Ime(ImeEvent::Enabled));
-                }
-            }
-            i.events.len() != count
-        })
-    {
-        let mut state = load();
-        if let Some(cursor) = state.cursor.char_range() {
-            let mut undo = state.undoer();
-            undo.add_undo(&(cursor, e.draft.replace("\r\n", "\n")));
-            state.set_undoer(undo);
-            state.store(ui.ctx(), id);
-        }
-    }
-    None
-}
-
 pub fn pane(
     ui: &mut egui::Ui,
     e: &mut Editor,
+    file: &std::path::Path,
     focus: bool,
     format: Option<Format>,
     prefs: &crate::app::preferences::Preferences,
-    notes: &mut crate::app::review::Review,
-) -> bool {
-    let source_click =
-        ui.rect_contains_pointer(ui.max_rect()) && ui.input(|i| i.pointer.primary_clicked());
+    nav: &mut super::navigator::Navigator,
+) {
+    let active = e.file == file;
+    let search_jump = active && nav.local.show(ui, e);
+    let notes = &mut nav.reviews;
+    let source_click = active
+        && ui.rect_contains_pointer(ui.max_rect())
+        && ui.input(|i| i.pointer.primary_clicked());
     if source_click {
         if let Err(err) = e.apply() {
             e.status = err.to_string();
-            return false;
+            return;
         }
         e.block = None;
         e.paper_cursor = false;
@@ -297,46 +246,8 @@ pub fn pane(
         egui::TextStyle::Monospace,
         FontId::monospace(prefs.font_size),
     );
-    let mut forward = false;
-    let width = ui.available_width();
-    let header = ui.allocate_ui_with_layout(
-        egui::vec2(width, 24.),
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            let ready = !e.pending
-                && !e.dirty()
-                && e.error.is_none()
-                && !e.conflict
-                && crate::project::is_tex(&e.file);
-            forward = ui
-                .add_enabled_ui(ready, |ui| {
-                    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                    ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                    Icon::Locate.button(
-                        ui,
-                        if width >= 310. { "定位排版" } else { "" },
-                        "定位当前源码行 · Ctrl+J",
-                        false,
-                    )
-                })
-                .inner
-                .clicked();
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(RichText::new(e.file.to_string_lossy()).size(14.).strong())
-                        .truncate(),
-                )
-                .on_hover_text(e.root.join(&e.file).display().to_string());
-            });
-        },
-    );
-    ui.painter().hline(
-        header.response.rect.x_range(),
-        header.response.rect.bottom(),
-        ui.visuals().widgets.noninteractive.bg_stroke,
-    );
     let mut decision = None;
-    let (hunks, base) = if e.reviewing && !e.revisions.pending.is_empty() {
+    let (hunks, base) = if active && e.reviewing && !e.revisions.pending.is_empty() {
         let byte = |i: usize| e.base.get(..i).map(|s| s.len() - s.matches("\r\n").count());
         let hunks: Vec<_> = e
             .revisions
@@ -352,7 +263,7 @@ pub fn pane(
             .filter(|c| c.file == e.file && !hunks.iter().any(|(h, _)| h.id == c.id))
         {
             ui.push_id(&c.id, |ui| {
-                egui::CollapsingHeader::new("待核对的段落建议")
+                egui::CollapsingHeader::new(Text::PendingSuggestions.get())
                     .default_open(e.selected_change.as_ref() == Some(&c.id))
                     .show(ui, |ui| {
                         ui.monospace(format!("− {}\n+ {}", c.old.trim_end(), c.new.trim_end()));
@@ -369,17 +280,60 @@ pub fn pane(
         (Vec::new(), String::new())
     };
     egui::ScrollArea::vertical()
-        .id_salt(("source-scroll", &e.root, &e.file))
+        .id_salt(("source-scroll", &e.root, file))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 let left = ui.cursor().left();
-                let gutter = 14. + 8. * (e.draft.lines().count().max(10).ilog10() + 1) as f32;
-                if prefs.numbers || !hunks.is_empty() {
+                let displayed = if active {
+                    &e.draft
+                } else if let Some(t) = e.inputs.as_ref().and_then(|v| v.texts.get(file)) {
+                    t
+                } else {
+                    ui.weak(Text::Reading.get());
+                    return;
+                };
+                let gutter = 14. + 8. * (displayed.lines().count().max(10).ilog10() + 1) as f32;
+                let gutter = if active && !e.reviewing {
+                    gutter + 13.
+                } else {
+                    gutter
+                };
+                if active || prefs.numbers || !hunks.is_empty() {
                     ui.add_space(gutter);
                 }
                 ui.vertical(|ui| {
-                    let id = editing_id(e);
+                    let id = super::editing::source_id(e, file);
+                    if !active {
+                        // A selectable, immutable buffer makes the first press on the
+                        // other pane land at the intended character on focus transfer.
+                        let source = &e.inputs.as_ref().unwrap().texts[file];
+                        let normalized;
+                        let mut read_only = if source.contains("\r\n") {
+                            normalized = source.replace("\r\n", "\n");
+                            normalized.as_str()
+                        } else {
+                            source.as_str()
+                        };
+                        let mut layouter =
+                            |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
+                                if crate::project::is_typst(file) {
+                                    typst::layout(ui, text.as_str(), width)
+                                } else {
+                                    layout::layout(ui, text.as_str(), width)
+                                }
+                            };
+                        let out = egui::TextEdit::multiline(&mut read_only)
+                            .id(id)
+                            .frame(false)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(30)
+                            .layouter(&mut layouter)
+                            .show(ui);
+                        line_numbers(ui, prefs, &out, left, gutter);
+                        return;
+                    }
                     let crlf = e.draft.contains("\r\n");
                     let jump = e.jump.take().and_then(|r| {
                         let offset = |i| {
@@ -389,7 +343,7 @@ pub fn pane(
                         };
                         Some(offset(r.start)?..offset(r.end)?)
                     });
-                    let mut candidate = candidate(ui, id, e);
+                    let mut candidate = writing::candidate(ui, id, e.composing, &e.draft);
                     let mut text = if let Some(c) = &mut candidate {
                         std::mem::take(&mut c.text)
                     } else if crlf {
@@ -397,10 +351,29 @@ pub fn pane(
                     } else {
                         std::mem::take(&mut e.draft)
                     };
+                    let writable = e.inline.is_none() && e.block.is_none() && !e.conflict;
+                    let paired = prefs.auto_pair
+                        && writable
+                        && candidate.is_none()
+                        && !e.composing
+                        && format.is_none()
+                        && jump.is_none()
+                        && pairs::input(ui, id, &mut text, crate::project::is_typst(file));
+                    let folds = (!e.reviewing && !e.typst_source())
+                        .then(|| folds::Folds::load(ui, id, &text, jump.as_ref()));
                     let back = ui.painter().add(egui::Shape::Noop);
                     let mut placed = Vec::new();
                     let mut layout = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
-                        review_layout(ui, text.as_str(), width, &base, &hunks, &mut placed)
+                        let galley = if crate::project::is_typst(file) {
+                            typst::layout(ui, text.as_str(), width)
+                        } else {
+                            review_layout(ui, text.as_str(), width, &base, &hunks, &mut placed)
+                        };
+                        if let Some(f) = &folds {
+                            f.layout(galley, text.as_str())
+                        } else {
+                            galley
+                        }
                     };
                     let mut out = writing::widget(
                         ui,
@@ -409,7 +382,7 @@ pub fn pane(
                         writing::WidgetLayout::Source(&mut layout),
                         focus,
                         format,
-                        e.inline.is_none() && e.block.is_none() && !e.conflict,
+                        writable,
                     );
                     if let Some(range) = jump
                         && !out.response.changed()
@@ -419,10 +392,13 @@ pub fn pane(
                             &text,
                             range,
                             ui,
-                            !e.paper_cursor && e.inline.is_none() && e.block.is_none(),
+                            !search_jump
+                                && !e.paper_cursor
+                                && e.inline.is_none()
+                                && e.block.is_none(),
                         );
                     }
-                    let changed = out.response.changed() && candidate.is_none();
+                    let changed = (paired || out.response.changed()) && candidate.is_none();
                     if changed || out.response.clicked() {
                         e.paper_cursor = false;
                     }
@@ -553,11 +529,11 @@ pub fn pane(
                                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
                             |ui| {
                                 ui.small(if c.old.is_empty() {
-                                    "新增段落"
+                                    Text::AddedParagraph.get()
                                 } else if c.new.is_empty() {
-                                    "删除段落"
+                                    Text::DeletedParagraph.get()
                                 } else {
-                                    "段落修订"
+                                    Text::ChangedParagraph.get()
                                 });
                                 if let Some(accept) = crate::app::review::decisions(
                                     ui,
@@ -569,30 +545,13 @@ pub fn pane(
                         );
                     }
                     ui.painter().set(back, egui::Shape::Vec(background));
-                    if !prefs.numbers {
-                        return;
+                    if !changed && !e.composing {
+                        nav.local.highlight(ui, &out, &e.draft);
                     }
-                    let mut number = 1;
-                    let mut start = true;
-                    for row in &out.galley.rows {
-                        let y = out.galley_pos.y + row.rect().center().y;
-                        if start
-                            && y >= ui.clip_rect().top() - 12.
-                            && y <= ui.clip_rect().bottom() + 12.
-                        {
-                            ui.painter().text(
-                                egui::pos2(left + gutter - 2., y),
-                                egui::Align2::RIGHT_CENTER,
-                                number.to_string(),
-                                FontId::monospace(12.),
-                                Color32::from_rgb(139, 153, 170),
-                            );
-                        }
-                        start = row.ends_with_newline;
-                        if start {
-                            number += 1;
-                        }
+                    if let Some(folds) = folds {
+                        folds.gutter(ui, &out, left);
                     }
+                    line_numbers(ui, prefs, &out, left, gutter);
                 });
             });
         });
@@ -601,5 +560,38 @@ pub fn pane(
     {
         e.status = err.to_string();
     }
-    forward
+}
+
+fn line_numbers(
+    ui: &egui::Ui,
+    prefs: &crate::app::preferences::Preferences,
+    out: &egui::text_edit::TextEditOutput,
+    left: f32,
+    gutter: f32,
+) {
+    if !prefs.numbers {
+        return;
+    }
+    let mut number = 1;
+    let mut start = true;
+    for row in &out.galley.rows {
+        let y = out.galley_pos.y + row.rect().center().y;
+        if start
+            && row.size.y > 0.
+            && y >= ui.clip_rect().top() - 12.
+            && y <= ui.clip_rect().bottom() + 12.
+        {
+            ui.painter().text(
+                egui::pos2(left + gutter - 2., y),
+                egui::Align2::RIGHT_CENTER,
+                number.to_string(),
+                FontId::monospace(12.),
+                Color32::from_rgb(139, 153, 170),
+            );
+        }
+        start = row.ends_with_newline;
+        if start {
+            number += 1;
+        }
+    }
 }

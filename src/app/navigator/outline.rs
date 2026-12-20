@@ -1,5 +1,6 @@
 use super::index::Heading;
 use crate::app::preferences::Preferences;
+use crate::i18n::Text;
 use anyhow::Result;
 use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, Sense, Ui, pos2, vec2};
 use std::{collections::HashMap, path::Path};
@@ -10,6 +11,7 @@ const ROW: f32 = 24.;
 
 struct Entry {
     heading: Heading,
+    label: String,
     id: Id,
     depth: usize,
     branch: bool,
@@ -28,7 +30,7 @@ impl Outline {
         let mut occurrences = HashMap::<Id, usize>::new();
         let mut headings = headings.into_iter().peekable();
         self.entries.clear();
-        while let Some(h) = headings.next() {
+        while let Some(mut h) = headings.next() {
             while parents.last().is_some_and(|(level, _)| *level >= h.level) {
                 parents.pop();
             }
@@ -42,7 +44,12 @@ impl Outline {
             if branch {
                 parents.push((h.level, id));
             }
+            let label = match h.number.take() {
+                Some(n) => format!("{}. {}", n.trim_end_matches('.'), h.title),
+                None => h.title.clone(),
+            };
             self.entries.push(Entry {
+                label,
                 heading: h,
                 id,
                 depth,
@@ -111,7 +118,7 @@ impl Outline {
                 egui::WidgetType::CollapsingHeader,
                 true,
                 !prefs.outline_collapsed,
-                "文档大纲",
+                Text::Outline.get(),
             )
         });
         let color = ui.style().interact(&toggle).fg_stroke.color;
@@ -128,7 +135,7 @@ impl Outline {
         ui.painter().text(
             pos2(header.left() + 23., header.center().y),
             Align2::LEFT_CENTER,
-            "文档大纲",
+            Text::Outline.get(),
             FontId::proportional(14.),
             color,
         );
@@ -185,7 +192,7 @@ impl Outline {
                             egui::WidgetType::SelectableLabel,
                             true,
                             selected,
-                            &entry.heading.title,
+                            &entry.label,
                         )
                     });
                     let color = if selected || response.hovered() || response.has_focus() {
@@ -204,8 +211,7 @@ impl Outline {
                     let indent = (12. + entry.depth as f32 * 16.).min((rect.width() - 46.).max(0.));
                     let x = rect.left() + indent;
                     let room = rect.right() - x - if entry.branch { 23. } else { 5. };
-                    let text: egui::WidgetText =
-                        egui::RichText::new(&entry.heading.title).size(13.).into();
+                    let text: egui::WidgetText = egui::RichText::new(&entry.label).size(13.).into();
                     let galley = text.into_galley(
                         ui,
                         Some(egui::TextWrapMode::Truncate),
@@ -236,7 +242,7 @@ impl Outline {
                     response.on_hover_text(format!(
                         "{} · {}",
                         entry.heading.file.display(),
-                        entry.heading.title
+                        entry.label
                     ));
                 }
             });

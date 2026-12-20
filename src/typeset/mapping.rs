@@ -46,6 +46,134 @@ impl Page {
     }
 }
 
+fn invalid_xml(c: char) -> bool {
+    (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{fffe}' | '\u{ffff}')
+}
+
+// Reuse the native word stream on reopening. Position and text come
+// from the same verified PDF. Paint and hit targets are rebuilt.
+#[cfg(windows)]
+pub(super) fn save_words(pages: &[Page], elapsed: std::time::Duration, key: [u8; 32]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut data = Vec::new();
+    data.extend_from_slice(&(elapsed.as_micros() as u64).to_le_bytes());
+    data.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+    for page in pages {
+        for v in page.size {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        for w in page.words.iter() {
+            for n in [w.text.len() + 1, w.block, w.row] {
+                data.extend_from_slice(&(n as u32).to_le_bytes());
+            }
+            for v in w.bounds {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            data.extend_from_slice(w.text.as_bytes());
+        }
+        data.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let hash = Sha256::new()
+        .chain_update(key)
+        .chain_update(&data)
+        .finalize();
+    data.extend_from_slice(&hash);
+    data
+}
+
+#[cfg(windows)]
+pub(super) fn saved_words(data: &[u8], key: [u8; 32]) -> Option<(Vec<Page>, std::time::Duration)> {
+    use sha2::{Digest, Sha256};
+    let (payload, expected) = data.split_last_chunk::<32>()?;
+    let hash = Sha256::new()
+        .chain_update(key)
+        .chain_update(payload)
+        .finalize();
+    if hash[..] != expected[..] {
+        return None;
+    }
+    let (time, words) = payload.split_first_chunk::<8>()?;
+    let elapsed = std::time::Duration::from_micros(u64::from_le_bytes(*time));
+    Some((word_map(words).ok()?, elapsed))
+}
+
+#[cfg(windows)]
+#[test]
+fn saved_coordinates_require_the_same_proof_and_an_intact_stream() {
+    let page = Page {
+        size: [419.75, 512.5],
+        words: [Word {
+            text: "例 ∇f".into(),
+            bounds: [10.125, 20., 53.75, 32.5],
+            block: 7,
+            row: 9,
+        }]
+        .into(),
+        paint: Default::default(),
+    };
+    let time = std::time::Duration::from_micros(3520);
+    let mut bytes = save_words(std::slice::from_ref(&page), time, [4; 32]);
+    let (read, cost) = saved_words(&bytes, [4; 32]).unwrap();
+    assert_eq!(cost, time);
+    assert_eq!(read[0].size, page.size);
+    let word = &read[0].words[0];
+    assert_eq!(word.text, page.words[0].text);
+    assert_eq!(word.bounds, page.words[0].bounds);
+    assert_eq!((word.block, word.row), (7, 9));
+    assert!(read[0].paint.get().is_none());
+    assert!(saved_words(&bytes, [5; 32]).is_none());
+    assert!(saved_words(&bytes[..12], [4; 32]).is_none());
+    bytes[24] ^= 1;
+    assert!(saved_words(&bytes, [4; 32]).is_none());
+}
+
+// The private extractor writes the same page dimensions, block and row
+// indices and six-decimal coordinates without converting them to XML.
+pub(super) fn word_map(mut input: impl std::io::Read) -> anyhow::Result<Vec<Page>> {
+    use std::io::Read;
+    fn number(input: &mut impl Read) -> std::io::Result<u32> {
+        let mut bytes = [0; 4];
+        input.read_exact(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+    fn coords<const N: usize>(input: &mut impl Read) -> std::io::Result<[f32; N]> {
+        let mut xy = [0.; N];
+        for v in &mut xy {
+            *v = f32::from_bits(number(input)?);
+        }
+        Ok(xy)
+    }
+    let mut pages = Vec::new();
+    for _ in 0..number(&mut input)? {
+        let size = coords(&mut input)?;
+        let mut words = Vec::new();
+        while let Some(len) = number(&mut input)?.checked_sub(1) {
+            let block = number(&mut input)? as usize;
+            let row = number(&mut input)? as usize;
+            let bounds = coords(&mut input)?;
+            let mut text = String::new();
+            let got = (&mut input).take(len.into()).read_to_string(&mut text)?;
+            anyhow::ensure!(got == len as usize, "PDF 文字记录不完整");
+            if text.contains(invalid_xml) {
+                text = text.replace(invalid_xml, "\u{fffd}");
+            }
+            words.push(Word {
+                text,
+                bounds,
+                block,
+                row,
+            });
+        }
+        pages.push(Page {
+            size,
+            words: words.into(),
+            paint: Default::default(),
+        });
+    }
+    anyhow::ensure!(!pages.is_empty(), "PDF 没有页面");
+    Ok(pages)
+}
+
 // pdftotext emits one page element at a time. Release the XML and its DOM
 // after each page. Keep the envelope for validation and accept compact XHTML
 // from versions that do not put the page terminator on its own line.
@@ -59,6 +187,9 @@ pub fn pages(input: impl std::io::Read) -> anyhow::Result<Vec<Page>> {
         let line = xml.len();
         if input.read_until(b'\n', &mut xml)? == 0 {
             break;
+        }
+        if line == 0 && xml == b"LW1\n" {
+            return word_map(input);
         }
         match xml[line..].trim_ascii() {
             b"<doc>" => start = Some(xml.len()),
@@ -77,12 +208,9 @@ pub fn pages(input: impl std::io::Read) -> anyhow::Result<Vec<Page>> {
 fn append_pages(xml: &str, pages: &mut Vec<Page>) -> anyhow::Result<()> {
     // Poppler can emit unmapped math glyphs as literal control characters in its XHTML.
     // Keep the word and its bounding box without treating the glyph as source text.
-    let invalid = |c: char| {
-        (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{fffe}' | '\u{ffff}')
-    };
     let clean;
-    let xml = if xml.contains(invalid) {
-        clean = xml.replace(invalid, "\u{fffd}");
+    let xml = if xml.contains(invalid_xml) {
+        clean = xml.replace(invalid_xml, "\u{fffd}");
         &clean
     } else {
         xml
@@ -136,6 +264,34 @@ fn append_pages(xml: &str, pages: &mut Vec<Page>) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn binary_and_xhtml_word_maps_agree() -> anyhow::Result<()> {
+    let mut data = b"LW1\n".to_vec();
+    for n in [1, 600f32.to_bits(), 800f32.to_bits(), 5, 1, 1] {
+        data.extend(n.to_le_bytes());
+    }
+    for n in [12.5f32, 35., 28., 48.] {
+        data.extend(n.to_le_bytes());
+    }
+    data.extend("字&".as_bytes());
+    assert!(pages(&data[..data.len() - 1]).is_err());
+    data.extend(0u32.to_le_bytes());
+    let binary = pages(&data[..])?;
+    let xml = pages(
+        r#"<doc><page width="600" height="800"><block/><block><line/><line>
+        <word xMin="12.5" yMin="35" xMax="28" yMax="48">字&amp;</word>
+        </line></block></page></doc>"#
+            .as_bytes(),
+    )?;
+    assert_eq!(binary[0].size, xml[0].size);
+    let (a, b) = (&binary[0].words[0], &xml[0].words[0]);
+    assert_eq!(
+        (a.block, a.row, a.bounds, &a.text),
+        (b.block, b.row, b.bounds, &b.text)
+    );
+    Ok(())
+}
+
 // One entry per printed character. Runs distinguish the inside/outside of a formatting command.
 // Unknown commands invalidate the whole line: their output may be identical to literal text.
 struct Character {
@@ -153,6 +309,9 @@ fn visible(line: &str) -> Option<Vec<Character>> {
             '%' => break,
             '\\' => {
                 let (start, next) = chars.next()?;
+                if next == ' ' {
+                    continue;
+                }
                 if "%&#_$".contains(next) {
                     out.push(Character {
                         value: next,
@@ -178,7 +337,45 @@ fn visible(line: &str) -> Option<Vec<Character>> {
                 depth = depth.checked_sub(1)?;
                 run += 1;
             }
-            '{' | '$' | '&' | '#' | '_' | '^' | '~' => return None,
+            // Keep numeric inline math as read-only alignment context.
+            // Generated glyphs never own a writable source range.
+            '$' => {
+                let end = line[at + 1..].find('$')? + at + 1;
+                let math = line[at + 1..end]
+                    .replace(r"\times", "×")
+                    .replace(r"\%", "%");
+                if !math.chars().any(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                for value in math.chars().filter(|c| !c.is_whitespace()) {
+                    if !value.is_ascii_digit() && !"×%:.".contains(value) {
+                        return None;
+                    }
+                    out.push(Character {
+                        value,
+                        source: at..at,
+                        run,
+                    });
+                }
+                while chars.next_if(|(i, _)| *i <= end).is_some() {}
+                run += 1;
+            }
+            '~' => {}
+            '-' if chars.next_if(|&(_, c)| c == '-').is_some() => {
+                let em = chars.next_if(|&(_, c)| c == '-').is_some();
+                out.push(Character {
+                    value: if em { '—' } else { '–' },
+                    source: at..at,
+                    run,
+                });
+                run += 1;
+            }
+            '{' | '&' | '#' | '_' | '^' => return None,
+            '\'' => out.push(Character {
+                value: '’',
+                source: at..at,
+                run,
+            }),
             c if c.is_whitespace() => {}
             c => out.push(Character {
                 value: c,
@@ -203,7 +400,7 @@ pub fn printed(s: &str) -> String {
 /// Markup, source newlines and nontrivial whitespace are edit boundaries.
 pub fn editable_run(
     source: &str,
-    line: usize,
+    locate_neighbor: impl Fn(usize) -> Option<Range<usize>>,
     page: &Page,
     index: usize,
     token: Range<usize>,
@@ -217,7 +414,7 @@ pub fn editable_run(
             if (word.block, word.row) != (anchor.block, anchor.row) {
                 return None;
             }
-            let range = locate(source, line, page, i)?;
+            let range = locate_neighbor(i)?;
             (source[range.clone()] == printed(&word.text)).then_some(range)
         };
         while let Some(i) = words.start.checked_sub(1)
@@ -318,14 +515,14 @@ pub(super) fn sequence_words(
 
 // Align a physical source line once per PDF block. A page can contain hundreds of
 // words, all sharing the same source scan and printed block during a keystroke.
-struct SourceLine {
+pub(super) struct SourceLine {
     base: usize,
     title: bool,
     chars: Vec<Character>,
     needle: String,
 }
 impl SourceLine {
-    fn new(source: &str, mut range: Range<usize>) -> Option<Self> {
+    pub(super) fn new(source: &str, mut range: Range<usize>) -> Option<Self> {
         let title = crate::tex::blocks::title(&source[range.clone()]);
         if let Some(text) = title {
             range.end -= 1;
@@ -341,7 +538,7 @@ impl SourceLine {
         })
     }
 
-    fn visit(&self, words: &[Word], mut visit: impl FnMut(usize, Range<usize>)) {
+    pub(super) fn visit(&self, words: &[Word], mut visit: impl FnMut(usize, Range<usize>)) {
         let mut text = String::new();
         let mut ends = Vec::with_capacity(words.len());
         let mut count = 0;
@@ -374,9 +571,14 @@ impl SourceLine {
                         return;
                     };
                     let end = first + part.chars().count();
-                    if full
-                        && !word.is_empty()
+                    if !part.is_empty()
                         && let Some(range) = self.source_word(&words[i], first, end)
+                        && (full
+                            || self.chars.get(end).is_some_and(|next| {
+                                next.source.start + self.base == range.end
+                                    && next.value.is_alphabetic()
+                                    && part.ends_with(char::is_alphabetic)
+                            }))
                     {
                         visit(i, range);
                     }
@@ -411,6 +613,8 @@ impl SourceLine {
         let glyphs = self.chars.get(start..end)?;
         let (a, b) = (glyphs.first()?, glyphs.last()?);
         (a.run == b.run
+            && !a.source.is_empty()
+            && !b.source.is_empty()
             && glyphs
                 .windows(2)
                 .all(|w| w[0].source.end == w[1].source.start))
@@ -422,13 +626,111 @@ pub fn locate(source: &str, line: usize, page: &Page, index: usize) -> Option<Ra
     let block = page.words.get(index)?.block;
     let lo = page.words.partition_point(|w| w.block < block);
     let hi = page.words.partition_point(|w| w.block <= block);
-    let mut result = None;
-    SourceLine::new(source, line_range(source, line)?)?.visit(&page.words[lo..hi], |i, range| {
-        if lo + i == index {
-            result = Some(range);
+    locate_in_block(
+        source,
+        line_range(source, line)?,
+        &page.words[lo..hi],
+        index - lo,
+    )
+}
+
+pub(super) fn locate_in_block(
+    source: &str,
+    span: Range<usize>,
+    words: &[Word],
+    index: usize,
+) -> Option<Range<usize>> {
+    let raw = &source[span.clone()];
+    let span = if let Some(body) = raw.trim_start().strip_prefix(r"\caption{") {
+        let start = span.end - body.len();
+        start..start + body.trim_end().strip_suffix('}')?.len()
+    } else {
+        span
+    };
+    let mut found = None;
+    let mut count = 0;
+    let mut check = |line: &SourceLine| {
+        line.visit(words, |i, range| {
+            if i == index {
+                found = Some(range);
+                count += 1;
+            }
+        });
+    };
+    if let Some(line) = SourceLine::new(source, span.clone()) {
+        check(&line);
+    } else {
+        let parts = prose_parts(source, span)?;
+        for part in &parts {
+            // A fragment must identify itself on both sides of the mapping.
+            if part.needle.chars().filter(|c| c.is_alphabetic()).count() >= 4
+                && !parts
+                    .iter()
+                    .any(|other| other.base != part.base && other.needle.contains(&part.needle))
+            {
+                check(part);
+            }
         }
-    });
-    result
+    }
+    (count == 1).then_some(found).flatten()
+}
+
+// Inline math and references have no literal PDF-to-source correspondence.
+// Align whole pieces of prose on either side, never formulae or label keys.
+// Reject unknown commands, incomplete math, and unbalanced groups.
+fn prose_parts(source: &str, span: Range<usize>) -> Option<Vec<SourceLine>> {
+    let text = &source[span.clone()];
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut tokens = crate::tex::tokens(text);
+    let mut push = |a: usize, b: usize| -> Option<()> {
+        // Poppler can attach punctuation to the preceding math glyph.
+        let part = text[a..b].trim_start_matches([',', '.', ':', ';']);
+        if !part.trim().is_empty() {
+            parts.push(SourceLine::new(
+                source,
+                span.start + b - part.len()..span.start + b,
+            )?);
+        }
+        Some(())
+    };
+    while let Some((i, t, _)) = tokens.next() {
+        if i < start {
+            continue;
+        }
+        match t {
+            "%" => {
+                push(start, i)?;
+                return Some(parts);
+            }
+            "$" | r"\(" => {
+                let close = if t == "$" { "$" } else { r"\)" };
+                push(start, i)?;
+                let (end, _, _) = tokens.find(|(_, t, _)| *t == close)?;
+                if crate::tex::tokens(&text[i + t.len()..end]).any(|(_, t, _)| t == "%") {
+                    return None;
+                }
+                start = end + close.len();
+            }
+            "\\" => {
+                let rest = &text[i..];
+                if let Some(key) = [r"\ref{", r"\eqref{", r"\cite{"]
+                    .into_iter()
+                    .find_map(|cmd| rest.strip_prefix(cmd))
+                {
+                    let (id, tail) = key.split_once('}')?;
+                    if id.contains(['{', '\\', '%']) {
+                        return None;
+                    }
+                    push(start, i)?;
+                    start = text.len() - tail.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    push(start, text.len())?;
+    Some(parts)
 }
 
 pub fn edited_word(source: &str, edit: Range<usize>, page: &Page) -> Option<(usize, Range<usize>)> {
@@ -499,6 +801,131 @@ pub fn changed_bytes(before: &str, after: &str) -> (Range<usize>, Range<usize>) 
         start..before.ceil_char_boundary(before.len() - suffix),
         start..after.ceil_char_boundary(after.len() - suffix),
     )
+}
+
+pub(super) type Change = (Range<usize>, Range<usize>);
+
+// A draft can still contain an unsaved edit many pages away. Bound the
+// diff by unchanged lines outside this page, keeping *all* edits inside.
+// Preserve separate byte offsets for the PDF source and the current draft.
+pub(super) fn page_edit(
+    before: &str,
+    after: &str,
+    (mut old, mut new): Change,
+    page: Range<usize>,
+) -> Change {
+    let anchor = |line: &str| {
+        let unique = |s: &str| {
+            let at = s.find(line)?;
+            (s.rfind(line) == Some(at)).then_some(at)
+        };
+        Some((unique(before)?, unique(after)?))
+    };
+    let body = |s: &&str| !s.trim().is_empty() && !s.trim_start().starts_with('\\');
+    if old.start < page.start
+        && let Some(line) = before[..page.start].lines().rfind(body)
+        && let Some((a, b)) = anchor(line)
+        && old.contains(&a)
+        && new.contains(&b)
+    {
+        old.start = a;
+        new.start = b;
+    }
+    if old.end > page.end
+        && let Some(line) = before[page.end..].lines().find(body)
+        && let Some((a, b)) = anchor(line)
+        && old.contains(&a)
+        && new.contains(&b)
+    {
+        old.end = a;
+        new.end = b;
+    }
+    let (a, b) = changed_bytes(&before[old.clone()], &after[new.clone()]);
+    (
+        old.start + a.start..old.start + a.end,
+        new.start + b.start..new.start + b.end,
+    )
+}
+
+// Match whole, unchanged paragraphs in source order. Blank lines on
+// both sides keep a split or join inside one of the edited spans.
+pub(super) fn separated(before: &str, after: &str, (old, new): Change) -> Vec<Change> {
+    fn middle(s: &str, span: Range<usize>) -> impl Iterator<Item = (usize, &str)> {
+        let mut offset = span.start;
+        // The common prefix may already include the first blank line.
+        let mut start = s[..offset]
+            .strip_suffix('\n')
+            .filter(|line| line.rsplit('\n').next().unwrap().trim().is_empty())
+            .map(|_| offset);
+        s[span].split_inclusive('\n').filter_map(move |line| {
+            let end = offset;
+            offset += line.len();
+            if !line.trim().is_empty() {
+                return None;
+            }
+            let at = start.replace(offset)?;
+            (at < end).then_some((at, &s[at..end]))
+        })
+    }
+    let mut positions = std::collections::HashMap::new();
+    for (i, text) in middle(after, new.clone()) {
+        positions
+            .entry(text)
+            .and_modify(|p| *p = None)
+            .or_insert(Some(i));
+    }
+    let mut spans = Vec::new();
+    let (mut a, mut b) = (old.start, new.start);
+    let mut flush = |l, r, len| {
+        if r < b {
+            return;
+        }
+        let (x, y) = changed_bytes(&before[a..l], &after[b..r]);
+        if !x.is_empty() || !y.is_empty() {
+            spans.push((a + x.start..a + x.end, b + y.start..b + y.end));
+        }
+        (a, b) = (l + len, r + len);
+    };
+    for (i, text) in middle(before, old.clone()) {
+        if let Some(&Some(at)) = positions.get(text) {
+            flush(i, at, text.len());
+        }
+    }
+    flush(old.end, new.end, 0);
+    spans
+}
+
+#[test]
+fn unchanged_equation_separates_edits_but_a_new_paragraph_stays_with_its_text() {
+    let old = "One sentence.\r\n\r\n\\[x^2\\]\r\n\r\nLast sentence.";
+    let new = "One sentence.\r\n\r\nAdded here.\r\n\r\n\\[x^2\\]\r\n\r\nLast change.";
+    let spans = separated(old, new, changed_bytes(old, new));
+    assert_eq!(spans.len(), 2);
+    let mut full = old.to_owned();
+    for (a, b) in spans.into_iter().rev() {
+        full.replace_range(a, &new[b]);
+    }
+    assert_eq!(full, new);
+}
+
+#[test]
+fn local_edits_keep_draft_offsets_across_pending_pages() {
+    let before = "前文\r\n左界\r\n\r\nFirst word\r\n\r\nLast word\r\n\r\n右界\r\n后文";
+    let after =
+        "新段\r\n前文\r\n左界\r\n\r\nFirst change\r\n\r\nLast edit\r\n\r\n右界\r\n后文有改动";
+    let range = before.find("First").unwrap()..before.find("右界").unwrap();
+    let (old, new) = page_edit(before, after, changed_bytes(before, after), range);
+    assert_eq!(&before[old], "word\r\n\r\nLast word");
+    assert_eq!(&after[new], "change\r\n\r\nLast edit");
+
+    let before = "A\nrepeated\n\nTwo\n\nrepeated\nB";
+    let after = "Old\nrepeated\n\nNew\n\nrepeated\nEnd";
+    let changes = changed_bytes(before, after);
+    let at = before.find("Two").unwrap();
+    assert_eq!(
+        page_edit(before, after, changes.clone(), at..at + 3),
+        changes
+    );
 }
 
 pub fn escape_text(text: &str) -> String {

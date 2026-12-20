@@ -1,8 +1,9 @@
+#[cfg(windows)]
 use crate::platform::command;
 use anyhow::{Context, Result, bail};
 use std::{
-    io::{Read, Seek, SeekFrom},
-    process::{ChildStdout, Command, Stdio},
+    io::{Read, Seek, SeekFrom, Write},
+    process::{Child, ChildStdout, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Instant,
@@ -10,28 +11,30 @@ use std::{
 
 pub(super) fn stream<T: Send + 'static>(
     cmd: Command,
+    input: Stdio,
     stop: &AtomicBool,
     timeout: u64,
     read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    run(cmd, Stdio::null(), stop, timeout, || true, Some(read))?.context("没有输出管道")
+    monitor(
+        launch(cmd, input, None, true)?,
+        stop,
+        (timeout, None),
+        || true,
+        Some(read),
+    )?
+    .0
+    .context("没有输出管道")
 }
 
 pub(super) fn check_progress(
     cmd: Command,
     stop: &AtomicBool,
     timeout: u64,
+    diagnostics: Option<&std::fs::File>,
     progress: impl FnMut() -> bool,
-) -> Result<()> {
-    run(
-        cmd,
-        Stdio::null(),
-        stop,
-        timeout,
-        progress,
-        None::<fn(ChildStdout) -> Result<()>>,
-    )
-    .map(drop)
+) -> Result<u64> {
+    launch(cmd, Stdio::null(), diagnostics, false)?.finish(stop, timeout, progress)
 }
 
 pub(super) fn capture(
@@ -39,61 +42,186 @@ pub(super) fn capture(
     input: Stdio,
     stop: &AtomicBool,
     timeout: u64,
-    limit: u64,
 ) -> Result<Vec<u8>> {
-    run(
-        cmd,
-        input,
-        stop,
-        timeout,
-        || true,
-        Some(move |output: ChildStdout| {
-            let mut bytes = Vec::new();
-            output.take(limit + 1).read_to_end(&mut bytes)?;
-            anyhow::ensure!(bytes.len() as u64 <= limit, "输出超出预览范围");
-            Ok(bytes)
-        }),
-    )?
-    .context("没有输出管道")
+    stream(cmd, input, stop, timeout, |mut output| {
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
 }
 
-fn run<T: Send + 'static>(
-    mut cmd: Command,
+// For native passes that write their result to a file, drain the console
+// as it arrives without retaining it or closing a verbose engine's pipe.
+pub(super) fn drain(cmd: Command, input: Stdio, stop: &AtomicBool, timeout: u64) -> Result<()> {
+    stream(cmd, input, stop, timeout, |mut output| {
+        std::io::copy(&mut output, &mut std::io::sink())?;
+        Ok(())
+    })
+}
+
+pub(super) fn dialogue(
+    cmd: Command,
     input: Stdio,
     stop: &AtomicBool,
-    timeout: u64,
-    mut progress: impl FnMut() -> bool,
-    read: Option<impl FnOnce(ChildStdout) -> Result<T> + Send + 'static>,
-) -> Result<Option<T>> {
-    let mut log = tempfile::tempfile()?;
+    idle: &AtomicBool,
+    read: impl FnOnce(ChildStdout) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    monitor(
+        launch(cmd, input, None, true)?,
+        stop,
+        (90, Some(idle)),
+        || true,
+        Some(read),
+    )?;
+    Ok(())
+}
+
+pub(super) struct Running {
+    log: std::fs::File,
+    name: String,
+    child: Child,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+fn launch(
+    mut cmd: Command,
+    input: Stdio,
+    diagnostics: Option<&std::fs::File>,
+    piped: bool,
+) -> Result<Running> {
+    let log = tempfile::tempfile()?;
     let name = cmd.get_program().to_string_lossy().into_owned();
-    let mut child = cmd
+    let child = cmd
         .stdin(input)
-        .stdout(if read.is_some() {
+        .stdout(if piped {
             Stdio::piped()
         } else {
             log.try_clone()?.into()
         })
-        .stderr(log.try_clone()?)
+        .stderr(diagnostics.unwrap_or(&log).try_clone()?)
         .spawn()
         .with_context(|| format!("无法启动 {name}，请检查 TeX Live 和 PATH"))?;
     #[cfg(windows)]
     let _job = crate::platform::windows::job(&child).ok();
-    // Only latexmk sends stdout to this file. Piped readers retain their wall limit.
+    Ok(Running {
+        log,
+        name,
+        child,
+        #[cfg(windows)]
+        job: _job,
+    })
+}
+
+impl Running {
+    #[cfg(windows)]
+    pub(super) fn cpu_time(&self) -> Option<std::time::Duration> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::*;
+        let mut times = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // Paused time and time spent reading the page carry no restart cost.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.job.as_ref()?.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut times).cast(),
+                std::mem::size_of_val(&times) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        let ticks = times.TotalUserTime + times.TotalKernelTime;
+        (ok != 0).then(|| std::time::Duration::from_nanos(ticks as u64 * 100))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn advance(&mut self, lines: usize) -> Result<()> {
+        writeln!(
+            self.child.stdin.as_mut().context("prefix reader")?,
+            "+{lines}"
+        )?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn active(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub(super) fn prepare(cmd: Command, diagnostics: Option<&std::fs::File>) -> Result<Self> {
+        launch(cmd, Stdio::piped(), diagnostics, false)
+    }
+
+    pub(super) fn finish(
+        mut self,
+        stop: &AtomicBool,
+        timeout: u64,
+        progress: impl FnMut() -> bool,
+    ) -> Result<u64> {
+        if let Some(mut input) = self.child.stdin.take() {
+            // A failed preamble may have closed the pipe already. Collect
+            // its actual TeX diagnostic below.
+            let _ = input.write_all(b"1");
+        }
+        monitor(
+            self,
+            stop,
+            (timeout, None),
+            progress,
+            None::<fn(ChildStdout) -> Result<()>>,
+        )
+        .map(|(_, peak)| peak)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // A prepared pass still has its private input pipe. If the tool
+        // failed or the revision changed, release the workspace first.
+        if self.child.stdin.is_some() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn monitor<T: Send + 'static>(
+    mut task: Running,
+    stop: &AtomicBool,
+    (timeout, idle): (u64, Option<&AtomicBool>),
+    mut progress: impl FnMut() -> bool,
+    read: Option<impl FnOnce(ChildStdout) -> Result<T> + Send + 'static>,
+) -> Result<(Option<T>, u64)> {
+    let Running {
+        log,
+        name,
+        child,
+        #[cfg(windows)]
+            job: _job,
+    } = &mut task;
+    // File-producing TeX jobs report progress on stdout. Piped readers retain their wall limit.
     let monitor_log = read.is_none();
     let reader = child
         .stdout
         .take()
         .zip(read)
         .map(|(output, read)| thread::spawn(move || read(output)));
-    let start = Instant::now();
+    let mut start = Instant::now();
     let (mut sampled, mut bytes, mut last_output) = (0, 0, 0);
     loop {
         if let Some(status) = child.try_wait()? {
             if status.success() {
-                return reader
+                let output = reader
                     .map(|reader| reader.join().map_err(|_| anyhow::anyhow!("读取页面失败"))?)
-                    .transpose();
+                    .transpose()?;
+                #[cfg(windows)]
+                let peak = _job
+                    .as_ref()
+                    .filter(|_| monitor_log)
+                    .and_then(crate::platform::windows::job_peak)
+                    .unwrap_or_default();
+                #[cfg(not(windows))]
+                let peak = 0;
+                return Ok((output, peak));
             }
             let tail = log.metadata()?.len().saturating_sub(16384);
             log.seek(SeekFrom::Start(tail))?;
@@ -113,6 +241,11 @@ fn run<T: Send + 'static>(
                 })
                 .unwrap_or("详见编译日志");
             bail!("{name}：{reason}\n\n{}", log.trim());
+        }
+        // Time spent waiting for the writer to type is unlimited. The
+        // usual compilation timeout applies again when TeX is running.
+        if idle.is_some_and(|i| i.load(Ordering::Acquire)) {
+            start = Instant::now();
         }
         let elapsed = start.elapsed().as_secs();
         if monitor_log && elapsed > sampled {
@@ -145,14 +278,14 @@ fn run<T: Send + 'static>(
         }
         if !progress() {
             #[cfg(windows)]
-            if let Some(job) = &_job {
+            if let Some(job) = _job.as_ref() {
                 crate::platform::windows::interrupt(job)?;
                 let _ = child.wait();
                 bail!("本次排版已被更新的稿件取代");
             }
         }
         #[cfg(windows)]
-        crate::platform::windows::wait_for_exit(&child, 25);
+        crate::platform::windows::wait_for_exit(child, 25);
         #[cfg(not(windows))]
         thread::sleep(std::time::Duration::from_millis(25));
     }

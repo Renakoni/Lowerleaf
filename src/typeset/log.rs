@@ -1,4 +1,10 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub(super) const LABEL_RERUN: &str =
+    "LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Level {
@@ -7,14 +13,17 @@ pub enum Level {
     Info,
 }
 
+#[derive(Clone)]
 pub struct Entry {
     pub level: Level,
     pub message: String,
+    pub location: Option<(PathBuf, usize)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CompileLog {
     pub raw: String,
+    pub duplicate_targets: usize,
     pub entries: Vec<Entry>,
 }
 
@@ -30,16 +39,73 @@ fn classify(line: &str) -> Option<Level> {
         || line.contains(" warning ")
     {
         Some(Level::Warning)
-    } else if line.starts_with("Overfull ")
-        || line.starts_with("Underfull ")
-        || line.contains(" Info:")
-        || line.starts_with("Output written on ")
-    {
+    } else if line.starts_with("Overfull ") || line.starts_with("Underfull ") {
         Some(Level::Info)
     } else if line.starts_with('!') || location || line.contains(" Error:") {
         Some(Level::Error)
     } else {
         None
+    }
+}
+
+fn location(
+    message: &str,
+    current: Option<&PathBuf>,
+    inputs: &crate::project::Inputs,
+) -> Option<(PathBuf, usize)> {
+    let number = |text: &str| {
+        text.trim_start()
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+    };
+    if let Some((prefix, _)) = message.split_once(": ")
+        && let Some((file, n)) = prefix.rsplit_once(':')
+        && let Ok(n) = n.parse::<usize>()
+    {
+        let file = Path::new(file.trim_start_matches("./"));
+        return inputs
+            .texts
+            .get_key_value(file)
+            .map(|(p, _)| (p.clone(), n));
+    }
+    let joined = message.replace('\n', "");
+    let n = message
+        .lines()
+        .find_map(|s| s.strip_prefix("l.").and_then(number))
+        .or_else(|| {
+            ["lines ", "line "]
+                .iter()
+                .find_map(|s| joined.rsplit_once(s).and_then(|(_, v)| number(v)))
+        })?;
+    Some((current?.clone(), n))
+}
+
+// Parentheses in TeX's transcript delimit nested inputs. Resolve only paths
+// from the project snapshot; never open a path supplied by a log message.
+fn track_files(line: &str, stack: &mut Vec<Option<PathBuf>>, inputs: &crate::project::Inputs) {
+    for (at, c) in line.match_indices(['(', ')']) {
+        if c == ")" {
+            stack.pop();
+            continue;
+        }
+        let name = line[at + 1..]
+            .split(['(', ')'])
+            .next()
+            .unwrap()
+            .trim_start_matches('"');
+        let name = name.strip_prefix("./").unwrap_or(name);
+        let candidate = name
+            .find(".tex")
+            .map(|i| &name[..i + 4])
+            .unwrap_or_else(|| name.split_whitespace().next().unwrap_or(""));
+        let file = inputs
+            .texts
+            .get_key_value(Path::new(candidate.trim_end_matches('"')))
+            .map(|(p, _)| p.clone());
+        stack.push(file);
     }
 }
 
@@ -120,16 +186,33 @@ impl CompileLog {
         candidates.next().is_none().then(|| file.clone())
     }
 
-    pub fn read(path: &Path) -> Self {
+    pub fn read(path: &Path, inputs: &crate::project::Inputs) -> Self {
         let Ok(bytes) = fs::read(path) else {
             return Self::default();
         };
         let raw = String::from_utf8(bytes)
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        let mut stack = Vec::new();
+        let mut duplicate_targets = 0;
+        let has_eps = inputs
+            .paths()
+            .any(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("eps")));
         let mut entries: Vec<Entry> = Vec::new();
         let mut lines = raw.lines().peekable();
         while let Some(line) = lines.next() {
+            if line.starts_with("pdfTeX warning")
+                && line.contains("destination with the same identifier")
+            {
+                duplicate_targets += 1;
+                continue;
+            }
+            if !has_eps
+                && line.starts_with("Package epstopdf Warning: Shell escape feature is not enabled")
+            {
+                continue;
+            }
             let Some(level) = classify(line) else {
+                track_files(line, &mut stack, inputs);
                 continue;
             };
             if line.contains("Fatal error occurred")
@@ -143,7 +226,11 @@ impl CompileLog {
                 line.len() >= 79 || line.starts_with("Overfull ") || line.starts_with("Underfull ");
             for _ in 0..8 {
                 let Some(&next) = lines.peek() else { break };
-                if next.is_empty() || classify(next).is_some() {
+                if next.is_empty()
+                    || next.starts_with(')')
+                    || next.starts_with("(./")
+                    || classify(next).is_some()
+                {
                     break;
                 }
                 let continuation = next.starts_with('(') && next.contains(") ");
@@ -155,9 +242,53 @@ impl CompileLog {
                 lines.next();
                 wrapped = next.len() >= 79;
             }
-            entries.push(Entry { level, message });
+            let location = location(&message, stack.iter().rev().flatten().next(), inputs);
+            entries.push(Entry {
+                level,
+                message,
+                location,
+            });
         }
         entries.sort_by_key(|entry| entry.level);
-        Self { raw, entries }
+        Self {
+            raw,
+            entries,
+            duplicate_targets,
+        }
     }
+}
+
+#[test]
+fn diagnostics_retain_project_locations_and_raw_output() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let main = Path::new("main.tex");
+    fs::write(tmp.path().join(main), "")?;
+    fs::write(tmp.path().join("chapter.tex"), "")?;
+    let inputs = crate::project::Inputs::read(tmp.path(), main)?;
+    let path = tmp.path().join("test.log");
+    let raw = r"(./main.tex
+LaTeX Font Info: normal
+(./chapter.tex
+Overfull \hbox (2.1pt too wide) in paragraph at lines 60--61
+[]\OT1
+
+)
+LaTeX Warning: Reference undefined on input line 12.
+
+./chapter.tex:18: Undefined control sequence.
+l.18 \missing
+
+Output written on main.pdf";
+    fs::write(&path, raw)?;
+    let log = CompileLog::read(&path, &inputs);
+    assert_eq!(log.raw, raw);
+    assert_eq!(log.entries.len(), 3);
+    for (entry, (file, line)) in
+        log.entries
+            .iter()
+            .zip([("chapter.tex", 18), ("main.tex", 12), ("chapter.tex", 60)])
+    {
+        assert_eq!(entry.location, Some((file.into(), line)));
+    }
+    Ok(())
 }

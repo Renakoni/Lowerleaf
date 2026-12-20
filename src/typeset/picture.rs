@@ -6,6 +6,7 @@ use crate::project::Inputs;
 use anyhow::{Context, Result, ensure};
 use eframe::egui::ColorImage;
 use lopdf::{IncrementalDocument, Stream, dictionary};
+pub(super) use origin::bind_images;
 use std::{
     fs,
     io::{Cursor, Read},
@@ -21,8 +22,20 @@ pub struct Replacement {
     pub(super) after: Arc<Vec<u8>>,
 }
 
+pub(super) fn png_decoder<R: std::io::BufRead + std::io::Seek>(input: R) -> png::Decoder<R> {
+    let mut decoder = png::Decoder::new(input);
+    let bytes = crate::platform::image_limits()
+        .max_alloc
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(usize::MAX);
+    decoder.set_limits(png::Limits { bytes });
+    decoder.set_ignore_text_chunk(true);
+    decoder
+}
+
 fn png(bytes: &[u8]) -> Result<png::Reader<Cursor<&[u8]>>> {
-    let reader = png::Decoder::new(Cursor::new(bytes)).read_info()?;
+    let decoder = png_decoder(Cursor::new(bytes));
+    let reader = decoder.read_info()?;
     let info = reader.info();
     ensure!(
         info.bit_depth == png::BitDepth::Eight
@@ -31,23 +44,21 @@ fn png(bytes: &[u8]) -> Result<png::Reader<Cursor<&[u8]>>> {
             && info.coding_independent_code_points.is_none()
             && info.exif_metadata.is_none()
     );
-    ensure!(
-        reader
-            .output_buffer_size()
-            .is_some_and(|n| n <= 24 * 1024 * 1024)
-    );
     Ok(reader)
 }
 
 fn pixels(mut reader: png::Reader<Cursor<&[u8]>>) -> Result<Vec<u8>> {
-    let mut bytes = vec![0; reader.output_buffer_size().unwrap()];
+    let n = reader.output_buffer_size().context("PNG dimensions")?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(n)?;
+    bytes.resize(n, 0);
     reader.next_frame(&mut bytes)?;
     reader.finish()?;
     Ok(bytes)
 }
 
-// Decode only the colour or alpha plane, never unbounded data from the PDF.
-fn embedded(image: &Stream, w: u32, h: u32, colors: usize) -> Result<Vec<u8>> {
+// Compare a row at a time without expanding another full-size image from the PDF.
+fn embedded(image: &Stream, w: u32, h: u32, colors: usize, expected: &[u8]) -> Result<bool> {
     let dict = &image.dict;
     let name: &[u8] = if colors == 3 {
         b"DeviceRGB"
@@ -72,23 +83,24 @@ fn embedded(image: &Stream, w: u32, h: u32, colors: usize) -> Result<Vec<u8>> {
     } else {
         1
     };
+    let stride = w as usize * colors;
+    ensure!(stride.checked_mul(h as usize) == Some(expected.len()));
     if predictor == 1 || predictor == 2 {
-        let stride = w as usize * colors;
-        let n = stride * h as usize;
-        let mut data = Vec::with_capacity(n);
-        flate2::read::ZlibDecoder::new(image.content.as_slice())
-            .take(n as u64 + 1)
-            .read_to_end(&mut data)?;
-        ensure!(data.len() == n);
-        if predictor == 2 {
-            // TIFF horizontal differencing in xdvipdfmx's 8-bit masks.
-            for row in data.chunks_exact_mut(stride) {
+        let mut source = flate2::read::ZlibDecoder::new(image.content.as_slice());
+        let mut row = vec![0; stride];
+        for check in expected.chunks_exact(stride) {
+            source.read_exact(&mut row)?;
+            if predictor == 2 {
+                // TIFF horizontal differencing in xdvipdfmx's 8-bit masks.
                 for i in colors..stride {
                     row[i] = row[i].wrapping_add(row[i - colors]);
                 }
             }
+            if row != check {
+                return Ok(false);
+            }
         }
-        return Ok(data);
+        return Ok(source.read(&mut [0])? == 0);
     }
     ensure!((10..=15).contains(&predictor));
     // PNG prediction uses IDAT scanline filters, including Average and Paeth.
@@ -102,7 +114,14 @@ fn embedded(image: &Stream, w: u32, h: u32, colors: usize) -> Result<Vec<u8>> {
     let mut stream = encoder.write_header()?;
     stream.write_chunk(png::chunk::IDAT, &image.content)?;
     stream.finish()?;
-    pixels(png(&data)?)
+    let mut source = png(&data)?;
+    for check in expected.chunks_exact(stride) {
+        if !source.next_row()?.is_some_and(|row| row.data() == check) {
+            return Ok(false);
+        }
+    }
+    source.finish()?;
+    Ok(true)
 }
 
 fn planes(mut data: Vec<u8>, colors: usize, alpha: bool) -> (Vec<u8>, Option<Vec<u8>>) {
@@ -276,7 +295,7 @@ fn update_png(
         {
             return Ok(false);
         }
-        if embedded(image, w, h, colors)? != original {
+        if !embedded(image, w, h, colors, &original)? {
             return Ok(false);
         }
         match &opacity {
@@ -298,10 +317,11 @@ fn update_png(
                         && !stream.dict.has(b"SMask")
                         && !stream.dict.has(b"Mask")
                 );
-                Ok(embedded(stream, w, h, 1)? == *mask)
+                embedded(stream, w, h, 1, mask)
             }
         }
     })?;
+    drop((original, opacity));
     let (w, h) = (replacement.info().width, replacement.info().height);
     if resized {
         dict.set("Width", w);
@@ -352,13 +372,7 @@ fn header(bytes: &[u8]) -> Result<(&[u8], u32, u32)> {
             0xdb | 0xc4 => {}
             0xda => {
                 let (w, h) = frame.context("JPEG dimensions")?;
-                ensure!(
-                    end == 14
-                        && rest[4] == 3
-                        && w > 0
-                        && h > 0
-                        && u64::from(w) * u64::from(h) <= 8 * 1024 * 1024
-                );
+                ensure!(end == 14 && rest[4] == 3 && w > 0 && h > 0);
                 let scan = rest.get(end..rest.len() - 2).context("JPEG data")?;
                 ensure!(
                     !scan.is_empty()
@@ -417,7 +431,9 @@ fn update_jpeg(
             && !dict.has(b"Decode")
             && !dict.has(b"DecodeParms")
     );
-    let decoded = image::load_from_memory_with_format(after, image::ImageFormat::Jpeg)?;
+    let mut reader = image::ImageReader::with_format(Cursor::new(after), image::ImageFormat::Jpeg);
+    reader.limits(crate::platform::image_limits());
+    let decoded = reader.decode()?;
     ensure!(decoded.width() == nw && decoded.height() == nh);
     if (w, h) != (nw, nh) {
         dict.set("Width", nw);
@@ -429,18 +445,16 @@ fn update_jpeg(
 }
 
 fn bounded(path: &Path) -> Option<Vec<u8>> {
-    const LIMIT: u64 = 16 * 1024 * 1024;
+    Edition::check_pdf_memory(path).ok()?;
     let file = fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    if len > LIMIT {
-        return None;
-    }
-    let mut data = Vec::with_capacity(len as usize);
-    file.take(LIMIT + 1).read_to_end(&mut data).ok()?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
+    file.take(len.checked_add(1)?).read_to_end(&mut data).ok()?;
     (data.len() as u64 == len).then_some(data)
 }
 // The new page stream is emitted by the same native engine, with one
-// content-named graphic. Keep the old PDF and resources immutable.
+// newly named graphic. Keep the old PDF and resources immutable.
 pub(crate) struct Placement {
     pub(super) view: Option<super::edition::View>,
     pub(super) stream: lopdf::ObjectId,
@@ -456,7 +470,7 @@ impl Replacement {
         record: &Path,
     ) -> Option<Self> {
         let target = origin::Target::read(file, record, &base)?;
-        // Read the mirror before latexmk gets the new version.
+        // Read the mirror before the compiler receives the new version.
         let before = bounded(before)?;
         let after = bounded(after)?;
         (before != after).then_some(Self {
@@ -519,9 +533,6 @@ impl Replacement {
     // If physical geometry changed, the old crop is no longer sufficient.
     // Only the validated replacement enters the private article job.
     fn resized(&self) -> Option<()> {
-        if self.after.len() > 4 * 1024 * 1024 {
-            return None;
-        }
         let different = if self.before.starts_with(b"\xff\xd8") {
             let (a, w, h) = header(&self.before).ok()?;
             let (b, x, y) = header(&self.after).ok()?;
@@ -548,9 +559,8 @@ impl Replacement {
         proof: &ColorImage,
         placement: Option<Placement>,
     ) -> Result<ColorImage> {
-        ensure!(
-            Arc::ptr_eq(&self.base, &doc.inputs) && doc.pdf.metadata()?.len() <= 32 * 1024 * 1024
-        );
+        ensure!(Arc::ptr_eq(&self.base, &doc.inputs));
+        Edition::check_pdf_memory(&doc.pdf)?;
         let mut pdf = IncrementalDocument::load(&doc.pdf)?;
         let ids = self.target.images(pdf.get_prev_documents(), page)?;
         let repaged = placement.is_some();
@@ -608,6 +618,31 @@ impl Replacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_size_png_and_jpeg_headers_are_eligible() -> Result<()> {
+        let mut bytes = Vec::new();
+        let (w, h) = (4096, 2304);
+        let mut encoder = png::Encoder::new(&mut bytes, w, h);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_compression(png::Compression::Fast);
+        let len = (w * h * 3) as usize;
+        encoder.write_header()?.write_image_data(&vec![0; len])?;
+        assert_eq!(pixels(png(&bytes)?)?.len(), len);
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
+            &[0; 36],
+            4,
+            3,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        let i = jpeg.windows(2).position(|p| p == [255, 192]).unwrap();
+        jpeg[i + 5..i + 7].copy_from_slice(&(h as u16).to_be_bytes());
+        jpeg[i + 7..i + 9].copy_from_slice(&(w as u16).to_be_bytes());
+        let (_, x, y) = header(&jpeg)?;
+        assert_eq!((x, y), (w, h));
+        Ok(())
+    }
 
     #[test]
     fn keep_alpha_separate_and_require_complete_jfif() -> Result<()> {

@@ -1,15 +1,17 @@
 mod dialogs;
 mod index;
 mod outline;
+mod search;
 
+use crate::i18n::Text;
 use crate::{
-    app::{editing::View, versions::Versions},
+    app::{editing::View, theme, versions::Versions},
     editor::Editor,
     project::{self, Inputs},
     tex::tex_group,
 };
 use anyhow::{Context, Result, ensure};
-use eframe::egui::{self, RichText};
+use eframe::egui;
 use index::{Reference, outline, references};
 use outline::Outline;
 use std::{
@@ -89,18 +91,25 @@ impl Folder {
         let dir = self.directory(path.parent().unwrap_or(Path::new("")));
         dir.files.push(path.into());
     }
-    fn show(&self, ui: &mut egui::Ui, e: &Editor, parent: &Path, open: &mut Option<PathBuf>) {
+    fn show(
+        &self,
+        ui: &mut egui::Ui,
+        e: &Editor,
+        selected: &Path,
+        parent: &Path,
+        open: &mut Option<PathBuf>,
+    ) {
         for (name, dir) in &self.dirs {
             let p = parent.join(name);
             egui::CollapsingHeader::new(name)
                 .id_salt((&e.root, &p))
                 .default_open(true)
-                .show(ui, |ui| dir.show(ui, e, &p, open));
+                .show(ui, |ui| dir.show(ui, e, selected, &p, open));
         }
         for path in &self.files {
             let (rect, resp) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.), egui::Sense::click());
-            let chosen = path == &e.file;
+            let chosen = path == selected;
             if chosen || resp.hovered() {
                 ui.painter().rect_filled(
                     rect,
@@ -161,21 +170,25 @@ enum Dialog {
     },
     New(String),
     Import(PathBuf, String),
-    Asset(PathBuf, Option<egui::TextureHandle>),
     Folder(String),
-    Master(PathBuf),
+    Replace(search::ProjectReplace),
 }
 #[derive(Default)]
 pub struct Navigator {
     tab: Tab,
     pub reviews: crate::app::review::Review,
-    query: String,
-    search_file: Option<PathBuf>,
-    focus_query: bool,
+    search: search::Search,
+    project_replace: bool,
+    pub(super) local: search::FileFind,
     dialog: Option<Dialog>,
     refs: Vec<Reference>,
     snapshot: Option<Arc<Inputs>>,
+    numbered: std::sync::Weak<crate::typeset::Edition>,
     tree: Folder,
+    extra: Vec<PathBuf>,
+    scanning: Option<std::thread::JoinHandle<std::io::Result<Vec<PathBuf>>>>,
+    last_scan: Option<std::time::Instant>,
+    pub(super) requested: Option<super::groups::Tab>,
     outline: Outline,
     structure: [usize; 4],
     outline_jump: Option<(egui::Id, View, usize)>,
@@ -185,7 +198,7 @@ pub struct Navigator {
 
 impl Navigator {
     pub fn focus_panel(&mut self) {
-        self.focus_query = self.tab == Tab::Search;
+        self.search.focus = self.tab == Tab::Search;
     }
 
     pub fn rail(
@@ -194,14 +207,32 @@ impl Navigator {
         expanded: bool,
         tools: &mut super::tools::Tools,
     ) -> Option<bool> {
+        let right = if expanded { 0 } else { theme::PANEL_RADIUS };
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let mut rail = ctx.available_rect();
+        painter.rect_filled(rail, 0., theme::CHROME);
+        // SidePanel clips frame outer margins at its fixed width. Keep the
+        // gutter inside the layout so the rail meets the explorer exactly.
+        rail.min.x += f32::from(theme::GUTTER);
+        rail.max.x = rail.left() + theme::RAIL_WIDTH;
+        painter.rect_filled(
+            rail,
+            egui::CornerRadius {
+                nw: theme::PANEL_RADIUS,
+                sw: theme::PANEL_RADIUS,
+                ne: right,
+                se: right,
+            },
+            theme::NAVIGATION,
+        );
         egui::SidePanel::left("activity-bar")
-            .exact_width(crate::app::theme::RAIL_WIDTH)
+            .show_separator_line(false)
+            .exact_width(theme::RAIL_WIDTH + f32::from(theme::GUTTER))
             .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(crate::app::theme::CHROME)
-                    .inner_margin(egui::Margin::symmetric(4, 5)),
-            )
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                left: 4 + theme::GUTTER,
+                ..egui::Margin::symmetric(4, 5)
+            }))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 3.;
                 let button = |ui: &mut egui::Ui, label: &str, selected: bool| {
@@ -247,10 +278,10 @@ impl Navigator {
                 };
                 let mut visibility = None;
                 for (tab, label) in [
-                    (Tab::Files, "工程文件"),
-                    (Tab::Search, "搜索"),
-                    (Tab::History, "版本历史"),
-                    (Tab::Review, "批注"),
+                    (Tab::Files, Text::ProjectFiles.get()),
+                    (Tab::Search, Text::ProjectSearchHint.get()),
+                    (Tab::History, Text::History.get()),
+                    (Tab::Review, Text::Comment.get()),
                 ] {
                     let selected = expanded && self.tab == tab;
                     let (center, color, clicked) = button(ui, label, selected);
@@ -263,7 +294,7 @@ impl Navigator {
                 ui.add_space(5.);
                 ui.separator();
                 ui.add_space(5.);
-                let (center, color, clicked) = button(ui, "信息与日志", tools.open);
+                let (center, color, clicked) = button(ui, Text::InfoLogs.get(), tools.open);
                 for x in [-4.5, 4.5] {
                     for y in [-4.5, 4.5] {
                         ui.painter().rect_stroke(
@@ -288,10 +319,9 @@ impl Navigator {
     pub fn modal_open(&self) -> bool {
         self.dialog.is_some()
     }
-    pub fn search(&mut self, file: Option<PathBuf>) {
-        self.search_file = file;
+    pub fn search(&mut self) {
         self.tab = Tab::Search;
-        self.focus_query = true;
+        self.search.focus = true;
     }
     pub fn files(&mut self) {
         self.tab = Tab::Files;
@@ -377,17 +407,48 @@ impl Navigator {
             .snapshot
             .as_ref()
             .is_none_or(|old| !Arc::ptr_eq(old, inputs));
-        if changed {
+        // Supplementary files don't invalidate the compiler snapshot. Discover
+        // them independently, without walking the project on the UI thread.
+        let mut refresh_tree = changed;
+        if self
+            .scanning
+            .as_ref()
+            .is_some_and(|scan| scan.is_finished())
+            && let Ok(Ok(files)) = self.scanning.take().unwrap().join()
+        {
+            refresh_tree |= files != self.extra;
+            self.extra = files;
+        }
+        if self.scanning.is_none()
+            && (changed || self.last_scan.is_none_or(|t| t.elapsed().as_secs() >= 3))
+        {
+            let (root, main, snapshot) = (e.root.clone(), e.main.clone(), inputs.clone());
+            self.scanning = Some(std::thread::spawn(move || {
+                project::files::extra(&root, &main, &snapshot)
+            }));
+            self.last_scan = Some(std::time::Instant::now());
+        }
+        if refresh_tree {
             self.tree = Folder::default();
             for p in &inputs.dirs {
                 self.tree.directory(p);
             }
-            for p in inputs.paths() {
+            for p in inputs.paths().chain(&self.extra) {
                 self.tree.add(p);
             }
             self.snapshot = Some(inputs.clone());
         }
-        if changed || self.active != e.file || self.last_text != e.draft {
+        let edition = e
+            .edition
+            .as_ref()
+            .filter(|doc| Arc::ptr_eq(inputs, &doc.inputs));
+        let numbered = edition.map(Arc::downgrade).unwrap_or_default();
+        if changed
+            || self.active != e.file
+            || self.last_text != e.draft
+            || !self.numbered.ptr_eq(&numbered)
+        {
+            self.numbered = numbered;
             self.active = e.file.clone();
             self.last_text.clone_from(&e.draft);
             let mut index = index::Structure::default();
@@ -405,6 +466,9 @@ impl Navigator {
                 index.tables,
                 index.equations,
             ];
+            if let Some(aux) = edition.and_then(|d| d.auxiliary.as_ref()) {
+                index::number_headings(&mut index.headings, aux);
+            }
             self.outline.replace(index.headings, &e.root, &e.main);
             self.refs.clear();
             for (p, s) in &inputs.texts {
@@ -434,37 +498,13 @@ impl Navigator {
             e.switch(file)?;
             e.paper_cursor = false;
             e.jump = range;
+            self.requested = Some(super::groups::Tab::File(file.into()));
             ctx.memory_mut(|m| m.request_focus(crate::app::editing::editing_id(e)));
             if *view == View::Proof {
                 *view = View::Split;
             }
         } else {
-            let tex = if file.extension().is_some_and(|s| {
-                ["png", "jpeg", "jpg", "ico"]
-                    .iter()
-                    .any(|v| s.eq_ignore_ascii_case(v))
-            }) {
-                Some(
-                    image::open(e.root.join(file))?
-                        .thumbnail(900, 680)
-                        .to_rgba8(),
-                )
-            } else {
-                None
-            };
-            self.dialog = Some(Dialog::Asset(file.into(), None));
-            if let Some(im) = tex
-                && let Some(Dialog::Asset(_, slot)) = &mut self.dialog
-            {
-                *slot = Some(ctx.load_texture(
-                    "project-asset",
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [im.width() as usize, im.height() as usize],
-                        &im,
-                    ),
-                    Default::default(),
-                ));
-            }
+            self.requested = Some(super::groups::Tab::Resource(file.into()));
         }
         Ok(())
     }
@@ -475,113 +515,40 @@ impl Navigator {
         view: &mut View,
         versions: &mut Versions,
         prefs: &mut super::preferences::Preferences,
+        resource: Option<&Path>,
     ) -> Result<()> {
         self.update(e);
         match self.tab {
             Tab::Review => self.reviews.pane(ui, e, view)?,
             Tab::History => versions.pane(ui, e)?,
-            Tab::Search => {
-                ui.strong("搜索");
-                if let Some(p) = &self.search_file {
-                    ui.small(p.display().to_string());
-                    if ui.small_button("搜索整个工程").clicked() {
-                        self.search_file = None;
-                    }
-                }
-                let hint = if self.search_file.is_some() {
-                    "搜索当前文件"
-                } else {
-                    "搜索工程文本"
-                };
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text(hint)
-                        .desired_width(f32::INFINITY),
-                );
-                if self.focus_query {
-                    search.request_focus();
-                    self.focus_query = false;
-                }
-                let mut hit = None;
-                if !self.query.is_empty()
-                    && let Some(inputs) = &e.inputs
-                {
-                    egui::ScrollArea::vertical()
-                        .id_salt("results")
-                        .show(ui, |ui| {
-                            let mut found = 0;
-                            'files: for (file, saved) in &inputs.texts {
-                                if self.search_file.as_ref().is_some_and(|p| p != file) {
-                                    continue;
-                                }
-                                let src = if file == &e.file { &e.draft } else { saved };
-                                let mut start = 0;
-                                for (n, line) in src.split_inclusive('\n').enumerate() {
-                                    for (offset, _) in line.match_indices(&self.query) {
-                                        if found == 150 {
-                                            ui.small("已显示前 150 项，请缩小搜索范围。");
-                                            break 'files;
-                                        }
-                                        found += 1;
-                                        if ui
-                                            .selectable_label(
-                                                false,
-                                                format!("{} · {}", file.display(), n + 1),
-                                            )
-                                            .clicked()
-                                        {
-                                            hit = Some((file.clone(), start + offset));
-                                        }
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(line.trim()).small().weak(),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.separator();
-                                    }
-                                    start += line.len();
-                                }
-                            }
-                            if found == 0 {
-                                ui.label("没有匹配的文本");
-                            }
-                        });
-                }
-                if let Some((file, start)) = hit {
-                    self.open(ui.ctx(), e, view, &file, None)?;
-                    if e.draft.get(start..start + self.query.len()) == Some(&self.query) {
-                        e.jump = Some(start..start + self.query.len());
-                    } else {
-                        anyhow::bail!("文件内容已更新，请重新选择搜索结果");
-                    }
-                }
-            }
+            Tab::Search => self.find(ui, e, view)?,
             Tab::Files => {
                 ui.horizontal(|ui| {
-                    ui.strong("工程文件");
+                    ui.strong(Text::ProjectFiles.get());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("＋", |ui| {
-                            if ui.button("新建文件…").clicked() {
+                            if ui.button(Text::NewFileMenu.get()).clicked() {
                                 self.new_file();
                                 ui.close_kind(egui::UiKind::Menu);
                             }
-                            if ui.button("新建文件夹…").clicked() {
+                            if ui.button(Text::NewFolder.get()).clicked() {
                                 self.new_folder();
                                 ui.close_kind(egui::UiKind::Menu);
                             }
-                            if ui.button("导入文件…").clicked() {
+                            if ui.button(Text::ImportFileMenu.get()).clicked() {
                                 ui.close_kind(egui::UiKind::Menu);
                                 self.import_file();
                             }
                             if ui
                                 .add_enabled(
-                                    e.file != e.main && project::is_tex(&e.file),
-                                    egui::Button::new("设为编译主文件…"),
+                                    e.file != e.main
+                                        && (project::is_tex(&e.file) || project::is_typst(&e.file)),
+                                    egui::Button::new(Text::PreviewCurrent.get()),
                                 )
                                 .clicked()
                             {
-                                self.dialog = Some(Dialog::Master(e.file.clone()));
+                                self.requested =
+                                    Some(super::groups::Tab::Proof(e.source_target(&e.file)));
                                 ui.close_kind(egui::UiKind::Menu);
                             }
                         });
@@ -594,9 +561,17 @@ impl Navigator {
                     .auto_shrink([false, false])
                     .show(&mut files, |ui| {
                         if self.snapshot.is_none() {
-                            ui.label(e.main.display().to_string());
+                            if e.has_target() {
+                                ui.label(e.main.display().to_string());
+                            }
                         } else {
-                            self.tree.show(ui, e, Path::new(""), &mut open);
+                            self.tree.show(
+                                ui,
+                                e,
+                                resource.unwrap_or(&e.file),
+                                Path::new(""),
+                                &mut open,
+                            );
                         }
                     });
                 if let Some(p) = open {
@@ -605,15 +580,15 @@ impl Navigator {
                 if let Some(mut body) = outline
                     && let Some((id, file)) = self.outline.rows(&mut body, &e.root)
                 {
-                    ensure!(
-                        !e.composing && !e.inline.as_ref().is_some_and(|edit| edit.composing),
-                        "请先完成当前输入"
-                    );
+                    ensure!(!e.composing, Text::FinishCurrentInput.get());
                     e.flush()?;
                     e.block = None;
                     e.switch(file)?;
                     self.update(e);
-                    let h = self.outline.heading(id).context("章节已更新，请重新选择")?;
+                    let h = self
+                        .outline
+                        .heading(id)
+                        .context(Text::ReselectSection.get())?;
                     e.paper_cursor = *view == View::Proof;
                     if *view != View::Proof {
                         e.jump = Some(h.at..h.at);
@@ -645,18 +620,25 @@ impl Navigator {
         }
         self.outline_jump = None;
         self.update(e);
-        let h = self.outline.heading(id).context("章节已更新，请重新选择")?;
+        let h = self
+            .outline
+            .heading(id)
+            .context(Text::ReselectSection.get())?;
         if h.file != e.file {
             return Ok(());
+        }
+        if e.is_typst() {
+            let at = h.at;
+            return e.locate_typst(at);
         }
         let doc = e
             .edition
             .as_ref()
             .filter(|_| e.error.is_none())
-            .context("当前稿件尚未成功排版，无法定位章节")?;
+            .context(Text::NoSectionPreview.get())?;
         ensure!(
             doc.inputs.texts.get(&h.file) == Some(&e.draft) && *doc.inputs == e.current_inputs()?,
-            "工程已更新，请在排版完成后重新选择章节"
+            Text::WaitForSection.get()
         );
         let line = e.draft[..h.at].bytes().filter(|b| *b == b'\n').count() + 1;
         let (page, bounds) = doc.forward_heading(&h.file, line, &h.title)?;

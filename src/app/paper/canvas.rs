@@ -1,4 +1,5 @@
 use super::{editing::edit_page, review::Sheet};
+use crate::i18n::{self, Text};
 use crate::{
     app::{editing::View, preferences::Zoom, review::Review},
     editor::Editor,
@@ -126,7 +127,7 @@ impl Position {
 pub(super) fn show(
     ui: &mut egui::Ui,
     e: &mut Editor,
-    doc: &Arc<Edition>,
+    doc: Option<&Arc<Edition>>,
     zoom: &mut Zoom,
     view: &mut View,
     format: Option<Format>,
@@ -135,31 +136,38 @@ pub(super) fn show(
     let available = ui.available_size();
     let (id, mut scroll) = scroll_area(ui, e);
     let anchor_id = id.with("position");
+    scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
+        drag: false,
+        ..Default::default()
+    });
     let previous = ui.data(|d| d.get_temp::<Position>(anchor_id));
-    let last = doc.pages.len() - 1;
+    let opening = e.opening_sizes().unwrap_or_default();
+    let last = doc.map_or(opening.len(), |d| d.pages.len()) - 1;
+    let size = |i: usize| doc.map_or_else(|| opening[i], |d| d.pages[i].size);
     let pointer = zoom.wheel(ui, |pointer| {
         let index = previous.as_ref().map_or(e.reading_page, |old| {
             old.page_at(old.viewport.top() + pointer.y).0
         });
-        doc.pages[index.min(last)].size.into()
+        size(index.min(last)).into()
     });
     let mut width = 0_f32;
     let mut height = 0.;
-    let pages: Vec<_> = doc
-        .pages
-        .iter()
-        .enumerate()
-        .map(|(i, page)| {
+    let pages: Vec<_> = (0..=last)
+        .map(|i| {
             if i > 0 {
                 height += GAP;
             }
-            let page_width = zoom.width(page.size.into(), available);
+            let size = size(i);
+            let page_width = zoom.width(size.into(), available);
             width = width.max(page_width);
             let paper = Paper {
-                sheet: Sheet::new(ui, doc, e, i, page_width),
+                sheet: match doc {
+                    Some(doc) => Sheet::new(ui, doc, e, i, page_width),
+                    None => Sheet::plain(i, page_width / size[0]),
+                },
                 top: height,
                 width: page_width,
-                height: page_width * page.size[1] / page.size[0],
+                height: page_width * size[1] / size[0],
             };
             height = paper.bottom();
             paper
@@ -184,7 +192,9 @@ pub(super) fn show(
         }
         scroll = scroll.vertical_scroll_offset(y.clamp(0., (height - available.y).max(0.)));
     } else if let Some(anchor) = &previous
-        && anchor.resized(*zoom, width, available)
+        // Review insets can move the whole current page without a resize.
+        && (anchor.resized(*zoom, width, available)
+            || anchor.page_at(anchor.viewport.center().y).1.top() != page_rect(anchor.page).top())
     {
         let mut offset = if *zoom == Zoom::Page {
             vec2(
@@ -236,12 +246,94 @@ pub(super) fn show(
                 } else {
                     center
                 };
-                if e.inline.is_none() && e.block.is_none() && !e.composing {
+                if doc.is_some() && e.inline.is_none() && e.block.is_none() && !e.composing {
                     e.activate_page(e.reading_page)?;
                 }
             }
-            e.prefetch_pages(doc, visible.clone());
-            notes.retain_paper_pages(&visible);
+            if let Some(doc) = doc {
+                e.prefetch_pages(doc, visible.clone());
+                notes.retain_paper_pages(&visible);
+            } else {
+                if e.is_typst() {
+                    e.prefetch_typst(visible.clone());
+                } else {
+                    e.prefetch_opening(ui.ctx(), visible.clone());
+                }
+            }
+            let bounds = |i: usize, b: [f32; 4]| {
+                let sheet = &pages[i].sheet;
+                let rect = page_rect(i).translate(origin.to_vec2());
+                let origin = sheet.paper_at(rect, b[1]).min;
+                Rect::from_min_max(
+                    origin + vec2(b[0], b[1]) * sheet.scale,
+                    origin + vec2(b[2], b[3]) * sheet.scale,
+                )
+            };
+            if e.is_typst() && std::mem::take(&mut e.sync_source) {
+                let pos = (viewport.center() - page_rect(center).min) / pages[center].sheet.scale;
+                e.hit_typst(center, [pos.x, pos.y])?;
+                *view = View::Split;
+            }
+            if std::mem::take(&mut e.sync_source)
+                && let Some(doc) = doc
+            {
+                anyhow::ensure!(
+                    e.paper_matches_source()
+                        && !e.dirty()
+                        && !e.conflict
+                        && !e.composing
+                        && e.current_inputs()? == *doc.inputs,
+                    Text::WaitToJump.get()
+                );
+                let mut nearest = Vec::new();
+                for n in visible.clone() {
+                    for (i, w) in doc.pages[n].words.iter().enumerate() {
+                        let r = bounds(n, w.bounds);
+                        if ui.clip_rect().intersects(r) {
+                            nearest.push((
+                                r.center().distance_sq(origin + viewport.center().to_vec2()),
+                                n,
+                                i,
+                            ));
+                        }
+                    }
+                }
+                nearest.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let pos = (viewport.center() - page_rect(center).min) / pages[center].sheet.scale;
+                let at_center = || doc.reading_hit(center, [pos.x, pos.y]);
+                let words = || {
+                    nearest
+                        .iter()
+                        .take(8)
+                        .find_map(|&(_, n, i)| doc.hit(n, i).ok().filter(|h| h.range.is_some()))
+                };
+                let hit = if nearest
+                    .first()
+                    .is_some_and(|p| p.0.sqrt() < 28. * pages[center].sheet.scale)
+                {
+                    words().or_else(at_center)
+                } else {
+                    at_center().or_else(words)
+                }
+                .ok_or_else(|| anyhow::anyhow!(Text::Unmapped.get()))?;
+                e.apply()?;
+                e.block = None;
+                e.switch(&hit.file)?;
+                e.jump = hit.range;
+                e.paper_cursor = false;
+                *view = View::Split;
+                ui.ctx().request_repaint();
+            }
+            let selection = doc.filter(|_| !e.compilation.comparing).and_then(|doc| {
+                super::selection::Selection::update(
+                    ui,
+                    id,
+                    doc,
+                    e,
+                    |y| page_at(y - origin.y),
+                    bounds,
+                )
+            });
             for i in visible {
                 let paper = &pages[i];
                 let whole = page_rect(i).translate(origin.to_vec2());
@@ -256,12 +348,40 @@ pub(super) fn show(
                     );
                 }
                 ui.painter().rect_filled(whole, 0., Color32::WHITE);
-                if response.clicked() {
+                if e.is_typst()
+                    && let Some(texture) = e.typst_page(i)
+                {
+                    egui::Image::new((texture, rect.size())).paint_at(ui, rect);
+                    if let Some((page, b, start)) = e.highlight
+                        && page == i
+                        && start.elapsed() < Duration::from_secs(2)
+                    {
+                        ui.painter().rect_filled(
+                            bounds(i, b),
+                            2.,
+                            Color32::from_rgba_unmultiplied(237, 173, 38, 98),
+                        );
+                        ui.ctx().request_repaint_after(
+                            Duration::from_secs(2).saturating_sub(start.elapsed()),
+                        );
+                    }
+                    if response.clicked()
+                        && !e.compilation.comparing
+                        && e.can_navigate_typst()
+                        && let Some(pos) = response.interact_pointer_pos()
+                    {
+                        let at = (pos - rect.min) / paper.sheet.scale;
+                        e.hit_typst(i, [at.x, at.y])?;
+                        *view = View::Split;
+                    }
+                    continue;
+                }
+                if doc.is_some() && !e.compilation.comparing && response.clicked() {
                     e.activate_page(i)?;
                     e.paper_cursor = true;
                     notes.caret_screen = response.interact_pointer_pos();
                 }
-                let Some(texture) = e.page_texture(i) else {
+                let Some((doc, texture)) = doc.zip(e.page_texture(i)) else {
                     if let Some(previous) = e.previous_texture(i) {
                         egui::Image::new((previous, rect.size())).paint_at(ui, rect);
                         continue;
@@ -269,7 +389,11 @@ pub(super) fn show(
                     ui.painter().text(
                         whole.intersect(ui.clip_rect()).center(),
                         egui::Align2::CENTER_CENTER,
-                        "正在绘制页面…",
+                        if e.is_typst() && e.typst.page_error == Some(i) {
+                            Text::PageFailed.get()
+                        } else {
+                            Text::Drawing.get()
+                        },
                         egui::FontId::proportional(14.),
                         Color32::from_gray(90),
                     );
@@ -279,27 +403,106 @@ pub(super) fn show(
                     e.decide(&c, accept)?;
                     break;
                 }
-                let bounds = |b: [f32; 4]| {
-                    let origin = paper.sheet.paper_at(rect, b[1]).min;
-                    Rect::from_min_max(
-                        origin + vec2(b[0], b[1]) * paper.sheet.scale,
-                        origin + vec2(b[2], b[3]) * paper.sheet.scale,
-                    )
-                };
+                if e.compilation.comparing {
+                    continue;
+                }
+                let bounds = |b| bounds(i, b);
+                if let Some(selected) = selection {
+                    selected.paint(ui, i, &doc.pages[i], bounds);
+                    if let Some(text) = &e.paper_selection {
+                        response.context_menu(|ui| {
+                            if ui.button(Text::Copy.get()).clicked() {
+                                ui.ctx().copy_text(text.clone());
+                                ui.close();
+                            }
+                            for (label, cmd) in [
+                                (Text::Cut.get(), egui::ViewportCommand::RequestCut),
+                                (
+                                    Text::ReplacePaste.get(),
+                                    egui::ViewportCommand::RequestPaste,
+                                ),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    ui.ctx().send_viewport_cmd(cmd);
+                                    ui.close();
+                                }
+                            }
+                            if ui.button(Text::DeleteSelection.get()).clicked() {
+                                ui.input_mut(|i| {
+                                    i.events.push(egui::Event::Key {
+                                        key: egui::Key::Delete,
+                                        physical_key: None,
+                                        pressed: true,
+                                        repeat: false,
+                                        modifiers: Default::default(),
+                                    })
+                                });
+                                ui.close();
+                            }
+                        });
+                    }
+                }
                 if let Some((page, b, time)) = e.highlight
                     && page == i
                     && time.elapsed() < Duration::from_secs(4)
                 {
+                    ui.ctx().request_repaint_after(
+                        Duration::from_secs(4).saturating_sub(time.elapsed()),
+                    );
                     ui.painter().rect_filled(
                         bounds(b).expand(2.),
                         2.,
                         Color32::from_rgba_unmultiplied(37, 157, 127, 65),
                     );
                 }
-                if e.reviewing {
+                if e.show_review_marks(i) {
                     for (index, b) in notes.paper_notes(doc, i) {
                         notes.underline(ui, index, bounds(b));
                     }
+                }
+                let links = if response.clicked() {
+                    Some(doc.links())
+                } else {
+                    doc.links.get().map(Vec::as_slice)
+                };
+                let link = links.and_then(|all| all.get(i)).and_then(|links| {
+                    let pos = ui.input(|input| input.pointer.interact_pos())?;
+                    if !ui.rect_contains_pointer(whole) {
+                        return None;
+                    }
+                    links.iter().find(|l| bounds(l.bounds).contains(pos))
+                });
+                if let Some(link) = link {
+                    use crate::typeset::links::Target;
+                    let hint = match &link.target {
+                        Target::Page(n, _) => i18n::jump_to_page(n + 1),
+                        Target::Url(uri) => uri.clone(),
+                    };
+                    response.clone().on_hover_text(hint);
+                    if ui.input(|input| input.pointer.primary_clicked()) && !e.composing {
+                        match &link.target {
+                            Target::Page(n, [x, y]) => {
+                                e.apply()?;
+                                let pos = (viewport.center() - page_rect(center).min)
+                                    / pages[center].sheet.scale;
+                                e.reveal_page(*n, Some([*x, *y, *x, *y]))?;
+                                e.paper_back.push((center, [pos.x, pos.y]));
+                                ui.ctx().request_repaint();
+                            }
+                            Target::Url(uri) => ui.ctx().open_url(egui::OpenUrl::new_tab(uri)),
+                        }
+                        break;
+                    }
+                }
+                // The previous sheet can own the edit while the user scrolls.
+                // Hit-test the pointer on whichever visible sheet it is over.
+                if let Some(pos) = response.hover_pos()
+                    && doc.pages[i]
+                        .words
+                        .iter()
+                        .any(|w| bounds(w.bounds).contains(pos))
+                {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
                 }
                 if i == e.page {
                     edit_page(
@@ -314,6 +517,14 @@ pub(super) fn show(
                         texture,
                     )?;
                 }
+                if link.is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            }
+            if let Some(doc) = doc
+                && !e.compilation.comparing
+            {
+                super::selection::edit(ui, id, e, doc, selection, bounds)?;
             }
             Ok(())
         })

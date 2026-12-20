@@ -6,6 +6,7 @@
 \newcount\LLid
 \makeatletter
 \ifdefined\XeTeXversion
+  \def\LLtop{\voffset}
   % A second special drains XeTeX's DVI and OS buffers past the end marker.
   \def\LLpad{0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-}
   \loop\edef\LLpad{\LLpad\LLpad}\advance\LLid by 1\relax\ifnum\LLid<7\repeat
@@ -13,18 +14,20 @@
 \else
   \ifdefined\directlua
     \def\LLorigin{\pdfvariable horigin}
+    \def\LLtop{\voffset+\pdfvariable vorigin-\pageheight}
     \pdfvariable compresslevel=0
     \pdfvariable objcompresslevel=0
     \def\LLend{\pdfextension literal direct{\@percentchar LLEND\the\LLid}}
   \else
     \let\LLorigin\pdfhorigin
+    \def\LLtop{\voffset+\pdfvorigin-\pdfpageheight}
     \pdfcompresslevel=0
     \pdfobjcompresslevel=0
     \def\LLend{\pdfliteral direct{\@percentchar LLEND\the\LLid}}
   \fi
 \fi
 \def\LLcount{\par\global\advance\LLlines by\prevgraf\relax}
-\def\LLnext{\LLcount\leavevmode}
+\def\LLnext{\LLcount\ifLLwatch\typeout{LLV N \the\LLlines}\fi\leavevmode}
 \def\LLset#1 #2 #3 #4 #5 #6 #7\LLstop{%
   % #6 is the absolute column in sp, or -1 for a native default.
   \global\hoffset=0sp\relax
@@ -86,7 +89,7 @@
     \setbox\LLrow=\lastbox
     \typeout{LLV B \number\ht\LLrow,\number\dp\LLrow}%
   \else\ifnum\lastnodetype=11\relax
-    \LLemit{G \number\dimexpr\lastskip\relax,\the\lastskip}\unskip
+    \LLemit{G \number\dimexpr\lastskip\relax,\number\gluestretch\lastskip,\number\glueshrink\lastskip}\unskip
   \else\ifnum\lastnodetype=12\relax
     \LLemit{K \number\lastkern}\unkern
   \else\ifnum\lastnodetype=13\relax
@@ -97,9 +100,79 @@
     \let\LLvnext\relax
   \fi\fi\fi\fi
   \LLvnext}
-\def\LLinspect{\setbox\LLscratch=\vbox{\unvcopy\LLbox\LLnodes}}
+\def\LLinspect{%
+  \LLemit{Y \number\dimexpr\LLtop+\ht\LLbox+\dp\LLbox\relax}%
+  \setbox\LLscratch=\vbox{\unvcopy\LLbox\LLnodes}}
 \newif\ifLLwatch
 \def\LLobserve{\global\LLwatchtrue}
+\def\LLsize#1#2{%
+  \def\baselinestretch{1}\fontsize{#1sp}{#2sp}\selectfont
+  % A template's body size may select new TFM files for all three math styles.
+  \ifdefined\LLmathsize\ifx\LLmathsize\f@size\else
+    \begingroup\LLmathfonts\endgroup
+  \fi\fi}
+\def\LLface#1#2{%
+  \ifcsname LLface:#1:#2\endcsname\else
+    \global\expandafter\font\csname LLface:#1:#2\endcsname="#2" at #1sp\relax
+    \LLfonts
+  \fi
+  \csname LLface:#1:#2\endcsname}
+% A display advances prevgraf by three but ships one box.
+\def\LLflow{\LLobserve\LLmetrics
+  \everydisplay\expandafter{\the\everydisplay
+    \LLemit{V \number\prevgraf}\global\advance\LLlines by -2\relax}}
+\def\LLmetrics{%
+  \LLemit{M \number\dimexpr\baselineskip\relax,\number\dimexpr\lineskip\relax,\number\lineskiplimit,\number\dimexpr\topskip\relax,\number\dimexpr\parskip\relax,\ifx\@textbottom\relax1\else0\fi}}
+% Keep the boxes of the warm-up page independent of line justification.
+% A one-point gap identifies even the upper and lower scripts of a formula.
+\newcount\LLsf
+\def\LLword#1{%
+  \setbox\LLscratch=\hbox{#1\global\LLsf=\spacefactor}%
+  \LLemit{D \number\wd\LLscratch,\number\ht\LLscratch,\number\dp\LLscratch,\number\LLsf}%
+  \nointerlineskip\box\LLscratch\kern1pt}
+\def\LLchar#1{%
+  \LLsf=#1\relax
+  \ifdefined\XeTeXversion\ifnum\XeTeXfonttype\font>0
+    \LLsf=\XeTeXcharglyph #1\relax
+  \fi\fi
+  \LLemit{C #1,\number\lpcode\font\LLsf,\number\rpcode\font\LLsf}}
+\def\LLhyphens#1{%
+  \typeout{LLHB}\showhyphens{#1}\typeout{LLHE}}
+\def\LLpair#1#2{%
+  \setbox\LLscratch=\hbox{#1#2}%
+  \dimen@=\dimexpr\wd\LLscratch-\fontcharwd\font`#1-\fontcharwd\font`#2\relax
+  \ifdim\dimen@=0pt\else\LLemit{K #1#2,\number\dimen@}\fi}
+\def\LLpunctglue#1#2{%
+  \setbox\LLscratch=\hbox{#2}%
+  \setbox0=\hbox{\unhcopy\LLscratch\unkern\unpenalty\unkern\unpenalty
+    \ifnum\lastnodetype=11
+      \LLemit{J #1,\number\dimexpr\lastskip,\number\gluestretch\lastskip,\number\glueshrink\lastskip}%
+    \fi}}
+\def\LLcjkprobe{%
+  \ifdefined\ltjgetparameter
+    \LLemit{W \ltjgetparameter{jcharwidowpenalty}}%
+    \skip0=\ltjgetparameter{xkanjiskip}\relax
+    \LLemit{X \number\dimexpr\skip0,\number\gluestretch\skip0,\number\glueshrink\skip0}%
+    \skip0=\ltjgetparameter{kanjiskip}\relax
+  \else
+    \setbox\LLscratch=\hbox{\CJKglue\global\skip0=\lastskip}%
+  \fi
+  \LLemit{G \number\dimexpr\skip0,\number\gluestretch\skip0,\number\glueshrink\skip0}}
+\def\LLskips#1#2#3{%
+  \LLemit{#1 \number\dimexpr#2\relax,\number\gluestretch#2,\number\glueshrink#2,\number\predisplaypenalty,%
+    \number\dimexpr#3\relax,\number\gluestretch#3,\number\glueshrink#3,\number\postdisplaypenalty}}
+\def\LLsample#1{%
+  \LLmetrics
+  \LLskips{A}\abovedisplayskip\belowdisplayskip
+  \LLskips{Q}\abovedisplayshortskip\belowdisplayshortskip
+  \LLemit{S \number\fontdimen2\font,\number\fontdimen3\font,\number\fontdimen4\font,\number\fontdimen7\font}%
+  \LLemit{P \number\pretolerance,\number\tolerance,\number\adjdemerits,\number\linepenalty,\number\hyphenpenalty,\number\fontdimen6\font,\number\doublehyphendemerits,\number\finalhyphendemerits}%
+  \ifdefined\MT@stretch
+    \ifdefined\pdfadjustspacing\ifnum\pdfadjustspacing>0
+      \LLemit{E \number\MT@stretch,\number\MT@shrink,\number\MT@step}%
+    \fi\fi
+  \fi
+  \vbox{#1}}
 \def\LLFoot#1{\footnotemark[#1]}
 \def\LLSquare#1{\leavevmode[#1]}
 \def\LLloop{%
@@ -107,6 +180,7 @@
   \read-1 to\LLtext
   \advance\LLid by 1\relax
   \setbox\LLbox=\vbox{\expandafter\LLset\LLtext\LLstop}%
+  \ifdefined\LLinfer\ifdefined\directlua\LLfonts\fi\fi
   \typeout{LLBOX \the\LLid,\the\LLlines,\number\ht\LLbox,\number\dp\LLbox}%
   \ifLLwatch\LLinspect\global\LLwatchfalse\fi
   \shipout\vbox{\box\LLbox\LLend}%
@@ -144,8 +218,9 @@
   {\LLregister}{\LLCaptionFont\LLregister}
 \else
 \setbox\LLbox=\hbox{M \textsc{Caps} \textbf{B} \textit{I} $m c^2$}%
-\@ifpackageloaded{unicode-math}{}{%
-  \setbox\LLbox=\hbox{$\mathbf{x\xdef\LLbf{\the\fam}}$}%
+\def\LLmathfonts{%
+  \global\let\LLmathsize\f@size
+  \setbox\LLscratch=\hbox{$\mathbf{x\xdef\LLbf{\the\fam}}$}%
   \LLfont{\textfont\LLbf}%
   \ifdefined\symAMSb\LLfont{\textfont\symAMSb}\fi
   % fontspec may take the math digits from a separate OT1 family.
@@ -155,6 +230,7 @@
   \LLfont{\textfont0}\LLfont{\scriptfont0}\LLfont{\scriptscriptfont0}%
   \LLfont{\textfont1}\LLfont{\scriptfont1}\LLfont{\scriptscriptfont1}%
   \LLfont{\textfont2}\LLfont{\scriptfont2}\LLfont{\scriptscriptfont2}\LLfont{\textfont3}}
+\@ifpackageloaded{unicode-math}{}{\LLmathfonts}
 \ifdefined\directlua
   \setbox\LLbox=\hbox{\textsuperscript{1}}%
 \fi
@@ -172,12 +248,21 @@
 \fi
 \ifdefined\directlua
   \directlua{
+    local f = font.getfont(font.current())
+    texio.write_nl("LLBODY \number\baselineskip\space" .. f.size .. " " .. f.name)
+    texio.write_nl("")
+  }
+  \def\LLfonts{\directlua{
+    llseen = llseen or {}
     for i,f in font.each() do
-      if f.filename then
-        texio.write_nl("LLFONT " .. i .. " " .. (f.filename:match("[^/]+$") or ""))
+      if f.filename and not llseen[i] then
+        texio.write_nl("LLFONT " .. i .. " " .. (f.subfont or 1) .. " " .. f.filename)
+        texio.write_nl("")
+        llseen[i] = true
       end
     end
-  }
+  }}
+  \LLfonts
 \fi
 \fi
 \makeatother

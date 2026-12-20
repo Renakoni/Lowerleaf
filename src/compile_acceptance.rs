@@ -1,4 +1,4 @@
-//! End-to-end acceptance. Run the ignored release tests serially with the bundled rtex on LOWERLEAF_RTEX.
+//! End-to-end acceptance. Run the ignored release tests serially with the packaged engines.
 use crate::{editor::Editor, platform::command};
 use anyhow::{Context, Result, ensure};
 use eframe::egui::Context as Gui;
@@ -93,7 +93,7 @@ fn review_source_and_proof_share_one_reopenable_paragraph() -> Result<()> {
     drop(e);
     let zip = outputs.path().join("returned.zip");
     crate::project::draft::export_project(&root, Path::new("main.tex"), &zip, true)?;
-    let returned = crate::project::draft::Draft::from_archive(&zip)?.unwrap();
+    let returned = crate::project::draft::Draft::from_archive(&zip)?;
     assert_eq!(
         crate::project::revisions::Revisions::load(&returned.root)?
             .pending
@@ -158,23 +158,36 @@ fn review_source_and_proof_share_one_reopenable_paragraph() -> Result<()> {
 }
 fn native(root: &Path) -> Result<f64> {
     let start = Instant::now();
-    let out = command("latexmk")
-        .current_dir(root)
-        .args([
-            "-norc",
-            "-lualatex",
-            "-synctex=1",
-            "-halt-on-error",
-            "-interaction=nonstopmode",
-            "-no-shell-escape",
-            "main.tex",
-        ])
-        .output()?;
-    ensure!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
+    // Independent TeX Live reference. Only the mixed fixture needs a
+    // bibliography and the two subsequent passes for its references.
+    let run = |program: &str, args: &[&str]| -> Result<()> {
+        let out = command(program).current_dir(root).args(args).output()?;
+        ensure!(
+            out.status.success(),
+            "{program}\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    let latex = || {
+        run(
+            "lualatex",
+            &[
+                "-synctex=1",
+                "-halt-on-error",
+                "-interaction=nonstopmode",
+                "-no-shell-escape",
+                "main.tex",
+            ],
+        )
+    };
+    latex()?;
+    if root.join("refs.bib").is_file() {
+        run("bibtex", &["main"])?;
+        latex()?;
+        latex()?;
+    }
     Ok(start.elapsed().as_secs_f64())
 }
 fn compare(pdf: &Path, reference: &Path, pages: &[usize]) -> Result<()> {
@@ -352,6 +365,8 @@ fn mixed_project_convergence() -> Result<()> {
     let old_pdf = ed.edition.as_ref().unwrap().pdf.clone();
     // A failed revision must leave the last readable edition intact.
     fs::write(&src, format!("{part}\\UndefinedControl"))?;
+    until(&mut ed, &ctx, |e| e.external_pending())?;
+    ed.load_external()?;
     until(&mut ed, &ctx, |e| e.error.is_some())?;
     ed.page = 1;
     ed.load_page();
@@ -364,6 +379,8 @@ fn mixed_project_convergence() -> Result<()> {
     );
     let intermediate = part.replace("Alpha", "Intermediate");
     fs::write(&src, &intermediate)?;
+    until(&mut ed, &ctx, |e| e.external_pending())?;
+    ed.load_external()?;
     until(&mut ed, &ctx, |e| {
         e.inputs
             .as_ref()
@@ -373,6 +390,8 @@ fn mixed_project_convergence() -> Result<()> {
     let final_bib = bib.replace("Amber", "Cobalt");
     fs::write(&src, &final_part)?;
     fs::write(root.join("refs.bib"), &final_bib)?;
+    until(&mut ed, &ctx, |e| e.external_pending())?;
+    ed.load_external()?;
     let mark = Instant::now();
     loop {
         ed.tick(&ctx);
@@ -415,7 +434,7 @@ fn mixed_project_convergence() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires the bundled rtex and TeX Live"]
+#[ignore = "requires TeX Live and the packaged preview engines"]
 fn resident_preview_then_export() -> Result<()> {
     // Fractional page origins and multiple font sizes exercise device-grid placement.
     for (pages, pt, margin) in [
@@ -513,11 +532,12 @@ fn resident_case(pages: usize, pt: usize, margin: &str) -> Result<()> {
             "A short paragraph {}.\n\n",
             "with a measured result ".repeat(12)
         );
-        // Growing a paragraph must not paint a partial reflow. Undo may
-        // restore a prior edition, but only if its complete page matches.
+        // Both reflow and undo must match their own independent full page.
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let reference = editor.edition.as_ref().unwrap().raster(0, &stop)?;
         for (text, grows) in [(long, true), (short, false)] {
+            fs::write(oracle.path().join("intro.tex"), &text)?;
+            native(oracle.path())?;
+            let reference = native_page(&oracle.path().join("main.pdf"), 1)?;
             let mut shown = editor.edition.as_ref().unwrap().raster(0, &stop)?;
             let _ = ctx.tex_manager().write().take_delta();
             editor.draft = text;
@@ -526,20 +546,8 @@ fn resident_case(pages: usize, pt: usize, margin: &str) -> Result<()> {
             let mut wrong = false;
             until(&mut editor, &ctx, |e| {
                 if let Some((_, _, patch)) = &e.live_image {
-                    for (id, update) in ctx.tex_manager().write().take_delta().set {
-                        if id != patch.id() {
-                            continue;
-                        }
-                        writes += 1;
-                        let eframe::egui::ImageData::Color(img) = update.image;
-                        let [x, y] = update.pos.unwrap_or([0, 0]);
-                        for (i, row) in img.pixels.chunks(img.width()).enumerate() {
-                            let at = (y + i) * shown.width() + x;
-                            shown.pixels[at..at + row.len()].copy_from_slice(row);
-                        }
-                        wrong |= shown.size != reference.size || shown.pixels != reference.pixels;
-                    }
-                    wrong |= grows || writes == 0;
+                    writes += apply_uploads(&ctx, patch.id(), &mut shown);
+                    wrong |= writes == 0 || shown != reference;
                 }
                 ready(e)
             })?;
@@ -565,6 +573,147 @@ fn resident_case(pages: usize, pt: usize, margin: &str) -> Result<()> {
     Ok(())
 }
 
+fn native_pixels(pdf: &Path, page: usize) -> Result<image::RgbImage> {
+    let n = page.to_string();
+    let out = command("pdftoppm")
+        .args([
+            "-singlefile",
+            "-png",
+            "-f",
+            &n,
+            "-l",
+            &n,
+            "-scale-to",
+            "1700",
+        ])
+        .arg(pdf)
+        .output()?;
+    ensure!(out.status.success(), "failed to rasterize comparison page");
+    Ok(image::load_from_memory(&out.stdout)?.to_rgb8())
+}
+
+fn native_page(pdf: &Path, page: usize) -> Result<eframe::egui::ColorImage> {
+    let rgb = native_pixels(pdf, page)?;
+    Ok(eframe::egui::ColorImage::from_rgb(
+        [rgb.width() as usize, rgb.height() as usize],
+        rgb.as_raw(),
+    ))
+}
+
+// Replay the actual opaque page uploads, including restores in the same frame.
+// A verified native page can contain coloured ink and a moved paragraph.
+fn apply_uploads(
+    ctx: &Gui,
+    id: eframe::egui::TextureId,
+    page: &mut eframe::egui::ColorImage,
+) -> usize {
+    let mut writes = 0;
+    for (target, update) in ctx.tex_manager().write().take_delta().set {
+        if target != id {
+            continue;
+        }
+        let eframe::egui::ImageData::Color(img) = update.image;
+        let [x, y] = update.pos.unwrap_or([0, 0]);
+        assert!(x + img.width() <= page.width() && y + img.height() <= page.height());
+        for (i, row) in img.pixels.chunks_exact(img.width()).enumerate() {
+            let at = (y + i) * page.width() + x;
+            page.pixels[at..at + row.len()].copy_from_slice(row);
+        }
+        writes += 1;
+    }
+    writes
+}
+
+#[test]
+#[ignore = "compares unsaved paragraphs around a display with a separate native run"]
+fn separated_edits_in_one_column() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let entry = dir.path().join("main.tex");
+    let initial = "\\documentclass{article}\n\\begin{document}\nEarlier findings.\n\n\
+        The introduction ends here.\n\n\\newpage\nFirst observation.\n\n\
+        \\[x_1 + x_2 = x_3\\]\n\nLast observation.\n\nMore text follows.\n\n\\end{document}\n";
+    fs::write(&entry, initial)?;
+    let ctx = Gui::default();
+    let mut ed = Editor::open(&entry, &ctx)?;
+    until(&mut ed, &ctx, ready)?;
+    let doc = ed.edition.clone().unwrap();
+    ed.page = 1;
+    ed.load_page();
+    until(&mut ed, &ctx, |e| {
+        ready(e) && doc.pages[1].paint.get().is_some()
+    })?;
+    let original = doc.raster(1, &std::sync::atomic::AtomicBool::new(false))?;
+    let mut shown = original.clone();
+    let id = ed.page_texture(1).context("no second page")?;
+    let _ = ctx.tex_manager().write().take_delta();
+    let earlier = initial.replace("Earlier", "Additional");
+    let added = "A second measurement changed the conclusion. ".repeat(5);
+    let bottom = earlier.replace("Last observation.", &added);
+    let both = bottom.replace("\\[", &format!("{added}\n\n\\["));
+    for text in [&bottom, &both] {
+        ed.draft.clone_from(text);
+        ed.edited(true);
+        until(&mut ed, &ctx, |e| e.live_image.is_some() || !e.dirty())?;
+        ensure!(ed.dirty() && apply_uploads(&ctx, id, &mut shown) > 0);
+    }
+    // Undo only the visible page. The first page remains dirty.
+    ed.draft = earlier;
+    ed.edited(true);
+    ed.tick(&ctx);
+    ed.present_preview(&ctx);
+    let mut restored = shown.clone();
+    ensure!(apply_uploads(&ctx, id, &mut restored) > 0 && restored == original);
+    drop(ed);
+    fs::write(&entry, both)?;
+    native(dir.path())?;
+    ensure!(shown == native_page(&dir.path().join("main.pdf"), 2)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires TeX Live and the bundled renderer"]
+fn resume_writing_after_a_display_has_been_saved() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = Path::new("main.tex");
+    let entry = dir.path().join(main);
+    let mut text = "\\documentclass{article}\n\\begin{document}\nEarlier results.\n\n\
+        Our estimate follows.\n\nA later paragraph.\n\n\\end{document}\n"
+        .to_owned();
+    fs::write(&entry, &text)?;
+    let ctx = Gui::default();
+    let mut editor = Editor::open(&entry, &ctx)?;
+    let settled = |e: &Editor, text: &str| {
+        ready(e)
+            && e.edition.as_ref().is_some_and(|doc| {
+                doc.inputs.texts[main] == text && doc.pages[0].paint.get().is_some()
+            })
+    };
+    until(&mut editor, &ctx, |e| settled(e, &text))?;
+    for (from, to) in [
+        ("follows.", r"follows. \[x_i^2+\frac{a}{b}\]"),
+        (r"\]", r"\]Continue."),
+        ("Continue.", "Continue writing."),
+        ("x_i", "x_j"),
+        (r"\[x_j^2+\frac{a}{b}\]", ""),
+    ] {
+        let mut shown = editor.edition.as_ref().unwrap().raster(0, &false.into())?;
+        let id = editor.page_texture(0).context("page texture")?;
+        let _ = ctx.tex_manager().write().take_delta();
+        text = text.replace(from, to);
+        editor.draft.clone_from(&text);
+        editor.edited(true);
+        until(&mut editor, &ctx, |e| e.live_image.is_some() || !e.dirty())?;
+        ensure!(
+            editor.dirty() && apply_uploads(&ctx, id, &mut shown) > 0,
+            "no live preview for {to}"
+        );
+        until(&mut editor, &ctx, |e| settled(e, &text))?;
+        let native = editor.edition.as_ref().unwrap().raster(0, &false.into())?;
+        ensure!(shown == native, "preview differed after {to}");
+    }
+    Ok(())
+}
+
 // Compare the actual egui texture composited on the last proof to an independent final
 // page. The two native pages determine the changed band even if the preview is misplaced.
 fn preview_agreement(
@@ -576,26 +725,8 @@ fn preview_agreement(
     ink: &eframe::egui::ColorImage,
     target: Option<[f32; 4]>,
 ) -> Result<f64> {
-    let raster = |pdf: &Path| -> Result<image::RgbImage> {
-        let n = page.to_string();
-        let out = command("pdftoppm")
-            .args([
-                "-singlefile",
-                "-png",
-                "-f",
-                &n,
-                "-l",
-                &n,
-                "-scale-to",
-                "1700",
-            ])
-            .arg(pdf)
-            .output()?;
-        ensure!(out.status.success(), "failed to rasterize comparison page");
-        Ok(image::load_from_memory(&out.stdout)?.to_rgb8())
-    };
-    let original = raster(before)?;
-    let native = raster(after)?;
+    let original = native_pixels(before, page)?;
+    let native = native_pixels(after, page)?;
     ensure!(
         original.dimensions() == native.dimensions(),
         "page size changed"
@@ -693,7 +824,7 @@ fn preview_agreement(
 }
 
 fn warm_resident(editor: &mut Editor, ctx: &Gui) -> Result<f64> {
-    // Wait for rtex's independent layout pass. While probing, keep the buffer dirty so
+    // Wait for the first resident frame. While probing, keep the buffer dirty so
     // a full PDF cannot satisfy the local-preview assertion.
     let warmup = Instant::now();
     let mut probe = 0;
@@ -716,7 +847,7 @@ fn warm_resident(editor: &mut Editor, ctx: &Gui) -> Result<f64> {
         }
         ensure!(
             warmup.elapsed().as_secs() < 25,
-            "no resident preview; check LOWERLEAF_RTEX and fragment geometry"
+            "no resident preview; check the selected engine and fragment geometry"
         );
         probe += 1;
     }
@@ -844,7 +975,7 @@ fn paragraph_in_context() -> Result<()> {
         ),
     ];
     let mut failures = Vec::new();
-    for (name, preamble, layout, source, from, to, wants_frame) in cases {
+    for (name, preamble, layout, source, from, to, needs_local) in cases {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("project");
         let oracle = dir.path().join("native");
@@ -895,13 +1026,25 @@ fn paragraph_in_context() -> Result<()> {
                     .get()
                     .is_some()
         })?;
+        // When a local paragraph is unsafe, the native page may still arrive
+        // early. Check every such frame exactly, including the image underneath.
+        let mut shown = (!needs_local)
+            .then(|| before.raster(ed.page, &std::sync::atomic::AtomicBool::new(false)))
+            .transpose()?;
+        let mut pages = Vec::new();
+        let _ = ctx.tex_manager().write().take_delta();
         ed.draft = edited.clone();
         let start = Instant::now();
         ed.edited(true);
         let echo = ed.echo.is_some();
         let mut local = None;
         until(&mut ed, &ctx, |e| {
-            if local.is_none() && e.live_image.is_some() {
+            if let (Some(image), Some((_, _, patch))) = (&mut shown, &e.live_image) {
+                if apply_uploads(&ctx, patch.id(), image) > 0 {
+                    pages.push(image.clone());
+                }
+                assert!(!pages.is_empty(), "missing page upload in {name}");
+            } else if local.is_none() && e.live_image.is_some() {
                 local = Some((
                     start.elapsed().as_secs_f64() * 1000.,
                     texture_pixels(e, &ctx),
@@ -956,6 +1099,13 @@ fn paragraph_in_context() -> Result<()> {
         native(&oracle)?;
         let reference = oracle.join("main.pdf");
         compare(&pdf, &reference, &[page])?;
+        if !pages.is_empty() {
+            let expected = native_page(&reference, page)?;
+            ensure!(
+                pages.iter().all(|p| *p == expected),
+                "partial or stale page in {name}"
+            );
+        }
         let timing = local.as_ref().map(|(ms, _)| *ms);
         let mut iou = None;
         if let Some((_, pixels)) = local {
@@ -970,10 +1120,13 @@ fn paragraph_in_context() -> Result<()> {
                 Some(native_band(&before.pdf, &reference, page, source)?),
             )?);
         }
-        println!("CONTEXT {name} echo={echo} frame_ms={timing:?} iou={iou:?}");
-        if wants_frame != timing.is_some()
+        println!(
+            "CONTEXT {name} echo={echo} frame_ms={timing:?} iou={iou:?} exact_pages={}",
+            pages.len()
+        );
+        if needs_local != timing.is_some()
             || iou.is_some_and(|v| v < 0.85)
-            || (!wants_frame && echo && name != "cross-page")
+            || (!needs_local && echo && name != "cross-page")
             || (name == "duplicate" && echo)
         {
             failures.push(name);

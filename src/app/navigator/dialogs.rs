@@ -1,4 +1,5 @@
 use super::{Dialog, Navigator, Tab};
+use crate::i18n::Text;
 use crate::{app::editing::View, editor::Editor, project};
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
@@ -11,40 +12,42 @@ fn destination(root: &Path, name: &str) -> Result<PathBuf> {
     let p = Path::new(name.trim());
     ensure!(
         !p.as_os_str().is_empty()
-            && p.components().all(|c| matches!(c, Component::Normal(_)))
-            && !p
-                .components()
-                .any(|c| c.as_os_str().to_str().is_some_and(|s| [
-                    ".git",
-                    ".lowerleaf",
-                    "target",
-                    "node_modules"
-                ]
-                .iter()
-                .any(|v| s.eq_ignore_ascii_case(v))))
-            && !name.contains([':', '*', '?', '"', '<', '>', '|']),
-        "请输入工程内的相对文件名"
+            && p.components().all(|c| {
+                let Component::Normal(name) = c else {
+                    return false;
+                };
+                name.to_str().is_some_and(|s| {
+                    project::files::valid_name(s)
+                        && ![".git", ".lowerleaf", "target", "node_modules"]
+                            .iter()
+                            .any(|v| s.eq_ignore_ascii_case(v))
+                })
+            }),
+        Text::ProjectRelative.get()
     );
     let target = root.join(p);
-    let parent = target.parent().context("缺少文件夹")?;
+    let parent = target.parent().context(Text::FolderMissing.get())?;
     let existing = parent
         .ancestors()
         .find(|p| p.exists())
-        .context("找不到工程目录")?;
+        .context(Text::ProjectMissing.get())?;
     ensure!(
         existing.canonicalize()?.starts_with(root),
-        "目标文件夹位于工程外"
+        Text::OutsideProject.get()
     );
     fs::create_dir_all(parent)?;
     ensure!(
         parent.canonicalize()?.starts_with(root),
-        "目标文件夹位于工程外"
+        Text::OutsideProject.get()
     );
     Ok(target)
 }
 
 impl Navigator {
     pub fn dialogs(&mut self, ctx: &egui::Context, e: &mut Editor, view: &mut View) -> Result<()> {
+        if matches!(self.dialog, Some(Dialog::QuickOpen { .. })) {
+            self.update(e);
+        }
         let Some(dialog) = &mut self.dialog else {
             return Ok(());
         };
@@ -54,16 +57,17 @@ impl Navigator {
         let modal = egui::Modal::new("project-action".into()).show(ctx, |ui| {
             ui.set_width(420.);
             match dialog {
+                Dialog::Replace(batch) => ok = batch.confirm(ui, &self.search),
                 Dialog::QuickOpen {
                     query,
                     selected,
                     focus,
                 } => {
-                    ui.heading("快速打开工程文件");
+                    ui.heading(Text::QuickOpenTitle.get());
                     let field = ui.add(
                         egui::TextEdit::singleline(query)
                             .desired_width(f32::INFINITY)
-                            .hint_text("输入文件名或相对路径"),
+                            .hint_text(Text::PathHint.get()),
                     );
                     if std::mem::take(focus) {
                         field.request_focus();
@@ -76,6 +80,7 @@ impl Navigator {
                         .inputs
                         .iter()
                         .flat_map(|i| i.paths())
+                        .chain(&self.extra)
                         .filter(|p| {
                             p.to_string_lossy()
                                 .replace('\\', "/")
@@ -103,7 +108,7 @@ impl Navigator {
                         });
                     }
                     if files.is_empty() {
-                        ui.weak("没有匹配的工程文件");
+                        ui.weak(Text::NoMatches.get());
                     }
                     egui::ScrollArea::vertical()
                         .max_height(260.)
@@ -121,39 +126,23 @@ impl Navigator {
                         });
                 }
                 Dialog::New(name) | Dialog::Import(_, name) => {
-                    ui.heading("添加工程文件");
-                    ui.label("相对路径");
-                    ui.add(egui::TextEdit::singleline(name).hint_text("sections/methods.tex"));
-                    ok = ui.button("添加").clicked();
-                }
-                Dialog::Asset(p, img) => {
-                    ui.heading(p.file_name().unwrap_or_default().to_string_lossy());
-                    ui.label(p.display().to_string());
-                    if let Some(im) = img {
-                        ui.add(
-                            egui::Image::new(&*im)
-                                .max_width(410.)
-                                .max_height(320.)
-                                .maintain_aspect_ratio(true),
-                        );
-                    }
-                    if ui.button("在文件夹中显示").clicked() {
-                        ok = true;
-                    }
+                    ui.heading(Text::AddProjectFile.get());
+                    ui.label(Text::RelativePath.get());
+                    ui.add(egui::TextEdit::singleline(name).hint_text(if e.is_typst() {
+                        "sections/methods.typ"
+                    } else {
+                        "sections/methods.tex"
+                    }));
+                    ok = ui.button(Text::Add.get()).clicked();
                 }
                 Dialog::Folder(name) => {
-                    ui.heading("新建工程文件夹");
-                    ui.label("相对路径");
+                    ui.heading(Text::NewProjectFolder.get());
+                    ui.label(Text::RelativePath.get());
                     ui.text_edit_singleline(name);
-                    ok = ui.button("创建").clicked();
-                }
-                Dialog::Master(p) => {
-                    ui.heading("更改编译主文件");
-                    ui.label(p.display().to_string());
-                    ok = ui.button("使用此文件重新排版").clicked();
+                    ok = ui.button(Text::Create.get()).clicked();
                 }
             }
-            if ui.button("关闭").clicked() {
+            if ui.button(Text::Close.get()).clicked() {
                 close = true;
             }
         });
@@ -163,20 +152,31 @@ impl Navigator {
         }
         if ok {
             match self.dialog.as_ref().unwrap() {
-                Dialog::Asset(p, _) => {
-                    project::reveal(&e.root.join(p))?;
-                    return Ok(());
+                Dialog::Replace(batch) => {
+                    let result = batch.apply(ctx, e);
+                    self.dialog = None;
+                    self.search.focus = true;
+                    return result;
                 }
                 Dialog::New(name) | Dialog::Import(_, name) => {
                     let rel = Path::new(name.trim());
                     let import = matches!(self.dialog, Some(Dialog::Import(..)));
+                    let mixed = e
+                        .inputs
+                        .as_ref()
+                        .is_some_and(|i| i.texts.keys().any(|p| project::is_typst(p)));
+                    let kind = project::files::Kind::in_project(
+                        rel,
+                        if mixed { Path::new("") } else { &e.main },
+                    );
                     ensure!(
-                        project::editable(rel) || import && project::asset(rel),
-                        "请选择支持的工程源文件或资源类型"
+                        kind == project::files::Kind::Source
+                            || import && (kind.is_input() || kind == project::files::Kind::Artwork),
+                        Text::FileType.get()
                     );
                     e.flush()?;
                     let target = destination(&e.root, name)?;
-                    ensure!(!target.exists(), "同名文件已存在");
+                    ensure!(!target.exists(), Text::AlreadyExists.get());
                     let mut temp = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
                     if let Some(Dialog::Import(src, _)) = &self.dialog {
                         io::copy(&mut fs::File::open(src)?, &mut temp)?;
@@ -187,15 +187,20 @@ impl Navigator {
                         d.blank = false;
                     }
                     let file = target.strip_prefix(&e.root)?;
-                    if project::editable(file) && fs::read_to_string(&target).is_ok() {
-                        e.flush()?;
+                    if kind == project::files::Kind::Source
+                        && project::files::read_source(&target).is_ok()
+                    {
                         e.block = None;
                         e.switch(file)?;
+                        e.compilation.external.local(file, &e.base);
+                        self.requested = Some(crate::app::groups::Tab::File(file.into()));
                         if *view == View::Proof {
                             *view = View::Split;
                         }
+                    } else {
+                        self.requested = Some(crate::app::groups::Tab::Resource(file.into()));
                     }
-                    e.refresh()?;
+                    e.project_changed();
                 }
                 Dialog::Folder(name) => {
                     let p = destination(&e.root, name)?;
@@ -204,24 +209,8 @@ impl Navigator {
                         d.project_name.get_or_insert_with(|| "manuscript".into());
                         d.blank = false;
                     }
-                    e.refresh()?;
+                    e.project_changed();
                     self.tab = Tab::Files;
-                }
-                Dialog::Master(file) => {
-                    e.flush()?;
-                    let entry = e.root.join(file);
-                    let mut next = Editor::open_in(&entry, Some(&e.root), ctx)?;
-                    ensure!(next.main == *file, "此文件指向另一个编译主文件");
-                    crate::project::draft::remember_main(&e.root, file)?;
-                    next.untitled = e.untitled.take();
-                    if let Some(d) = &mut next.untitled {
-                        d.entry = entry;
-                    }
-                    if e.reviewing {
-                        next.set_review(true)?;
-                    }
-                    *e = next;
-                    *self = Self::default();
                 }
                 _ => {}
             }

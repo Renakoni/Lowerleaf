@@ -1,5 +1,6 @@
 use super::Target;
 use crate::app::editing::active_widget_id;
+use crate::i18n::Text;
 use crate::{
     editor::Editor,
     tex::{
@@ -82,7 +83,7 @@ impl Target {
         {
             ensure!(
                 BlockContext::at(&self.source, cmd.start, body.clone(), e.file != e.main).plain(),
-                "请选择正文中的标题"
+                Text::SelectHeading.get()
             );
             let name = prefix.trim_end_matches('{');
             let caret = |p: usize| {
@@ -106,7 +107,7 @@ impl Target {
         } else if !prefix.is_empty() {
             let mut r = self
                 .paragraph(e, body.clone())
-                .context("请选择单个正文段落或已有标题；复杂结构可在源码中直接编辑")?;
+                .context(Text::SingleParagraph.get())?;
             if !self.source[r.clone()].trim().is_empty() {
                 let mut at = r.start;
                 let mut lines = self.source[r.clone()]
@@ -122,7 +123,7 @@ impl Target {
                                 ..start + code.trim_end().len()
                         })
                     });
-                let first = lines.next().context("注释不能转换为标题")?;
+                let first = lines.next().context(Text::CommentHeading.get())?;
                 r = first.start..lines.last().map_or(first.end, |line| line.end);
             }
             let caret = |p: usize| p.clamp(r.start, r.end) + prefix.len();
@@ -221,13 +222,13 @@ impl Target {
                 .take_while(|&c| word(c))
                 .map(char::len_utf8)
                 .sum::<usize>();
-            ensure!(left + right > 0, "请先选中需要设置格式的文字");
+            ensure!(left + right > 0, Text::SelectToFormat.get());
             self.range = self.range.start - left..self.range.end + right;
         }
         let (left, right) = f.delimiters();
         let structure = matches!(f, Center | Quote | Indent | Outdent);
         if structure {
-            ensure!(self.ordinary_paragraph(e), "请在普通正文段落中设置此格式");
+            ensure!(self.ordinary_paragraph(e), Text::FormatParagraph.get());
         }
         if structure && (self.range.is_empty() || matches!(f, Indent | Outdent)) {
             self.range.start = self.source[..self.range.start]

@@ -69,7 +69,7 @@ fn context(head: &str, tail: &str, digits: usize) -> Option<(usize, bool)> {
 }
 
 pub(crate) fn change(before: &str, after: &str) -> Option<Change> {
-    if before.len() != after.len() || before.len() > 1024 * 1024 {
+    if before.len() != after.len() {
         return None;
     }
     let (mut range, _) = mapping::changed_bytes(before, after);
@@ -85,11 +85,10 @@ pub(crate) fn change(before: &str, after: &str) -> Option<Change> {
     }
     let old = &before[range.clone()];
     let new = after.get(range.clone())?;
-    if range.len() > 12
-        || !old
-            .bytes()
-            .zip(new.bytes())
-            .all(|(a, b)| (a == b'.' && a == b) || (a.is_ascii_digit() && b.is_ascii_digit()))
+    if !old
+        .bytes()
+        .zip(new.bytes())
+        .all(|(a, b)| (a == b'.' && a == b) || (a.is_ascii_digit() && b.is_ascii_digit()))
     {
         return None;
     }
@@ -117,26 +116,57 @@ pub(crate) fn change(before: &str, after: &str) -> Option<Change> {
     })
 }
 
+#[test]
+fn long_numeric_edits_still_require_equal_width_candidates() {
+    let before = format!(
+        "{}\\begin{{document}}\nSolve $x=123456789012345$.\n",
+        "% notes\n".repeat(150_000)
+    );
+    let after = before.replace("345$", "901$");
+    assert!(change(&before, &after).is_some());
+    assert!(change(&before, &before.replace("345$", "9012$")).is_none());
+}
+
 impl Change {
     fn locate(&self, doc: &Edition, file: &Path, n: usize) -> Result<[f32; 4]> {
         ensure!(doc.contains_source_line(n, file, self.line));
         let path = doc.pdf.with_extension("synctex");
-        ensure!(path.metadata()?.len() <= 16 * 1024 * 1024);
-        let data = fs::read(path)?;
-        let text = String::from_utf8_lossy(&data);
-        let (header, content) = text.split_once("Content:").context("sync")?;
-        for expected in ["Unit:1", "Magnification:1000", "X Offset:0", "Y Offset:0"] {
-            ensure!(header.lines().any(|s| s == expected));
+        // Scan to the requested sheet without loading the entire SyncTeX file.
+        use std::io::{BufRead, BufReader};
+        let mut input = BufReader::new(fs::File::open(path)?);
+        let mut buf = Vec::new();
+        let mut required = vec!["Unit:1", "Magnification:1000", "X Offset:0", "Y Offset:0"];
+        let page = format!("{{{}", n + 1);
+        let mut content = false;
+        loop {
+            buf.clear();
+            ensure!(
+                input.read_until(b'\n', &mut buf)? > 0,
+                "missing SyncTeX sheet"
+            );
+            let row = buf.trim_ascii_end();
+            if !content {
+                required.retain(|key| key.as_bytes() != row);
+                content = row == b"Content:";
+            } else if row == page.as_bytes() {
+                break;
+            }
+        }
+        ensure!(required.is_empty());
+        let mut lines = String::new();
+        loop {
+            let offset = lines.len();
+            ensure!(input.read_line(&mut lines)? > 0, "incomplete SyncTeX sheet");
+            if lines[offset..].starts_with('}') {
+                break;
+            }
         }
         let mut ids = doc.sync.aliases.iter().filter(|(_, (_, p))| p == file);
         let (tag, _) = ids.next().context("source")?;
         ensure!(ids.next().is_none());
-        let page = format!("\n{{{}\n", n + 1);
-        let lines = content.split_once(&page).context("sheet")?.1;
         let target = format!("x{tag},{}:", self.line);
         let points = lines
             .lines()
-            .take_while(|s| !s.starts_with('}'))
             .filter_map(|s| {
                 let (x, y) = s.strip_prefix(&target)?.split_once(',')?;
                 Some((
@@ -144,9 +174,8 @@ impl Change {
                     y.parse::<u32>().ok()? as f32 / 65781.76,
                 ))
             })
-            .take(513)
             .collect::<Vec<_>>();
-        ensure!(!points.is_empty() && points.len() <= 512);
+        ensure!(!points.is_empty());
         let mut words = doc.pages[n].words.iter().filter_map(|w| {
             if w.text != self.old {
                 return None;
@@ -166,7 +195,6 @@ impl Change {
             let mark = format!("r{tag},");
             let fits = lines
                 .lines()
-                .take_while(|s| !s.starts_with('}'))
                 .filter_map(|s| {
                     let (_, coords) = s.strip_prefix(&mark)?.split_once(':')?;
                     let (at, dimensions) = coords.split_once(":0,")?;
@@ -278,7 +306,6 @@ fn positions(
                         if let Some((face, Some(size))) = current
                             && let Ok(font) = check_face(files, pdf, face, c, size, width)
                         {
-                            ensure!(found.len() < 3);
                             found.push(Position { at: index, font });
                         }
                     }
@@ -288,7 +315,7 @@ fn positions(
         }
     }
     ensure!(
-        places.next().is_none() && (1..=3).contains(&found.len()),
+        places.next().is_none() && !found.is_empty(),
         "ambiguous string"
     );
     Ok(found)
@@ -325,7 +352,7 @@ impl Change {
         n: usize,
         stop: &AtomicBool,
     ) -> Result<ColorImage> {
-        ensure!(doc.pages.len() <= 256 && doc.pdf.metadata()?.len() <= 16 * 1024 * 1024);
+        Edition::check_pdf_memory(&doc.pdf)?;
         let area = self.locate(doc, file, n)?;
         ensure!(!stop.load(Ordering::Relaxed));
         let job = lopdf::IncrementalDocument::load(&doc.pdf)?;

@@ -1,18 +1,18 @@
 // Exercise the source TextEdit and the proof together. No direct draft edits in the trace.
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario keys with a book"]
+#[ignore = "requires isolated TeX fixtures for keys with a book"]
 fn keys() -> Result<()> {
     exercise("keys")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario keys_crlf with a book"]
+#[ignore = "requires isolated TeX fixtures for keys_crlf with a book"]
 fn keys_crlf() -> Result<()> {
     exercise("keys_crlf")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario composition_crlf with chinese"]
+#[ignore = "requires isolated TeX fixtures for composition_crlf with chinese"]
 fn composition_crlf() -> Result<()> {
     exercise("composition_crlf")
 }
@@ -38,25 +38,15 @@ fn split(ctx: &Gui, e: &mut Editor, events: Vec<egui::Event>) -> Result<(f64, Fr
                     super::source::pane(
                         ui,
                         e,
+                        &e.file.clone(),
                         false,
                         None,
                         &Default::default(),
-                        &mut Review::default(),
+                        &mut Default::default(),
                     );
                 });
             source_ms += ms(start);
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ctx, |ui| {
-                    result = paper::page_view(
-                        ui,
-                        e,
-                        &mut Zoom::Width,
-                        &mut View::Split,
-                        None,
-                        &mut Review::default(),
-                    );
-                });
+            result = paint_proof(ctx, e);
         },
     );
     result?;
@@ -126,7 +116,7 @@ fn keypresses(e: &mut Editor, ctx: &Gui) -> Result<Value> {
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario app with a book"]
+#[ignore = "requires isolated TeX fixtures for app with a book"]
 fn app() -> Result<()> {
     exercise("app")
 }
@@ -137,6 +127,7 @@ fn app() -> Result<()> {
 fn foreground(a: &mut super::App, ctx: &Gui) -> Result<Value> {
     a.prefs.sidebar = true;
     let e = a.editor.as_mut().unwrap();
+    let page = e.page;
     let base = e.draft.clone();
     let at = base.find("Amber").context("keypress anchor")?;
     e.jump = Some(at..at + 1);
@@ -154,6 +145,7 @@ fn foreground(a: &mut super::App, ctx: &Gui) -> Result<Value> {
             |ctx| eframe::App::update(app, ctx, &mut frame),
         );
         let e = app.editor.as_ref().unwrap();
+        ensure!(e.page == page, "typing moved the proof to another page");
         ensure!(
             app.message.is_none() && !e.conflict && e.error.is_none(),
             "update: {:?} {:?}",
@@ -245,7 +237,7 @@ fn foreground(a: &mut super::App, ctx: &Gui) -> Result<Value> {
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario composition with chinese"]
+#[ignore = "requires isolated TeX fixtures for composition with chinese"]
 fn composition() -> Result<()> {
     exercise("composition")
 }

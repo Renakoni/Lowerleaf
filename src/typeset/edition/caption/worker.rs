@@ -17,75 +17,99 @@ pub(super) struct Pair {
 struct Request {
     source: String,
     rows: usize,
+    size: [f32; 2],
     stop: Arc<AtomicBool>,
     result: mpsc::Sender<Result<Pair>>,
 }
 
-#[derive(Clone)]
-pub(crate) struct Warm {
+#[derive(Clone, Default)]
+pub(crate) struct Warm(Arc<Mutex<Option<Printer>>>);
+
+struct Printer {
     style: Style,
-    tx: mpsc::Sender<Request>,
+    tx: mpsc::SyncSender<Request>,
+    worker: thread::JoinHandle<()>,
 }
 
 impl Warm {
-    pub(crate) fn prepare(slot: &mut Option<Self>, source: &str, driver: &str) {
-        let style = if source.len() <= 1024 * 1024 && source.contains(r"\caption{") {
-            Style::read(source, driver)
-        } else {
-            None
-        };
-        if style == slot.as_ref().map(|w| w.style) {
-            return;
+    pub(crate) fn focus(&self, doc: &Edition, main: &Path, page: usize) {
+        // Many papers have figures. Defer the general-purpose printer
+        // until a matching label is actually on the page being edited.
+        if doc.driver == "-pdf"
+            && doc.roman_fonts.1
+            && let Some(p) = doc.pages.get(page)
+            && p.words
+                .windows(2)
+                .any(|w| w[0].text == "Figure" && numbered(&w[1].text, false))
+        {
+            self.prepare(&doc.inputs, main, true);
         }
-        *slot = style.map(|style| {
-            let (tx, rx) = mpsc::channel();
-            thread::spawn(move || {
-                if let Err(_error) = Self::serve(style, rx) {
-                    #[cfg(test)]
-                    eprintln!("caption session stopped: {_error:#}");
-                }
-            });
-            Self { style, tx }
+    }
+
+    pub(crate) fn prepare(&self, inputs: &Inputs, main: &Path, focused: bool) {
+        if let Some(style) = Style::hint(&inputs.texts[main], inputs.driver(main))
+            && (style == Style::Article) == focused
+            && inputs.texts.iter().any(|(path, text)| {
+                crate::project::is_tex(path)
+                    && text.contains(r"\begin{figure")
+                    && text.contains(r"\caption{")
+            })
+        {
+            self.printer(style);
+        }
+    }
+
+    fn printer(&self, style: Style) -> mpsc::SyncSender<Request> {
+        let mut slot = self.0.lock().unwrap();
+        if let Some(printer) = &*slot
+            && printer.style == style
+            && !printer.worker.is_finished()
+        {
+            return printer.tx.clone();
+        }
+        // A printer is only an optimization. Never queue an edit behind
+        // font loading or a previous request while a native pass is ready.
+        let (tx, rx) = mpsc::sync_channel(0);
+        let worker = thread::spawn(move || {
+            if let Err(_error) = Self::serve(style, rx) {
+                #[cfg(test)]
+                eprintln!("caption session stopped: {_error:#}");
+            }
         });
+        *slot = Some(Printer {
+            style,
+            tx: tx.clone(),
+            worker,
+        });
+        tx
     }
 
     fn serve(style: Style, rx: mpsc::Receiver<Request>) -> Result<()> {
-        let mut session = Some(Session::open(style)?);
-        loop {
-            let request = match rx.recv_timeout(Duration::from_secs(90)) {
-                Ok(r) => r,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    session = None;
-                    rx.recv()?
-                }
-                Err(_) => return Ok(()),
-            };
+        let mut printer = Session::open(style)?;
+        while let Ok(request) = rx.recv_timeout(Duration::from_secs(90)) {
             if request.stop.load(Ordering::Relaxed) {
                 continue;
             }
-            if session.is_none() {
-                session = Some(Session::open(style)?);
-            }
-            let printer = session.as_mut().unwrap();
             let (lines, pages) = match printer.layout(request.source) {
                 Ok(pair) => pair,
                 Err(e) => {
                     // A timeout can leave unread pages. Never reuse this stream.
-                    session = None;
                     let _ = request.result.send(Err(e));
-                    continue;
+                    break;
                 }
             };
             if !request.stop.load(Ordering::Relaxed) {
-                let _ = request
-                    .result
-                    .send(printer.proof(&lines, pages, request.rows));
+                let _ =
+                    request
+                        .result
+                        .send(printer.proof(&lines, pages, request.rows, request.size));
             }
             // Each pair appends to one private output file.
             if printer.count >= 1024 {
-                session = None;
+                break;
             }
         }
+        Ok(())
     }
 
     pub(super) fn pair(
@@ -93,19 +117,20 @@ impl Warm {
         style: Style,
         source: String,
         rows: usize,
+        size: [f32; 2],
         stop: &Arc<AtomicBool>,
     ) -> Result<Pair> {
-        ensure!(self.style == style);
         let (result, rx) = mpsc::channel();
-        self.tx
-            .send(Request {
+        self.printer(style)
+            .try_send(Request {
                 source,
                 rows,
+                size,
                 stop: stop.clone(),
                 result,
             })
             .ok()
-            .context("caption worker")?;
+            .context("caption printer not ready")?;
         loop {
             ensure!(!stop.load(Ordering::Relaxed));
             match rx.recv_timeout(Duration::from_millis(25)) {
@@ -137,14 +162,15 @@ impl Drop for Session {
 
 fn header(style: Style) -> String {
     let letters = r"abcd efgh ijkl mnop qrs tuvw xyz ABC DEF GHI JKL MNO PQR STU VWX YZ 01234 56789 ffi ffl ff fi fl -- --- \& .-,;:!?()[]'/";
+    let sample = format!(r"{letters} \textbf{{{letters}}} \textit{{{letters}}}");
     let extra = match style {
+        Style::Article => format!(r" \par{}{sample}", style.prefix("0123456789.")),
         Style::Tufte => format!(r" $n$ \emph{{{letters}}}"),
         Style::Acm => r" \url{https://example.org/A1}".into(),
         _ => String::new(),
     };
-    let text = style.prefix("0123456789");
-    let letters = format!(r"{letters} \textbf{{{letters}}} \textit{{{letters}}}");
-    let line = format!("\\LLone{{4736286}}{{7056390}}{{21000000}}{{{text}{letters}{extra}}}\n");
+    let text = style.prefix("0123456789:");
+    let line = format!("\\LLone{{4736286}}{{7056390}}{{21000000}}{{{text}{sample}{extra}}}\n");
     let raw = if style == Style::Apa {
         r"\pdfvariable compresslevel=0\pdfvariable objcompresslevel=0"
     } else {
@@ -162,7 +188,7 @@ impl Session {
         let dir = tempdir()?;
         let header = header(style);
         let program = |file: &str| {
-            let mut cmd = command(if style == Style::Apa {
+            let mut cmd = crate::typeset::preview_command(if style == Style::Apa {
                 "lualatex"
             } else {
                 "pdflatex"
@@ -179,12 +205,11 @@ impl Session {
             dir.path().join("form.tex"),
             format!("{header}\\end{{document}}\n"),
         )?;
-        capture(
+        drain(
             program("form.tex"),
             Stdio::null(),
             &AtomicBool::new(false),
             15,
-            1024 * 1024,
         )?;
         let form = Document::load(dir.path().join("form.pdf"))?;
         let pages = form
@@ -262,9 +287,7 @@ impl Session {
 
     fn contents(&mut self) -> Result<[Vec<u8>; 2]> {
         let mut data = Vec::new();
-        (&mut self.stream)
-            .take(1024 * 1024)
-            .read_to_end(&mut data)?;
+        self.stream.read_to_end(&mut data)?;
         let mut pair = [Vec::new(), Vec::new()];
         let start = b"\nstream\n";
         let mut bytes = &data[..];
@@ -294,7 +317,13 @@ impl Session {
         Ok((lines, self.contents()?))
     }
 
-    fn proof(&self, lines: &[String], pair: [Vec<u8>; 2], rows: usize) -> Result<Pair> {
+    fn proof(
+        &self,
+        lines: &[String],
+        pair: [Vec<u8>; 2],
+        rows: usize,
+        [w, h]: [f32; 2],
+    ) -> Result<Pair> {
         ensure!(
             matches!(lines,[a,b] if a==b && a.starts_with("LLSIZE ") && a.ends_with(&format!(",{rows}"))),
             "caption size {lines:?}"
@@ -307,6 +336,12 @@ impl Session {
         for (id, bytes) in self.pages.into_iter().zip(pair) {
             validate(&form, id, &bytes)?;
             form.change_page_content(id, bytes)?;
+            // The printer measures from the upper left of a Letter sheet.
+            // Keep that origin while matching the manuscript's scale.
+            let media = [0., 792. - h, w, 792.].map(Object::Real);
+            form.get_object_mut(id)?
+                .as_dict_mut()?
+                .set("MediaBox", media.to_vec());
         }
         let mut data = Vec::new();
         form.save_to(&mut data)?;

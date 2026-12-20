@@ -1,6 +1,7 @@
 //! Which parts of the last PDF can be erased and repainted as black text on white?
-//! Read Poppler's SVG for the displayed page only. An unfamiliar paint operation
-//! leaves the authoritative page visible while TeX rebuilds it.
+//! The raster can include glyphs, rules and protected regions. Inspect
+//! remaining pages via Poppler's SVG.
+//! Unknown paint leaves the authoritative page visible while TeX rebuilds it.
 use crate::platform::command;
 use roxmltree::Node;
 use std::{
@@ -22,26 +23,33 @@ pub struct Paint {
     pub(super) lines: super::xdv::Lines,
 }
 
-// For a page with a caption, protect the whole embedded PDF, including
-// transparent regions. Keep the form's BBox, Matrix and every invocation.
+// For a page with a caption, protect the whole figure, even transparent
+// regions. Keep every invocation and its transform.
 // This private copy only feeds SVG inspection. It is never displayed.
 fn footprints(pdf: &Path, page: usize) -> Option<tempfile::NamedTempFile> {
-    use lopdf::{IncrementalDocument, Stream};
-    if pdf.metadata().ok()?.len() > 16 * 1024 * 1024 {
-        return None;
-    }
+    use lopdf::{IncrementalDocument, Stream, dictionary};
+    super::Edition::check_pdf_memory(pdf).ok()?;
     let mut copy = IncrementalDocument::load(pdf).ok()?;
     let doc = copy.get_prev_documents();
     let sheet = doc.get_dictionary(doc.page_iter().nth(page)?).ok()?;
     let res = doc.get_dict_in_dict(sheet, b"Resources").ok()?;
     let objects = doc.get_dict_in_dict(res, b"XObject").ok()?;
-    let mut forms = Vec::new();
+    let mut outlines = Vec::new();
     for (key, reference) in objects.iter() {
         let id = reference.as_reference().ok()?;
         let form = &doc.get_object(id).ok()?.as_stream().ok()?.dict;
-        if form.get(b"Subtype").ok()?.as_name().ok()? != b"Form"
-            || !(form.has(b"PTEX.PageNumber") || key.starts_with(b"Fm"))
-        {
+        let kind = form.get(b"Subtype").ok()?.as_name().ok()?;
+        if kind == b"Image" && form.has(b"SMask") {
+            // An image always paints a unit square. Avoid making Cairo
+            // decode and encode two large planes just to measure it.
+            let square = dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => 2, "Height" => 2,
+                "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8
+            };
+            outlines.push((id, Stream::new(square, vec![191; 4])));
+            continue;
+        }
+        if kind != b"Form" || !(form.has(b"PTEX.PageNumber") || key.starts_with(b"Fm")) {
             continue;
         }
         let [x, y, r, b] = form.get(b"BBox").ok()?.as_array().ok()?.as_slice() else {
@@ -61,12 +69,12 @@ fn footprints(pdf: &Path, page: usize) -> Option<tempfile::NamedTempFile> {
             dict.remove(k.as_bytes());
         }
         let fill = format!("0.75 g {x} {y} {} {} re f\n", r - x, b - y);
-        forms.push((id, Stream::new(dict, fill.into_bytes())));
+        outlines.push((id, Stream::new(dict, fill.into_bytes())));
     }
-    if forms.is_empty() {
+    if outlines.is_empty() {
         return None;
     }
-    for (id, stream) in forms {
+    for (id, stream) in outlines {
         copy.new_document.set_object(id, stream);
     }
     let mut tmp = tempfile::NamedTempFile::new().ok()?;
@@ -75,6 +83,17 @@ fn footprints(pdf: &Path, page: usize) -> Option<tempfile::NamedTempFile> {
 }
 
 impl Paint {
+    #[cfg(any(windows, test))]
+    pub(super) fn streamed(glyphs: Vec<[f32; 2]>, rules: Vec<Rect>, blocked: Vec<Rect>) -> Self {
+        Self {
+            image: None,
+            blocked: Some(blocked),
+            glyphs,
+            rules,
+            lines: Default::default(),
+        }
+    }
+
     // A replacement can have several occurrences on a page. Include every
     // image, vector and non-black mark identified in the proof. If SVG parsing
     // was incomplete we have no bound and must rasterize the full page.
@@ -103,7 +122,9 @@ impl Paint {
     }
 
     pub(super) fn right_of_text(&self, ink: Rect, right: f32) -> Option<f32> {
-        let band = [ink[0] - 2., ink[1] - 2., ink[2] + 2., ink[3] + 2.];
+        // Only the word box is erased. The renderer already expands
+        // strokes and bitmaps, and rules_in includes a point on each side.
+        let band = [ink[0] - 1., ink[1] - 1., ink[2] + 1., ink[3] + 1.];
         self.allows(band).then(|| {
             self.blocked
                 .iter()
@@ -120,6 +141,26 @@ impl Paint {
 
     pub fn allows_verified(&self, r: Rect, verified: &[Rect]) -> bool {
         self.clear(r) && self.rules_in(r).all(|b| verified.contains(&b))
+    }
+
+    // Copying an intact line preserves its link border and stroked glyphs.
+    // Marks crossing a cut, a column edge or the end of the old text cannot
+    // be assigned to that line. The renderer expands their bounds by 1 bp.
+    pub(super) fn movable(&self, r: Rect, cuts: &[usize], density: f32) -> bool {
+        self.blocked.as_ref().is_some_and(|blocked| {
+            blocked.iter().all(|b| {
+                b[0] >= r[2]
+                    || r[0] >= b[2]
+                    || b[1] >= r[3]
+                    || r[1] >= b[3]
+                    || (b[0] >= r[0]
+                        && b[2] <= r[2]
+                        && cuts.windows(2).any(|w| {
+                            (b[1] + 1.) * density >= w[0] as f32
+                                && (b[3] - 1.) * density <= w[1] as f32
+                        }))
+            })
+        })
     }
 
     fn clear(&self, r: Rect) -> bool {
@@ -140,7 +181,16 @@ impl Paint {
         self.glyphs.first().copied()
     }
 
-    pub(super) fn glyphs(&self, r: Rect) -> Option<Vec<[f32; 2]>> {
+    // The PDF uses rounded text matrices. Near a device pixel boundary
+    // the original glyph can land one pixel away from the SyncTeX baseline.
+    pub(super) fn baseline(&self, left: f32, right: f32, y: f32) -> f32 {
+        self.glyphs
+            .iter()
+            .find(|&&[x, v]| left <= x && x <= right && (v - y).abs() < 0.01)
+            .map_or(y, |p| p[1])
+    }
+
+    pub(crate) fn glyphs(&self, r: Rect) -> Option<Vec<[f32; 2]>> {
         self.clear(r).then(|| {
             self.glyphs
                 .iter()
@@ -201,16 +251,18 @@ impl Paint {
 }
 
 // Retain image bounds and transforms, never decode the embedded PNG or JPEG.
-// Bound the whole stream as well as the markup retained for the XML parser.
+// Image payloads are streamed past. Budget only the retained SVG and
+// leave room for its parsed tree, the rasterizer and the TeX process.
 fn geometry(pipe: impl Read) -> Option<String> {
-    const LIMIT: usize = 2 * 1024 * 1024;
-    let mut input = BufReader::new(pipe.take(96 * 1024 * 1024));
+    let budget = crate::platform::available_memory().map(|free| free / 32);
+    let limit = budget.unwrap_or(u64::MAX);
+    let mut input = BufReader::new(pipe);
     let mut xml = Vec::new();
     loop {
-        let left = LIMIT.checked_sub(xml.len())?;
+        let left = limit.checked_sub(xml.len() as u64)?;
         if input
             .by_ref()
-            .take(left as u64 + 1)
+            .take(left.saturating_add(1))
             .read_until(b',', &mut xml)
             .ok()?
             == 0
@@ -328,9 +380,12 @@ fn path_region(node: Node<'_, '_>) -> Option<Rect> {
 // A plain horizontal black stroke may be a fraction bar or a radical.
 // It remains protected until an independent shipout reproduces it.
 fn horizontal_rule(node: Node<'_, '_>) -> Option<Rect> {
-    if !attributes(node, &["style", "d", "transform"])
-        || !node.attribute("transform")?.starts_with("matrix(1,0,0,-1,")
-    {
+    // A fractional page size gives Cairo a uniform scale here, e.g. on A4.
+    let (sx, rest) = node
+        .attribute("transform")?
+        .strip_prefix("matrix(")?
+        .split_once(",0,0,-")?;
+    if !attributes(node, &["style", "d", "transform"]) || sx != rest.split_once(',')?.0 {
         return None;
     }
     let style = node
@@ -379,20 +434,29 @@ fn regions(
     for top in root.children().filter(Node::is_element) {
         if top.has_tag_name("defs") {
             for image in top.children().filter(|n| n.has_tag_name("image")) {
-                if attributes(image, &["id", "href", "width", "height"]) {
+                if attributes(image, &["id", "href", "width", "height", "x", "y"])
+                    && ["x", "y"]
+                        .iter()
+                        .all(|&key| image.attribute(key).unwrap_or("0") == "0")
+                {
                     let w: f32 = image.attribute("width")?.parse().ok()?;
                     let h: f32 = image.attribute("height")?.parse().ok()?;
+                    if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
+                        return None;
+                    }
                     images.insert(image.attribute("id")?, [0., 0., w, h]);
                 }
             }
-            for sym in top.descendants().filter(|n| n.has_tag_name("symbol")) {
+            for sym in top.descendants().filter(|n| {
+                (n.has_tag_name("symbol") || n.has_tag_name("g"))
+                    && n.attribute("id").is_some_and(|id| id.starts_with("glyph"))
+            }) {
                 let mut paths = sym.children().filter(Node::is_element);
                 let path = paths.next()?;
-                if sym.attribute("id")?.starts_with("glyph")
-                    && paths.next().is_none()
+                if paths.next().is_none()
                     && path.has_tag_name("path")
                     && attributes(path, &["style", "d"])
-                    && path.attribute("style") == Some("stroke:none;")
+                    && matches!(path.attribute("style"), None | Some("stroke:none;"))
                     && attributes(sym, &["overflow", "id"])
                 {
                     shapes.insert(sym.attribute("id")?, path.attribute("d")?);
@@ -400,10 +464,14 @@ fn regions(
             }
             continue;
         }
-        if !top.has_tag_name("g") || !attributes(top, &["id"]) {
-            return None;
-        }
-        for group in top.children().filter(Node::is_element) {
+        // Cairo 1.18 draws directly under the SVG root. Older releases
+        // wrap the same drawing commands in a surface group.
+        let surface = top.has_tag_name("g") && attributes(top, &["id"]);
+        let commands = top
+            .children()
+            .take_while(|_| surface)
+            .chain((!surface).then_some(top));
+        for group in commands.filter(Node::is_element) {
             if group.has_tag_name("use") && attributes(group, &["href", "transform"]) {
                 let id = group
                     .attribute(("http://www.w3.org/1999/xlink", "href"))?
@@ -435,10 +503,16 @@ fn regions(
                 }
                 continue;
             }
-            if !group.has_tag_name("g") || !attributes(group, &["style"]) {
+            if !group.has_tag_name("g") || !attributes(group, &["style", "fill", "fill-opacity"]) {
                 return None;
             }
-            let black = group.attribute("style") == Some("fill:rgb(0%,0%,0%);fill-opacity:1;");
+            let black = match group.attribute("style") {
+                Some(style) => style == "fill:rgb(0%,0%,0%);fill-opacity:1;",
+                None => {
+                    group.attribute("fill") == Some("rgb(0%, 0%, 0%)")
+                        && group.attribute("fill-opacity") == Some("1")
+                }
+            };
             for glyph in group.children().filter(Node::is_element) {
                 if !glyph.has_tag_name("use") || !attributes(glyph, &["href", "x", "y"]) {
                     return None;
@@ -475,6 +549,77 @@ fn regions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protect_every_placement_of_a_transparent_image() -> anyhow::Result<()> {
+        use lopdf::{Document, Stream, dictionary};
+        let mut doc = Document::with_version("1.5");
+        let pages = doc.new_object_id();
+        let mut image = dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 2, "Height" => 2,
+            "BitsPerComponent" => 8, "ColorSpace" => "DeviceGray"
+        };
+        let mask = doc.add_object(Stream::new(image.clone(), vec![0, 128, 0, 255]));
+        image.set("SMask", mask);
+        let plot = doc.add_object(Stream::new(image, vec![32; 4]));
+        let content = b"q 30 0 0 20 10 60 cm /Plot Do Q\nq 0 20 -30 0 90 10 cm /Plot Do Q\n";
+        let commands = doc.add_object(Stream::new(dictionary! {}, content.to_vec()));
+        let sheet = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => commands,
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Plot" => plot } }
+        });
+        doc.objects.insert(
+            pages,
+            dictionary! {
+                "Type" => "Pages", "Count" => 1, "Kids" => vec![sheet.into()]
+            }
+            .into(),
+        );
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("plot.pdf");
+        doc.save(&file)?;
+        let original = std::fs::read(&file)?;
+        assert!(footprints(&file, 0).is_some());
+        let paint = Paint::read(&file, 0, [100., 100.], true);
+        assert!(paint.allows([45., 45., 55., 55.]));
+        for (x, y) in [(10., 20.), (60., 70.)] {
+            for dx in [1., 28.] {
+                for dy in [1., 18.] {
+                    assert!(!paint.allows([x + dx, y + dy, x + dx + 1., y + dy + 1.]));
+                }
+            }
+        }
+        assert_eq!(std::fs::read(file)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn cairo_groups_glyphs_and_reuses_images_at_the_svg_root() {
+        let svg = r##"<svg xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100">
+            <defs><g><g id="glyph-0-1"><path d="M 0 0 L 1 1"/></g></g>
+            <image id="source-5" x="0" y="0" width="2" height="2"/></defs>
+            <g fill="rgb(0%, 0%, 0%)" fill-opacity="1"><use xlink:href="#glyph-0-1" x="8" y="9"/></g>
+            <use xlink:href="#source-5" transform="matrix(15, 0, 0, 10, 10, 20)"/>
+            <use xlink:href="#source-5" transform="matrix(0, -10, 15, 0, 60, 90)"/></svg>"##;
+        let mut glyphs = Vec::new();
+        assert_eq!(
+            regions(svg, [100., 100.], &mut glyphs, &mut Vec::new()).unwrap(),
+            [[9., 19., 41., 41.], [59., 69., 91., 91.]]
+        );
+        assert_eq!(glyphs, [[8., 9.]]);
+        assert!(
+            regions(
+                &svg.replace("x=\"0\"", "x=\"4\""),
+                [100., 100.],
+                &mut glyphs,
+                &mut Vec::new()
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn ignores_image_bytes_but_protects_the_transformed_image() {

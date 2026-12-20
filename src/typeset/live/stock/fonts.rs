@@ -31,33 +31,6 @@ fn outline(name: &str) -> Option<(String, Option<&'static str>)> {
         "ecrm" | "ecbx" | "ecti" | "eccc" => {
             return Some((format!("sf{}.pfb", &name[2..]), Some("cm-super-t1.enc")));
         }
-        "lmroman7-regular.otf"
-        | "lmroman8-regular.otf"
-        | "lmroman9-regular.otf"
-        | "lmroman10-regular.otf"
-        | "lmroman12-regular.otf"
-        | "lmromancaps10-regular.otf"
-        | "lmroman10-bold.otf"
-        | "lmroman12-bold.otf"
-        | "lmroman10-italic.otf"
-        | "lmroman12-italic.otf"
-        | "texgyrepagella-regular.otf"
-        | "texgyrepagella-bold.otf"
-        | "texgyrepagella-italic.otf"
-        | "texgyrepagella-math.otf"
-        | "latinmodern-math.otf"
-        | "texgyretermes-regular.otf"
-        | "texgyretermes-bold.otf"
-        | "texgyretermes-italic.otf"
-        | "times.ttf"
-        | "timesbd.ttf"
-        | "timesi.ttf"
-        | "FandolSong-Regular.otf"
-        | "simsun.ttc"
-        | "FandolKai-Regular.otf"
-        | "FandolSong-Bold.otf"
-        | "simkai.ttf"
-        | "simhei.ttf" => return Some((name.into(), None)),
         _ => return None,
     };
     Some((format!("{file}.pfb"), map))
@@ -73,6 +46,16 @@ impl Fonts {
         lookup: impl FnOnce(BTreeSet<&str>) -> Option<Vec<u8>>,
     ) -> Option<Self> {
         let mut fonts = Self::default();
+        fonts.extend(header, lookup)?;
+        Some(fonts)
+    }
+
+    pub fn extend(
+        &mut self,
+        header: &[String],
+        lookup: impl FnOnce(BTreeSet<&str>) -> Option<Vec<u8>>,
+    ) -> Option<()> {
+        let fonts = self;
         let mut current = None;
         for line in header {
             if let Some(info) = line.strip_prefix("LLTFM ") {
@@ -93,17 +76,19 @@ impl Fonts {
                 let (id, width) = row.split_once(',')?;
                 *current.as_deref_mut()?.get_mut(id.parse::<usize>().ok()?)? =
                     width.parse().ok()?;
-            } else if let Some(info) = line.strip_prefix("LLFONT ")
-                && let Some((id, name)) = info.split_once(' ')
-                && outline(name).is_some()
-            {
-                fonts.names.insert(id.parse().ok()?, name.into());
             }
+        }
+        for info in header
+            .iter()
+            .filter_map(|line| line.strip_prefix("LLFONT "))
+        {
+            fonts.lua(info);
         }
         let fonts_used: BTreeMap<_, _> = fonts
             .names
             .values()
             .chain(fonts.widths.keys())
+            .filter(|n| !fonts.faces.contains_key(*n))
             .filter_map(|n| Some((n, outline(n)?)))
             .collect();
         let song = header.iter().any(|s| s == "LLSONG");
@@ -119,7 +104,7 @@ impl Fonts {
             .chain(song.then_some("simsun.ttc"))
             .collect::<BTreeSet<_>>();
         if files.is_empty() {
-            return Some(fonts);
+            return Some(());
         }
         let out = lookup(files)?;
         let mut paths = HashMap::new();
@@ -154,34 +139,49 @@ impl Fonts {
         }
         for (name, (file, encoding)) in fonts_used {
             let bytes = fs::read(paths.get(file.as_str())?).ok()?;
-            let face = if file.ends_with(".pfb") {
-                let mut font = super::super::type1::read(&bytes)?;
-                if let Some(enc) = encoding {
-                    let text = fs::read_to_string(paths.get(enc)?).ok()?;
-                    let slots: Vec<_> = text
-                        .lines()
-                        .flat_map(|line| {
-                            line.split('%')
-                                .next()
-                                .unwrap_or_default()
-                                .split_whitespace()
-                        })
-                        .filter_map(|word| word.strip_prefix('/'))
-                        .skip(1)
-                        .map(str::to_owned)
-                        .collect();
-                    if slots.len() != 256 {
-                        return None;
-                    }
-                    font.encoding = slots;
+            let mut font = super::super::type1::read(&bytes)?;
+            if let Some(enc) = encoding {
+                let text = fs::read_to_string(paths.get(enc)?).ok()?;
+                let slots: Vec<_> = text
+                    .lines()
+                    .flat_map(|line| {
+                        line.split('%')
+                            .next()
+                            .unwrap_or_default()
+                            .split_whitespace()
+                    })
+                    .filter_map(|word| word.strip_prefix('/'))
+                    .skip(1)
+                    .map(str::to_owned)
+                    .collect();
+                if slots.len() != 256 {
+                    return None;
                 }
-                Face::Type1(Arc::new(font))
-            } else {
-                Face::open(bytes, 0)?
-            };
-            fonts.faces.insert(name.clone(), face);
+                font.encoding = slots;
+            }
+            fonts
+                .faces
+                .insert(name.clone(), Face::Type1(Arc::new(font)));
         }
-        Some(fonts)
+        Some(())
+    }
+
+    // LuaTeX supplies the resolved file and the one-based collection
+    // index, including fonts selected outside TeX Live's search path.
+    pub fn lua(&mut self, info: &str) -> Option<()> {
+        let (id, source) = info.split_once(' ')?;
+        if !self.faces.contains_key(source) {
+            let (face, file) = source.split_once(' ')?;
+            let index = face.parse::<u32>().ok()?.saturating_sub(1);
+            let file = Path::new(file);
+            if !file.is_absolute() {
+                return None;
+            }
+            let font = Face::open(fs::read(file).ok()?, index)?;
+            self.faces.insert(source.into(), font);
+        }
+        self.names.insert(id.parse().ok()?, source.into());
+        Some(())
     }
 
     // CJKutf8 uses the low byte as a Type 1 slot. CTEX's Unicode map

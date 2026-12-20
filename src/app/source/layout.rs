@@ -1,33 +1,57 @@
 //! Reuse complete, syntax-coloured hard lines without splitting TextEdit's buffer.
-use super::syntax;
+use super::{syntax, typst};
 use eframe::egui::{
     self, FontId, Galley, Ui,
     epaint::{TextureAtlas, mutex::Mutex},
 };
-use std::sync::{Arc, Weak};
+use std::{
+    ops::Range,
+    sync::{Arc, Weak},
+};
+use typst_syntax::Source;
 
 struct Page {
     atlas: Weak<Mutex<TextureAtlas>>,
     font: FontId,
     parts: Vec<Arc<Galley>>,
     all: Arc<Galley>,
+    source: Option<Source>,
 }
 
-// Only the active pane survives to the next frame. A new atlas invalidates all UVs,
+// Cache both visible panes independently. A new atlas invalidates all UVs,
 // even if the zoom level and the text haven't changed.
-type Last = egui::cache::FramePublisher<(), Arc<Page>>;
+type Last = egui::cache::FramePublisher<egui::Id, Arc<Page>>;
 
 pub(super) fn layout(ui: &Ui, text: &str, width: f32) -> Arc<Galley> {
+    cached(ui, text, width, false)
+}
+
+pub(super) fn cached(ui: &Ui, text: &str, width: f32, is_typst: bool) -> Arc<Galley> {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let atlas = ui.fonts(|f| Arc::downgrade(&f.texture_atlas()));
     let width = width.round();
+    let key = ui.id().with(is_typst);
     let old = ui
-        .memory_mut(|m| m.caches.cache::<Last>().get(&()).cloned())
+        .memory_mut(|m| m.caches.cache::<Last>().get(&key).cloned())
         .filter(|p| p.font == font && p.all.job.wrap.max_width == width && p.atlas.ptr_eq(&atlas));
     let page = match old {
         Some(p) if p.all.text() == text => p,
         old => {
-            let parts = update(ui, text, width, old.as_ref().map_or(&[], |p| &p.parts[..]));
+            let mut source = old.as_ref().and_then(|p| p.source.clone());
+            let changed = if let Some(source) = &mut source {
+                Some(source.replace(text))
+            } else {
+                source = is_typst.then(|| Source::detached(text));
+                None
+            };
+            let parts = update(
+                ui,
+                text,
+                width,
+                old.as_ref().map_or(&[], |p| &p.parts[..]),
+                source.as_ref(),
+                changed,
+            );
             let all = if parts.len() == 1 {
                 parts[0].clone()
             } else {
@@ -57,24 +81,39 @@ pub(super) fn layout(ui: &Ui, text: &str, width: f32) -> Arc<Galley> {
                 font,
                 parts,
                 all,
+                source,
             })
         }
     };
     let result = page.all.clone();
-    ui.memory_mut(|m| m.caches.cache::<Last>().set((), page));
+    ui.memory_mut(|m| m.caches.cache::<Last>().set(key, page));
     result
 }
 
-fn update(ui: &Ui, mut text: &str, width: f32, old: &[Arc<Galley>]) -> Vec<Arc<Galley>> {
+fn update(
+    ui: &Ui,
+    mut text: &str,
+    width: f32,
+    old: &[Arc<Galley>],
+    source: Option<&Source>,
+    changed: Option<Range<usize>>,
+) -> Vec<Arc<Galley>> {
     // A seam stands for exactly one newline, restored by Galley::concat. Reuse
     // only whole matches, so joins, splits and newline edits re-lex both sides.
     let mut head = 0;
     let mut tail = old.len();
+    let mut start = 0;
+    // Typst can reinterpret unchanged lines inside a comment, formula or
+    // string. Reuse only pieces outside the parser's invalidated span.
     while head + 1 < tail
+        && changed
+            .as_ref()
+            .is_none_or(|r| start + old[head].text().len() < r.start)
         && let Some(rest) = text
             .strip_prefix(old[head].text())
             .and_then(|r| r.strip_prefix('\n'))
     {
+        start += text.len() - rest.len();
         head += 1;
         text = rest;
     }
@@ -82,11 +121,13 @@ fn update(ui: &Ui, mut text: &str, width: f32, old: &[Arc<Galley>]) -> Vec<Arc<G
         && let Some(rest) = text
             .strip_suffix(old[tail - 1].text())
             .and_then(|r| r.strip_suffix('\n'))
+        && changed.as_ref().is_none_or(|r| start + rest.len() >= r.end)
     {
         tail -= 1;
         text = rest;
     }
     let mut parts = old[..head].to_vec();
+    let colours = source.map(|s| typst::colours(s, start..start + text.len()));
     loop {
         // Cap the number of joins without ever breaking a physical source line.
         let cut = text
@@ -95,9 +136,14 @@ fn update(ui: &Ui, mut text: &str, width: f32, old: &[Arc<Galley>]) -> Vec<Arc<G
             .and_then(|s| s.iter().position(|&b| b == b'\n'))
             .map(|p| p + 4096);
         let piece = &text[..cut.unwrap_or(text.len())];
-        let job = syntax(ui, piece, width);
+        let job = if let Some(colours) = &colours {
+            typst::syntax(ui, piece, width, start, colours)
+        } else {
+            syntax(ui, piece, width)
+        };
         parts.push(ui.fonts(|f| f.layout_job(job)));
         let Some(end) = cut else { break };
+        start += end + 1;
         text = &text[end + 1..];
     }
     parts.extend_from_slice(&old[tail..]);
@@ -108,6 +154,38 @@ fn update(ui: &Ui, mut text: &str, width: f32, old: &[Arc<Galley>]) -> Vec<Arc<G
 mod tests {
     use super::*;
     use eframe::egui;
+
+    #[test]
+    fn typst_reuses_only_lines_outside_the_reparsed_range() {
+        let ctx = egui::Context::default();
+        let a = "文稿 heading *strong* and $a^2$.\n".repeat(165);
+        let b = "#let value = 2\n= Section\n#value\n\n".repeat(320);
+        let plain = format!("{a}{b}");
+        for text in [
+            plain.clone(),
+            format!("{a}/*\n{b}"),
+            format!("{a}/*\n{b}*/\n= Tail"),
+            format!("{a}#let body = [\n{b}]\n"),
+            plain,
+            String::new(),
+        ] {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let actual = typst::layout(ui, &text, 345.);
+                    let source = Source::detached(&text);
+                    let runs = typst::colours(&source, 0..text.len());
+                    let job = typst::syntax(ui, &text, 345., 0, &runs);
+                    let expected = ui.fonts(|f| f.layout_job(job));
+                    assert_eq!(actual.text(), text);
+                    assert_eq!(actual.rows.len(), expected.rows.len());
+                    for (i, (a, b)) in actual.rows.iter().zip(&expected.rows).enumerate() {
+                        assert_eq!(a.pos, b.pos);
+                        assert!(a.row == b.row, "Typst row {i}");
+                    }
+                });
+            });
+        }
+    }
 
     #[test]
     fn reuse_matches_complete_layout() {

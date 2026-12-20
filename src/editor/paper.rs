@@ -1,10 +1,10 @@
 use super::Editor;
+use crate::i18n::{self, Text};
 use crate::typeset::{Edition, Hit, mapping};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ops::Range,
     path::{Path, PathBuf},
-    time::Instant,
 };
 
 pub struct Inline {
@@ -44,14 +44,20 @@ impl Inline {
             if !self.text.starts_with(&mapping::printed(&w.text)) {
                 return None;
             }
-            let r = mapping::locate(source, line, page_data, i)?;
+            let r = doc.locate_word(file, line, page, i)?;
             (r.start == bytes.start).then_some((i, r))
         })?;
         let hit = doc.hit(page, i).ok()?;
         if hit.file != file || hit.range.as_ref() != Some(&first) {
             return None;
         }
-        let (words, span, _) = mapping::editable_run(source, line, page_data, i, first);
+        let (words, span, _) = mapping::editable_run(
+            source,
+            |j| doc.locate_word(file, line, page, j),
+            page_data,
+            i,
+            first,
+        );
         let rendered = if words.len() == 1 {
             mapping::printed(&page_data.words[i].text)
         } else {
@@ -59,6 +65,41 @@ impl Inline {
         };
         (bytes == span && self.text == rendered).then_some(words)
     }
+    // Validate the live run and its unchanged surroundings without building
+    // another copy of the entire manuscript for a caret lookup.
+    pub fn source_range(&self, draft: &str, chars: Range<usize>) -> Result<Range<usize>> {
+        ensure!(!self.composing, Text::FinishIme.get());
+        let start = self.range.start;
+        let tail = &self.expected[self.range.end..];
+        let escaped = mapping::escape_text(&self.text);
+        let raw = if self.text == self.printed {
+            &self.expected[self.range.clone()]
+        } else {
+            &escaped
+        };
+        ensure!(
+            draft.len() == start + raw.len() + tail.len()
+                && draft.starts_with(&self.expected[..start])
+                && draft.get(start..start + raw.len()) == Some(raw)
+                && draft.ends_with(tail),
+            Text::SelectionUpdating.get()
+        );
+        let offset = |i| crate::tex::byte_index(&self.text, i);
+        if raw == self.text {
+            return Ok(start + offset(chars.start)..start + offset(chars.end));
+        }
+        if raw == escaped {
+            let prefix = |i| mapping::escape_text(&self.text[..offset(i)]).len();
+            return Ok(start + prefix(chars.start)..start + prefix(chars.end));
+        }
+        let (text, map) = crate::tex::prose_projection(raw);
+        ensure!(
+            text == self.text && chars.end < map.len(),
+            Text::AmbiguousSource.get()
+        );
+        Ok(start + map[chars.start]..start + map[chars.end])
+    }
+
     pub fn draft_source(&self) -> String {
         let mut text = self.expected.clone();
         if self.text != self.printed {
@@ -193,17 +234,34 @@ pub(super) struct NextCaret {
 }
 
 impl Editor {
+    // A finished first pass can locate text even while references are
+    // unresolved. Export still requires a converged edition.
+    pub(crate) fn paper_matches_source(&self) -> bool {
+        !self.pending
+            || self.edition.as_ref().is_some_and(|doc| {
+                doc.provisional
+                    && self.error.is_none()
+                    && !self.reviewing
+                    && !self.dirty()
+                    && self
+                        .inputs
+                        .as_ref()
+                        .is_some_and(|p| std::sync::Arc::ptr_eq(p, &doc.inputs))
+                    && doc.inputs.texts.get(&self.file) == Some(&self.base)
+            })
+    }
+
     pub fn select(&mut self, index: usize, fraction: f32) -> Result<bool> {
         self.next_caret = None;
         self.save()?;
-        let doc = self.edition.clone().context("尚无排版结果")?;
+        let doc = self.edition.clone().context(Text::NoProof.get())?;
         ensure!(
-            self.raster_ready && !self.pending && self.error.is_none(),
-            "正在等待与磁盘一致的排版"
+            self.raster_ready && self.paper_matches_source() && self.error.is_none(),
+            Text::WaitForDisk.get()
         );
         ensure!(
             self.current_inputs()? == *doc.inputs,
-            "工程已在外部更新，请等待新版排版"
+            Text::ChangedOutside.get()
         );
         let Hit {
             file, line, range, ..
@@ -211,17 +269,26 @@ impl Editor {
         self.switch(&file)?;
         ensure!(
             doc.inputs.texts[&file] == self.base && self.current_text(&file)? == self.base,
-            "源文件已变更，待页面更新后重新选择"
+            Text::SourceChanged.get()
         );
-        self.jump = range
-            .clone()
-            .or_else(|| mapping::line_range(&self.base, line).map(|r| r.start..r.start));
-        self.status = format!("{} · 第 {line} 行", file.display());
+        self.jump = None;
+        self.status = i18n::line_number(file.display(), line);
         if let Some(range) = range {
             let page = &doc.pages[self.page];
-            let (words, range, offset) =
-                mapping::editable_run(&self.base, line, page, index, range);
-            let word = mapping::printed(&page.words[index].text);
+            let (words, range, offset) = mapping::editable_run(
+                &self.base,
+                |j| doc.locate_word(&file, line, self.page, j),
+                page,
+                index,
+                range,
+            );
+            let mut word = mapping::printed(&page.words[index].text);
+            // TeX can append a discretionary hyphen to a literal word fragment.
+            // Keep it on the raster only, never in the replacement text.
+            if words.len() == 1 && word.strip_suffix(['-', '‐']) == Some(&self.base[range.clone()])
+            {
+                word.pop();
+            }
             let printed = if words.len() == 1 {
                 word.clone()
             } else {
@@ -229,6 +296,9 @@ impl Editor {
             };
             // The inline field can extend to the next word. Keep decorated text
             // editable above the page without erasing its colour, rules or pictures.
+            // A newly displayed raster can precede its background paint inspection.
+            // Never mistake missing geometry for a protected drawing.
+            doc.inspect_paint(self.page);
             let docked = page.input_right(words.clone()).is_none();
             self.inline = Some(Inline {
                 docked,
@@ -243,8 +313,7 @@ impl Editor {
             });
             Ok(true)
         } else {
-            self.status
-                .push_str(" · 已定位源码行，请点击源码选择具体插入位置");
+            self.status.push_str(Text::LocatedLine.get());
             Ok(false)
         }
     }
@@ -252,15 +321,15 @@ impl Editor {
         if self.inline.is_none() {
             return self.select(index, fraction);
         }
-        let doc = self.edition.clone().context("等待页面更新")?;
+        let doc = self.edition.clone().context(Text::WaitForUpdate.get())?;
         self.apply()?;
-        if !self.pending && self.raster_ready {
+        if self.paper_matches_source() && self.raster_ready {
             return self.select(index, fraction);
         }
         let hit = doc.hit(self.page, index)?;
         let Some(bytes) = hit.range else {
             self.switch(&hit.file)?;
-            self.jump = mapping::line_range(&self.draft, hit.line);
+            self.jump = None;
             return Ok(false);
         };
         let before = &doc.inputs.texts[&hit.file];
@@ -283,11 +352,11 @@ impl Editor {
             printed: doc.pages[self.page].words[index].text.clone(),
             fraction,
         });
-        self.status = "正在定位下一处光标".into();
+        self.status = Text::LocatingCaret.get().into();
         Ok(true)
     }
     pub(super) fn resume_caret(&mut self, next: NextCaret) -> Result<()> {
-        let doc = self.edition.as_ref().context("等待页面更新")?;
+        let doc = self.edition.as_ref().context(Text::WaitForUpdate.get())?;
         if doc.inputs.texts.get(&next.file) != Some(&next.source) {
             return Ok(());
         }
@@ -303,7 +372,7 @@ impl Editor {
             .enumerate()
             .filter(|(_, w)| w.text == next.printed)
         {
-            if mapping::locate(&next.source, line, page, i) == Some(next.bytes.clone()) {
+            if doc.locate_word(&next.file, line, self.page, i) == Some(next.bytes.clone()) {
                 let hit = doc.hit(self.page, i)?;
                 if hit.file == next.file && hit.range == Some(next.bytes.clone()) {
                     self.select(i, next.fraction)?;
@@ -317,52 +386,52 @@ impl Editor {
         let Some(edit) = &self.inline else { return };
         self.worker.editing();
         self.draft = edit.draft_source();
-        self.changed = (!edit.composing).then(Instant::now);
+        self.changed = (!edit.composing).then(|| self.start_save_timer());
         self.pending |= self.dirty();
-        self.status = "正在编辑页面正文".into();
+        self.status = Text::EditingPage.get().into();
     }
     pub fn cancel_inline(&mut self) -> Result<()> {
-        ensure!(
-            !self.conflict && self.current_text(&self.file)? == self.base,
-            "磁盘内容已改变，已保留页面输入"
-        );
-        if let Some(edit) = &mut self.inline {
-            edit.text.clone_from(&edit.printed);
-            self.inline_changed();
-            self.apply()?;
-        }
-        Ok(())
+        self.finish_inline(true)
     }
     pub fn apply(&mut self) -> Result<()> {
-        let Some(edit) = self.inline.as_ref() else {
+        self.finish_inline(false)
+    }
+    fn finish_inline(&mut self, cancel: bool) -> Result<()> {
+        if self.inline.is_none() {
             return Ok(());
-        };
-        if self.conflict || self.current_text(&self.file)? != self.base {
+        }
+        // Writes already compare the expected text at commit time. A cancel
+        // must check before replacing the user's input, even after autosave.
+        if self.conflict || (cancel || !self.dirty()) && self.current_text(&self.file)? != self.base
+        {
             self.conflict = true;
-            bail!("源码已改变。页面输入已保留，可复制后载入磁盘版本。");
+            bail!(Text::PageConflict.get());
+        }
+        let edit = self.inline.as_mut().unwrap();
+        if cancel {
+            edit.text.clone_from(&edit.printed);
         }
         self.draft = edit.draft_source();
         let echo = (edit.text != edit.proof_text).then(|| (edit.words.clone(), edit.text.clone()));
+        self.pending |= self.dirty();
         self.save()?;
         self.echo = echo;
         // A quick undo can restore the displayed version before a disk poll observes the edit.
-        if self
-            .edition
+        if self.edition.as_ref().is_some_and(|doc| {
+            !doc.provisional && doc.inputs.texts.get(&self.file) == Some(&self.base)
+        }) && self
+            .inputs
             .as_ref()
-            .is_some_and(|doc| doc.inputs.texts.get(&self.file) == Some(&self.base))
-            && self
-                .inputs
-                .as_ref()
-                .is_some_and(|i| i.texts.get(&self.file) == Some(&self.base))
+            .is_some_and(|i| i.texts.get(&self.file) == Some(&self.base))
         {
             self.pending = false;
         }
         self.inline = None;
         self.send_live(&self.file.clone(), &self.draft.clone());
         self.status = if self.reviewing {
-            "页面修改已保存为建议"
+            Text::SavedSuggestion.get()
         } else {
-            "页面修改已写回源文件"
+            Text::SavedToSource.get()
         }
         .into();
         Ok(())

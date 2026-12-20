@@ -6,11 +6,13 @@ use super::*;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-pub(super) struct Subset {
+pub(super) struct Packed {
     // An object stream can never double as page data; the metrics, descriptor
     // and font file must have a single owner in both editions.
     pub(super) containers: Vec<ObjectId>,
     pub(super) private: Vec<ObjectId>,
+    // Differences that still require a page dependency check.
+    pub(super) extra: Vec<ObjectId>,
 }
 struct Font {
     common: Vec<u8>,
@@ -18,11 +20,11 @@ struct Font {
     slots: Vec<Option<Vec<u8>>>,
 }
 
-fn decode(stream: &lopdf::Stream, limit: usize) -> Result<Vec<u8>> {
+fn decode(stream: &lopdf::Stream) -> Result<std::borrow::Cow<'_, [u8]>> {
     use std::io::Read;
     if !stream.dict.has(b"Filter") {
-        ensure!(!stream.dict.has(b"DecodeParms") && stream.content.len() <= limit);
-        return Ok(stream.content.clone());
+        ensure!(!stream.dict.has(b"DecodeParms"));
+        return Ok(stream.content.as_slice().into());
     }
     ensure!(
         stream.dict.get(b"Filter")?.as_name()? == b"FlateDecode"
@@ -30,12 +32,9 @@ fn decode(stream: &lopdf::Stream, limit: usize) -> Result<Vec<u8>> {
     );
     let mut decoder = flate2::read::ZlibDecoder::new(stream.content.as_slice());
     let mut data = Vec::new();
-    decoder
-        .by_ref()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut data)?;
-    ensure!(data.len() <= limit && decoder.total_in() == stream.content.len() as u64);
-    Ok(data)
+    decoder.read_to_end(&mut data)?;
+    ensure!(decoder.total_in() == stream.content.len() as u64);
+    Ok(data.into())
 }
 type Table = BTreeMap<ObjectId, Vec<u8>>;
 
@@ -43,7 +42,7 @@ fn unpack(doc: &Document, id: ObjectId) -> Result<Table> {
     let stream = doc.get_object(id)?.as_stream()?;
     ensure!(stream.dict.has_type(b"ObjStm") && !stream.dict.has(b"Extends"));
     let first = usize::try_from(stream.dict.get(b"First")?.as_i64()?)?;
-    let buffer = decode(stream, 2 * 1024 * 1024)?;
+    let buffer = decode(stream)?;
     let header = std::str::from_utf8(buffer.get(..first).context("header")?)?;
     let data = &buffer[first..];
     let fields = header
@@ -146,7 +145,7 @@ fn font(doc: &Document, id: ObjectId, raw: &Table) -> Result<Font> {
         k.as_slice(),
         b"Length" | b"Length1" | b"Length2" | b"Length3" | b"Filter"
     )));
-    let bytes = decode(stream, 2 * 1024 * 1024)?;
+    let bytes = decode(stream)?;
     let n = usize::try_from(stream.dict.get(b"Length1")?.as_i64()?)?;
     let header = std::str::from_utf8(bytes.get(..n).context("header")?)?;
     let (prefix, encoding) = header
@@ -211,7 +210,7 @@ fn clear(bytes: &[u8], changed: &[bool; 256]) -> bool {
     true
 }
 
-pub(super) fn isolate(a: &Document, b: &Document, changes: &mut Vec<ObjectId>) -> Result<Subset> {
+pub(super) fn isolate(a: &Document, b: &Document, changes: &mut Vec<ObjectId>) -> Result<Packed> {
     let mut left = Table::new();
     let mut right = Table::new();
     let mut containers = Vec::new();
@@ -233,13 +232,20 @@ pub(super) fn isolate(a: &Document, b: &Document, changes: &mut Vec<ObjectId>) -
         containers.push(id);
     }
     if containers.is_empty() {
-        return Ok(Subset::default());
+        return Ok(Packed::default());
     }
-    ensure!((2..=3).contains(&left.len()));
-    let id = *left
+    let Some(&id) = left
         .keys()
         .find(|k| a.get_dictionary(**k).is_ok_and(|f| f.has_type(b"Font")))
-        .context("font")?;
+    else {
+        changes.retain(|n| !containers.contains(n));
+        return Ok(Packed {
+            containers,
+            extra: left.into_keys().collect(),
+            ..Default::default()
+        });
+    };
+    ensure!((2..=3).contains(&left.len()));
     let x = font(a, id, &left)?;
     let y = font(b, id, &right)?;
     let file = x.private[0];
@@ -261,7 +267,6 @@ pub(super) fn isolate(a: &Document, b: &Document, changes: &mut Vec<ObjectId>) -
     ensure!(changed.contains(&true));
     changes.retain(|n| !containers.contains(n) && n != &file);
     ensure!(!changes.is_empty());
-    let mut remaining = 32 * 1024 * 1024usize;
     let info = a.trailer.get(b"Info")?.as_reference()?;
     for doc in [a, b] {
         let pdf = doc.get_dictionary(info)?.get(b"Producer")?.as_str()?;
@@ -294,13 +299,13 @@ pub(super) fn isolate(a: &Document, b: &Document, changes: &mut Vec<ObjectId>) -
                         .iter()
                         .all(|(k, _)| matches!(k.as_slice(), b"Length" | b"Filter"))
             );
-            let bytes = decode(s, remaining)?;
-            remaining = remaining.checked_sub(bytes.len()).context("page limit")?;
+            let bytes = decode(s)?;
             ensure!(clear(&bytes, &changed));
         }
     }
-    Ok(Subset {
+    Ok(Packed {
         containers,
         private: x.private.into(),
+        extra: Vec::new(),
     })
 }

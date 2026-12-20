@@ -1,5 +1,6 @@
 //! One approval for an explicit set of local EPS files. Source names are
 //! checkbox hints only. A filename always comes from the project snapshot.
+use crate::i18n::{self, Text};
 use crate::{editor::Editor, project::Inputs};
 use eframe::egui;
 use std::{
@@ -63,11 +64,11 @@ impl Batch {
         let mut close = false;
         let modal = egui::Modal::new("eps-figures".into()).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 52.).clamp(200., 420.));
-            ui.heading("批量转换 EPS 插图");
-            ui.label("已按源码中的文件名预选。请只勾选可信的插图。");
-            ui.weak("使用本机 epstopdf，转换结果仅保存在排版副本中。");
+            ui.heading(Text::BatchEps.get());
+            ui.label(Text::EpsSelection.get());
+            ui.weak(Text::EpsOutput.get());
             ui.horizontal(|ui| {
-                for (label, value) in [("全选", true), ("清空", false)] {
+                for (label, value) in [(Text::SelectAll.get(), true), (Text::Clear.get(), false)] {
                     if ui.button(label).clicked() {
                         for (_, on) in &mut self.files {
                             *on = value;
@@ -87,16 +88,13 @@ impl Batch {
             let count = self.files.iter().filter(|(_, on)| *on).count();
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(
-                        count > 0,
-                        egui::Button::new(format!("转换选中的 {count} 张")),
-                    )
+                    .add_enabled(count > 0, egui::Button::new(i18n::convert_selected(count)))
                     .clicked()
                 {
                     e.prepare_figures(self.selected());
                     close = true;
                 }
-                close |= ui.button("取消").clicked();
+                close |= ui.button(Text::Cancel.get()).clicked();
             });
         });
         close || modal.should_close()

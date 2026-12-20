@@ -11,17 +11,23 @@ pub(super) struct Labels {
 
 fn number(s: &str) -> bool {
     !s.is_empty()
-        && s.len() <= 32
         && s.split('.')
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 impl Labels {
-    pub(super) fn read(file: &Path) -> Self {
-        if !fs::metadata(file).is_ok_and(|m| m.len() <= 4 * 1024 * 1024) {
-            return Self::default();
-        }
-        let Ok(text) = fs::read_to_string(file) else {
+    pub(super) fn read(file: &Path, state: Option<&super::Auxiliary>) -> Self {
+        let raw;
+        let bytes = if let Some(data) = state.and_then(|s| s.get(Path::new(file.file_name()?))) {
+            data
+        } else {
+            let Ok(data) = fs::read(file) else {
+                return Self::default();
+            };
+            raw = data;
+            &raw
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
             return Self::default();
         };
         if text.contains(r"\hyper@newdestlabel")
@@ -58,7 +64,6 @@ impl Labels {
     }
     fn add(&mut self, kind: &str, key: &str, value: &str) {
         if key.is_empty()
-            || key.len() > 128
             || !key
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b":-._".contains(&b))
@@ -98,6 +103,28 @@ impl Labels {
         result.push_str(text);
         Some((result, keys))
     }
+}
+
+#[test]
+fn long_auxiliary_retains_labels_and_honors_late_hyperref() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join(".lowerleaf");
+    fs::create_dir(&dir)?;
+    let key = "some-name-".repeat(30);
+    let body = "% previous entry\n".repeat(260_000);
+    let aux = dir.join("main.aux");
+    let src = format!("{body}\\newlabel{{{key}}}{{{{3.21}}{{90}}}}\n");
+    fs::write(&aux, &src)?;
+    let state = super::auxiliary_state(&dir.join("main.pdf")).unwrap();
+    assert_eq!(state[Path::new("main.aux")], src.as_bytes());
+    let labels = Labels::read(&aux, Some(&state));
+    assert_eq!(
+        labels.expand(&format!(r"\ref{{{key}}}")).unwrap().0,
+        r"\LLNumber{3.21}"
+    );
+    fs::write(&aux, format!(r"{src}\hyper@newdestlabel"))?;
+    assert!(!Labels::read(&aux, None).plain);
+    Ok(())
 }
 
 impl super::Edition {

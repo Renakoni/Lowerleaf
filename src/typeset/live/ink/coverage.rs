@@ -3,7 +3,7 @@ use super::{Face, GlyphId, Mask, PxScale};
 use ab_glyph::{Font, OutlineCurve, Point};
 use fontdone::{
     fixed::{ft_div_fix, ft_mul_fix},
-    grays::rasterize_shifted_in_box,
+    grays::rasterize_shifted_in_box_to,
     outline::{Outline, OutlinePoint},
 };
 
@@ -41,9 +41,6 @@ pub(super) fn render(face: &Face, id: GlyphId, scale: PxScale, phase: u8) -> Opt
     let mut add = |p: Point, tag| {
         let x = coord(p.x, matrix[0]).checked_add(i32::from(phase) * 16)?;
         let y = coord(p.y, matrix[1]);
-        if x.unsigned_abs() > 1 << 20 || y.unsigned_abs() > 1 << 20 {
-            return None;
-        }
         lo = [lo[0].min(x), lo[1].min(y)];
         hi = [hi[0].max(x), hi[1].max(y)];
         outline.points.push(OutlinePoint {
@@ -55,7 +52,7 @@ pub(super) fn render(face: &Face, id: GlyphId, scale: PxScale, phase: u8) -> Opt
         Some(())
     };
     if let Some(raw) = glyph {
-        if raw.points.is_empty() || raw.points.len() > 32768 {
+        if raw.points.is_empty() {
             return None;
         }
         for p in raw.points {
@@ -75,7 +72,7 @@ pub(super) fn render(face: &Face, id: GlyphId, scale: PxScale, phase: u8) -> Opt
             Face::OpenType(font, ..) => font.outline(id)?.curves,
             Face::Type1(font) => super::super::type1::outline(font, id)?,
         };
-        if curves.is_empty() || curves.len() >= 32768 {
+        if curves.is_empty() {
             return None;
         }
         let mut prev = None;
@@ -113,21 +110,37 @@ pub(super) fn render(face: &Face, id: GlyphId, scale: PxScale, phase: u8) -> Opt
     }
     outline.n_contours = outline.contours.len() as i32;
     let [l, b] = lo.map(|p| p >> 6);
-    let [r, t] = hi.map(|p| (p + 63) >> 6);
+    let [r, t] = [hi[0].checked_add(63)? >> 6, hi[1].checked_add(63)? >> 6];
     let (width, height) = ((r - l) as usize, (t - b) as usize);
-    if !(1..=4_000_000).contains(&width.checked_mul(height)?) {
+    if width == 0 || height == 0 {
         return None;
     }
     // Translate to bitmap coordinates before implicit midpoints are
     // truncated toward zero, even for descenders or a negative bearing.
     for p in &mut outline.points {
-        p.x -= l * 64;
-        p.y -= b * 64;
+        p.x = p.x.checked_sub(l * 64)?;
+        p.y = p.y.checked_sub(b * 64)?;
     }
-    let bitmap = rasterize_shifted_in_box(&outline, 0, 0, width, height).ok()?;
+    let mut alpha = super::pixels(width, height, 0)?;
+    rasterize_shifted_in_box_to(
+        &outline,
+        0,
+        0,
+        width,
+        height,
+        &mut alpha,
+        width,
+        1,
+        0,
+        0,
+        r - l,
+        0,
+        t - b,
+    )
+    .ok()?;
     Some(Mask {
         offset: [l as f32, -t as f32],
         width,
-        alpha: bitmap.pixels,
+        alpha,
     })
 }

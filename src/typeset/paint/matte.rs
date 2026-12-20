@@ -36,7 +36,7 @@ impl Paper {
 }
 
 fn image_only(pdf: &Path, page: usize, crop: [usize; 4]) -> Result<ColorImage> {
-    ensure!(pdf.metadata()?.len() <= 32 * 1024 * 1024);
+    Edition::check_pdf_memory(pdf)?;
     let mut doc = Document::load(pdf)?;
     ensure!(page == 0 && doc.page_iter().nth(1).is_none());
     let id = doc.page_iter().next().context("missing page")?;

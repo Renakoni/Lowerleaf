@@ -45,6 +45,24 @@ struct Frame {
     textures: Vec<egui::TextureId>,
 }
 
+fn paint_proof(ctx: &Gui, e: &mut Editor) -> Result<()> {
+    // Share the proof tab's scroll position with the full application frames.
+    let tab = super::groups::Tab::Proof(e.main.clone());
+    let mut ui = egui::Ui::new(
+        ctx.clone(),
+        egui::Id::new(("document", &e.root, tab)),
+        egui::UiBuilder::new().max_rect(ctx.available_rect()),
+    );
+    paper::page_view(
+        &mut ui,
+        e,
+        &mut Zoom::Width,
+        &mut View::Split,
+        None,
+        &mut Review::default(),
+    )
+}
+
 fn paint(ctx: &Gui, e: &mut Editor) -> Result<Frame> {
     let mut result = Ok(());
     let output = ctx.run(
@@ -55,20 +73,7 @@ fn paint(ctx: &Gui, e: &mut Editor) -> Result<Frame> {
             )),
             ..Default::default()
         },
-        |ctx| {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ctx, |ui| {
-                    result = paper::page_view(
-                        ui,
-                        e,
-                        &mut Zoom::Width,
-                        &mut View::Split,
-                        None,
-                        &mut Review::default(),
-                    );
-                });
-        },
+        |ctx| result = paint_proof(ctx, e),
     );
     result?;
     inspect(output, ctx, e)
@@ -659,10 +664,10 @@ fn typing(e: &mut Editor, ctx: &Gui, count: usize) -> Result<Value> {
         if n == 18 {
             for invalid in [
                 r"\unknown{stable}",
-                "$x^",
+                "$x^^",
                 "$x^^41$",
                 r"\textit{open",
-                "two\n\nparagraphs",
+                r"$x_\input{file}$",
             ] {
                 let old = e.live_image.as_ref().map(|s| s.2.id());
                 e.draft = before.replacen("stable", invalid, 1);
@@ -741,25 +746,25 @@ fn typing(e: &mut Editor, ctx: &Gui, count: usize) -> Result<Value> {
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario continuity"]
+#[ignore = "requires isolated TeX fixtures for continuity"]
 fn continuity() -> Result<()> {
     exercise("typing")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario endurance"]
+#[ignore = "requires isolated TeX fixtures for endurance"]
 fn endurance() -> Result<()> {
     exercise("endurance")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario warm"]
+#[ignore = "requires isolated TeX fixtures for warm"]
 fn warm() -> Result<()> {
     exercise("warm")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py, requires isolated inputs, TeX Live and Poppler"]
+#[ignore = "requires isolated inputs, TeX Live and Poppler"]
 fn scenario() -> Result<()> {
     exercise("scenario")
 }
@@ -767,43 +772,43 @@ fn scenario() -> Result<()> {
 include!("keys.rs");
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario pages with text-10"]
+#[ignore = "requires isolated TeX fixtures for pages with text-10"]
 fn pages() -> Result<()> {
     exercise("pages")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario twice with fig-replace"]
+#[ignore = "requires isolated TeX fixtures for twice with fig-replace"]
 fn twice() -> Result<()> {
     exercise("twice")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario stamp with large-replace"]
+#[ignore = "requires isolated TeX fixtures for stamp with large-replace"]
 fn stamp() -> Result<()> {
     exercise("stamp")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario supersede"]
+#[ignore = "requires isolated TeX fixtures for supersede"]
 fn supersede() -> Result<()> {
     exercise("supersede")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario supersede_error"]
+#[ignore = "requires isolated TeX fixtures for supersede_error"]
 fn supersede_error() -> Result<()> {
     exercise("supersede_error")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario supersede_late"]
+#[ignore = "requires isolated TeX fixtures for supersede_late"]
 fn supersede_late() -> Result<()> {
     exercise("supersede_late")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario supersede_twice"]
+#[ignore = "requires isolated TeX fixtures for supersede_twice"]
 fn supersede_twice() -> Result<()> {
     exercise("supersede_twice")
 }
@@ -848,25 +853,25 @@ fn intermediate(e: &mut Editor, ctx: &Gui, mode: &str) -> Result<Value> {
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario reopen"]
+#[ignore = "requires isolated TeX fixtures for reopen"]
 fn reopen() -> Result<()> {
     exercise("reopen")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario reopen_changed"]
+#[ignore = "requires isolated TeX fixtures for reopen_changed"]
 fn reopen_changed() -> Result<()> {
     exercise("reopen_changed")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario reopen_corrupt"]
+#[ignore = "requires isolated TeX fixtures for reopen_corrupt"]
 fn reopen_corrupt() -> Result<()> {
     exercise("reopen_corrupt")
 }
 
 #[test]
-#[ignore = "run via research/bench/editor.py --scenario reopen_missing_index"]
+#[ignore = "requires isolated TeX fixtures for reopen_missing_index"]
 fn reopen_missing_index() -> Result<()> {
     exercise("reopen_missing_index")
 }
@@ -875,7 +880,7 @@ fn seed_cache(mode: &str, root: &Path, work: &Path, entry: &str) -> Result<Value
     let profile = bench_path("LOWERLEAF_BENCH_PROFILE")?.canonicalize()?;
     ensure!(
         bench_path("LOCALAPPDATA")?.canonicalize()? == profile
-            && profile.starts_with(env::temp_dir().canonicalize()?)
+            && profile.join("tmp") == env::temp_dir().canonicalize()?
     );
     if mode == "reopen_changed" {
         copy_files(&root.join("after"), work)?;
@@ -1029,7 +1034,7 @@ fn exercise(mode: &str) -> Result<()> {
     Ok(())
 }
 #[test]
-#[ignore = "run via research/bench/sequence.py, no final typeset during the trace"]
+#[ignore = "requires an isolated typing sequence"]
 fn sequence() -> Result<()> {
     let root = bench_path("LOWERLEAF_CASE")?;
     let dest = bench_path("LOWERLEAF_RESULTS")?;
@@ -1137,5 +1142,85 @@ fn sequence() -> Result<()> {
         dest.join("result.json"),
         serde_json::to_vec(&json!({"open":open,"edits":edits}))?,
     )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires TeX Live and the packaged renderer"]
+fn visible_text_reflows() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let entry = tmp.path().join("main.tex");
+    let prose = "The following sentence should still be readable after the previous line moves. ";
+    let mut original =
+        "% !TeX program = pdflatex\n\\documentclass[11pt]{book}\n\\begin{document}\n".to_owned();
+    for i in 0..42 {
+        original.push_str(&format!(
+            "Paragraph {i}. {}Keep the expression $f(x)$.\n\n",
+            prose.repeat(3)
+        ));
+    }
+    original.push_str("\\end{document}\n");
+    fs::write(&entry, &original)?;
+    let ctx = Gui::default();
+    super::theme::configure(&ctx);
+    let start = Instant::now();
+    let mut e = Editor::open(&entry, &ctx)?;
+    let (_, first) = prepare(&ctx, &mut e, start, &json!({"anchor":"","initial_page":1}))?;
+    let doc = e.edition.clone().unwrap();
+    while e.page_texture(1).is_none() || doc.pages[1].paint.get().is_none() {
+        e.prefetch_pages(&doc, 0..2);
+        e.tick(&ctx);
+        checked(&e, start)?;
+        thread::sleep(Duration::from_millis(2));
+    }
+    let second = doc.raster(1, &std::sync::atomic::AtomicBool::new(false))?;
+    let _ = paint(&ctx, &mut e)?;
+    let mut frames = Vec::new();
+    for separator in ["\n", "\n\n"] {
+        e.draft = original.replacen(
+            "Paragraph 1.",
+            &format!("Paragraph 1.{separator}{}", prose.repeat(4)),
+            1,
+        );
+        e.edited(true);
+        let edited = Instant::now();
+        loop {
+            e.tick(&ctx);
+            let f = paint(&ctx, &mut e)?;
+            ensure!(e.dirty() && f.paper.is_some(), "no preview before autosave");
+            if f.local {
+                let (_, _, mask) = texture(&e, &f)?;
+                ensure!(
+                    mask.height() > first.height() / 2,
+                    "did not move the text below the edit"
+                );
+                eprintln!("reflow after {separator:?} in {:.1} ms", ms(edited));
+                frames.push(f.updates);
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    // Supersede an in-flight answer with undo to the immutable base.
+    e.draft = original.replacen("Paragraph 1.", "An unfinished change.", 1);
+    e.edited(true);
+    e.draft = original;
+    e.edited(true);
+    for _ in 0..4 {
+        e.tick(&ctx);
+        let f = paint(&ctx, &mut e)?;
+        ensure!(!f.local && f.paper.is_some());
+        frames.push(f.updates);
+        thread::sleep(Duration::from_millis(8));
+    }
+    ensure!(Arc::ptr_eq(&doc, e.edition.as_ref().unwrap()));
+    for (page, base) in [(0, &*first), (1, &second)] {
+        let result = replay(&e, page, base, &frames)?;
+        ensure!(
+            result["calls"].as_u64().unwrap() >= 2,
+            "page {} was never updated",
+            page + 1
+        );
+    }
     Ok(())
 }

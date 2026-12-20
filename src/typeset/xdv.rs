@@ -30,10 +30,7 @@ impl Lines {
     }
 
     pub fn read(path: &Path, page: usize) -> Option<Self> {
-        // As for word map reuse, avoid loading large files.
-        if std::fs::metadata(path).ok()?.len() > 16 * 1024 * 1024 {
-            return None;
-        }
+        super::Edition::check_pdf_memory(path).ok()?;
         let doc = lopdf::Document::load(path).ok()?;
         let id = doc.page_iter().nth(page)?;
         let ops = doc.get_and_decode_page_content(id).ok()?;

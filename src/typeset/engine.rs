@@ -1,4 +1,5 @@
 //! Engine selection is a hint to the existing driver, never a command line.
+use crate::i18n::Text;
 use crate::{
     project::{Inputs, draft},
     tex::tex_group,
@@ -16,14 +17,9 @@ fn name(value: &str) -> Option<&'static str> {
 }
 
 // The settings dialog must replace exactly the same header that the
-// compiler reads. Keep the original twelve-line window and UTF-8 BOM.
+// compiler reads, including a UTF-8 BOM and leading license comments.
 pub(crate) fn directive(source: &str) -> Option<(usize, &'static str)> {
-    for (i, line) in source
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .take(12)
-        .enumerate()
-    {
+    for (i, line) in source.trim_start_matches('\u{feff}').lines().enumerate() {
         let Some(comment) = line.trim_start().strip_prefix('%') else {
             if line.trim_start().starts_with(r"\begin{") {
                 break;
@@ -59,6 +55,22 @@ pub fn engine(source: &str) -> &'static str {
     flag(chosen)
 }
 
+#[test]
+fn long_preamble_preserves_package_and_header_selection() {
+    let comments = "% comment\n".repeat(15_000);
+    let source =
+        format!("{comments}\\usepackage{{xeCJK}}\n\\begin{{document}}\n\\usepackage{{luacode}}");
+    assert_eq!(engine(&source), "-xelatex");
+    assert_eq!(
+        engine(&format!("{comments}% !TeX program = lualatex\n{source}")),
+        "-lualatex"
+    );
+    assert_eq!(
+        directive(&format!("{source}\n% !TeX program = pdflatex")),
+        None
+    );
+}
+
 fn flag(chosen: &str) -> &'static str {
     match chosen {
         PDF => "-pdf",
@@ -73,13 +85,13 @@ pub(crate) fn project_selection(source: &str, main: &Path, metadata: Option<&str
 
 fn select(source: &str, main: &Path, metadata: Option<&str>, inputs: Option<&Inputs>) -> Selection {
     let explicit = directive(source)
-        .map(|(_, value)| (value, "由主文件开头的引擎指令指定。"))
+        .map(|(_, value)| (value, Text::EngineFromSource.get()))
         .or_else(|| {
             let (file, program) = draft::submission(metadata?)?;
             if file != main {
                 return None;
             }
-            Some((name(&program)?, "由 arXiv 工程的 00README.json 指定。"))
+            Some((name(&program)?, Text::EngineFromManifest.get()))
         });
     infer(source, explicit, inputs)
 }
@@ -149,11 +161,10 @@ fn infer(
     let (mut t1, mut ctex) = (false, false);
     let (mut acm, mut bm, mut fractional) = (false, false, false);
     let mut conditional = 0usize;
-    let mut text = &source[..source.floor_char_boundary(source.len().min(128 * 1024))];
+    let mut text = source;
     // Only inspect top-level preamble declarations. Skip macro arguments,
     // conditionals and comments. Never infer a driver from quoted source.
     let mut resume = None;
-    let mut remaining = 128 * 1024;
     loop {
         let Some(index) = text.find(['\\', '%', '{']) else {
             let Some(tail) = resume.take() else { break };
@@ -196,9 +207,7 @@ fn infer(
                 "input" if resume.is_none() => {
                     if let Some((arg, tail)) = tex_group(text, false)
                         && let Some(child) = inputs.and_then(|i| i.preamble_input(arg))
-                        && child.len() <= remaining
                     {
-                        remaining -= child.len();
                         resume = Some(tail);
                         text = child;
                     }
@@ -264,38 +273,32 @@ fn infer(
     let (auto, reason) = if (xe && lua) || (pdf && (modern || xe || lua)) {
         return Selection {
             name: explicit.map_or(LUA, |(name, _)| name),
-            reason: "导言区的宏包或驱动要求不同的引擎，请检查后再排版。",
+            reason: Text::EngineConflict.get(),
             suggestion: None,
         };
     } else if xe {
-        (XE, "导言区使用了 XeTeX 专用功能。")
+        (XE, Text::XeOnly.get())
     } else if lua {
-        (LUA, "导言区使用了 LuaTeX 专用功能。")
+        (LUA, Text::LuaOnly.get())
     } else if pdf {
-        (PDF, "导言区使用了 pdfTeX 专用命令或驱动。")
+        (PDF, Text::PdfOnly.get())
     } else if modern {
         (
             preference.filter(|p| *p != PDF).unwrap_or(LUA),
-            "字体设置支持 LuaLaTeX 和 XeLaTeX。",
+            Text::FontEngines.get(),
         )
     } else if let Some(p) = preference {
-        (p, "按文档类的引擎选项自动选择。")
+        (p, Text::ClassEngine.get())
     } else if acm && bm && !ctex {
-        (
-            PDF,
-            "acmart 的 Unicode 数学字体与 bm 宏包可能冲突，优先选择 pdfLaTeX。",
-        )
+        (PDF, Text::AcmEngine.get())
     } else if fractional && !ctex {
-        (
-            PDF,
-            "文档类按小数字号生成传统数学字体名，优先选择 pdfLaTeX。",
-        )
+        (PDF, Text::DecimalEngine.get())
     } else if t1 && !ctex {
         // A Unicode engine with a legacy T1 text font can silently lose
         // punctuation. This is only a preference, never a hard constraint.
-        (PDF, "按传统 T1 字体编码优先选择 pdfLaTeX。")
+        (PDF, Text::TraditionalEngine.get())
     } else {
-        (LUA, "主文件未指定引擎，默认使用 LuaLaTeX。")
+        (LUA, Text::DefaultEngine.get())
     };
     if let Some((value, origin)) = explicit {
         let incompatible = (xe && value != XE)

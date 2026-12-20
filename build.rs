@@ -5,7 +5,7 @@ fn main() {
         winresource::WindowsResource::new()
             .set_icon("assets/lowerleaf.ico")
             .set("ProductName", "Lowerleaf")
-            .set("FileDescription", "Lowerleaf · 本地 LaTeX 编辑器")
+            .set("FileDescription", "Lowerleaf · 本地 LaTeX 与 Typst 编辑器")
             .compile()
             .expect("Windows application resources");
     }

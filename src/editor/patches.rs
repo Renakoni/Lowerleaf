@@ -32,8 +32,7 @@ impl Band {
     }
 }
 
-// None means replace the entire texture. An empty plan reuses the old texture.
-pub(super) fn between(old: &ColorImage, new: &ColorImage) -> Option<Vec<Rect>> {
+fn changed_bands(old: &ColorImage, new: &ColorImage) -> Option<Vec<Band>> {
     if old.size != new.size {
         return None;
     }
@@ -67,6 +66,20 @@ pub(super) fn between(old: &ColorImage, new: &ColorImage) -> Option<Vec<Rect>> {
         }
     }
 
+    Some(bands)
+}
+
+// A temporary proof needs one reversible region, even for a whole-page reflow.
+pub(super) fn bounds(old: &ColorImage, new: &ColorImage) -> Option<Rect> {
+    changed_bands(old, new)?
+        .into_iter()
+        .reduce(Band::union)
+        .map(Band::rect)
+}
+
+// None means replace the entire texture. An empty plan reuses the old texture.
+pub(super) fn between(old: &ColorImage, new: &ColorImage) -> Option<Vec<Rect>> {
+    let bands = changed_bands(old, new)?;
     // Minimum total transfer area plus a fixed per-call penalty. Splitting is
     // useful for disjoint edits (e.g. a heading and a page number).
     let n = bands.len();

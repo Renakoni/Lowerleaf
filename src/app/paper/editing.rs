@@ -132,6 +132,15 @@ pub(super) fn edit_page(
     let mut click = None;
     let (mut changed, mut enter, mut escape) = (false, false, false);
     let pointer_on_page = ui.rect_contains_pointer(whole);
+    #[cfg(windows)]
+    if pointer_on_page
+        && e.paper_matches_source()
+        && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.primary_pressed())
+        && let Some(doc) = &e.edition
+    {
+        doc.warm_navigation();
+    }
+    super::inline::start_block(ui, e, page, rect, id);
     if show_block(ui, e, sheet, rect, texture, pointer_on_page, format) {
         return Ok(());
     }
@@ -173,7 +182,7 @@ pub(super) fn edit_page(
             let galley = ui
                 .painter()
                 .layout_no_wrap(t.clone(), line.font, Color32::BLACK);
-            let at = pos2(line.ink.left(), line.ink.center().y - galley.size().y * 0.5);
+            let at = line.field.min;
             let painted = line.ink.union(Rect::from_min_size(at, galley.size()));
             let area = [
                 (painted.left() - rect.left()) / scale,
@@ -195,15 +204,12 @@ pub(super) fn edit_page(
                 ui.painter().galley(at, galley, Color32::BLACK);
             }
         }
-        if let Some(pos) = response
-            .interact_pointer_pos()
-            .or_else(|| response.hover_pos())
-            && let Some(hit) = word_at(pos)
+        if response.clicked()
+            && e.raster_ready
+            && e.paper_matches_source()
+            && let Some(hit) = response.interact_pointer_pos().and_then(word_at)
         {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
-            if response.clicked() && e.raster_ready && !e.pending {
-                click = Some(hit);
-            }
+            click = Some(hit);
         } else if response.clicked()
             && e.raster_ready
             && !e.pending
@@ -238,6 +244,11 @@ pub(super) fn edit_page(
                 sheet.paper_at(rect, page.words[edit.words.start].bounds[1]),
                 scale,
             );
+            // Preserve the PDF hit target while the invisible field owns the caret.
+            if edit.text == edit.proof_text {
+                line.field
+                    .set_center(pos2(line.field.center().x, line.ink.center().y));
+            }
             if edit.docked {
                 line.field.max.x = (line.ink.right() + 20.)
                     .max(line.field.left() + 75.)
@@ -251,10 +262,17 @@ pub(super) fn edit_page(
                     .layout(egui::Layout::top_down(egui::Align::Min)),
                 |ui| {
                     ui.shrink_clip_rect(line.field.expand(1.));
+                    ui.spacing_mut().interact_size.y = line.field.height();
                     let opening = edit.caret.is_some();
-                    (changed, enter, escape) =
-                        inline_input(ui, id, edit, line.font.clone(), line.field.width());
-                    if edit.text != edit.proof_text {
+                    (changed, enter, escape) = inline_input(
+                        ui,
+                        id,
+                        edit,
+                        line.font.clone(),
+                        line.field.width(),
+                        Some((page, scale)),
+                    );
+                    if edit.composing || edit.text != edit.proof_text {
                         ui.painter()
                             .set(mask, egui::Shape::rect_filled(line.ink, 0., Color32::WHITE));
                     }
@@ -283,9 +301,34 @@ pub(super) fn edit_page(
     if escape {
         e.cancel_inline()?;
     } else if let Some((index, fraction)) = click {
-        select_word(ui, e, view, page, rect, index, fraction)?;
+        select_word(ui, e, index, fraction)?;
     } else if enter {
         e.apply()?;
+    }
+    // The transparent TextEdit owns the second click on an active line.
+    // Observe it here without taking the selection or focus from the proof.
+    if pointer_on_page
+        && e.paper_matches_source()
+        && e.raster_ready
+        && let Some((index, _)) = ui.input(|i| {
+            i.pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+                .and_then(word_at)
+        })
+        && let Some(doc) = &e.edition
+        && let Ok(hit) = doc.hit(e.page, index)
+        && hit.file == e.file
+        && doc.inputs.texts.get(&hit.file) == Some(&e.draft)
+    {
+        e.jump = hit
+            .range
+            .or_else(|| crate::typeset::mapping::line_range(&e.draft, hit.line));
+        if e.jump.is_some() {
+            *view = View::Split;
+            ui.ctx().request_repaint();
+        }
     }
     Ok(())
 }

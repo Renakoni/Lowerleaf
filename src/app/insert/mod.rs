@@ -1,16 +1,16 @@
 mod form;
 mod format;
 mod table;
+mod typst;
 
 use super::editing::{View, active_widget_id, disk_offset, editing_id};
+use crate::i18n::{self, Text};
 use crate::{
     editor::Editor,
-    project,
     tex::{
         self,
         blocks::{Blocks, Context as BlockContext},
     },
-    typeset::mapping,
 };
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{
@@ -57,10 +57,10 @@ pub enum PaperInput {
 impl PaperInput {
     fn title(self) -> &'static str {
         match self {
-            Self::Math => "行内公式",
-            Self::Display => "独立公式",
-            Self::Citation => "文献引用",
-            Self::Link => "超链接",
+            Self::Math => Text::InlineMath.get(),
+            Self::Display => Text::DisplayMath.get(),
+            Self::Citation => Text::Citation.get(),
+            Self::Link => Text::Link.get(),
         }
     }
 }
@@ -105,14 +105,30 @@ impl Target {
         view == View::Proof || blank || (view == View::Split && e.paper_cursor)
     }
     pub fn capture(ctx: &egui::Context, e: &Editor, view: View, blank: bool) -> Result<Self> {
-        ensure!(
-            project::is_tex(&e.file) && !e.conflict && !e.composing,
-            "请在可编辑的 LaTeX 正文或源码中定位光标"
-        );
         let paper = Self::on_paper(e, view, blank);
+        let range = Self::selection_range(ctx, e, paper, blank)?;
+        Ok(Self {
+            file: e.file.clone(),
+            root: e.root.clone(),
+            source: e.draft.clone(),
+            range,
+            paper,
+        })
+    }
+    // Immediate edits need only the range. Dialogs also retain a snapshot in capture().
+    pub(super) fn selection_range(
+        ctx: &egui::Context,
+        e: &Editor,
+        paper: bool,
+        blank: bool,
+    ) -> Result<Range<usize>> {
+        ensure!(
+            e.manuscript_source() && !e.conflict && !e.composing,
+            Text::PlaceCaret.get()
+        );
         ensure!(
             !paper || blank || e.block.is_some() || e.inline.is_some(),
-            "请点选可编辑的排版正文"
+            Text::PickBody.get()
         );
         let id = if paper {
             active_widget_id(e, blank)
@@ -121,57 +137,28 @@ impl Target {
         };
         let state = egui::TextEdit::load_state(ctx, id)
             .and_then(|s| s.cursor.char_range())
-            .context("请先点击要插入的位置")?;
+            .context(Text::ClickInsert.get())?;
         let [a, b] = state.sorted_cursors();
         let chars = a.index..b.index;
         let range = if paper {
             if let Some(edit) = &e.inline {
-                ensure!(!edit.composing, "请先完成输入法选字");
-                let current = edit.draft_source();
-                ensure!(current == e.draft, "排版选区正在更新");
-                let raw_len = if edit.text == edit.printed {
-                    edit.range.len()
-                } else {
-                    mapping::escape_text(&edit.text).len()
-                };
-                let raw = current
-                    .get(edit.range.start..edit.range.start + raw_len)
-                    .context("排版选区已更新")?;
-                let prefix = |i: usize| {
-                    let t = &edit.text[..tex::byte_index(&edit.text, i)];
-                    if raw == edit.text {
-                        Some(t.len())
-                    } else if raw == mapping::escape_text(&edit.text) {
-                        Some(mapping::escape_text(t).len())
-                    } else {
-                        let (s, offsets) = tex::prose_projection(raw);
-                        (s == edit.text).then(|| offsets.get(i).copied()).flatten()
-                    }
-                };
-                edit.range.start + prefix(chars.start).context("当前位置没有唯一的源码映射")?
-                    ..edit.range.start + prefix(chars.end).context("当前位置没有唯一的源码映射")?
+                edit.source_range(&e.draft, chars)?
             } else {
                 let r = if blank {
                     tex::body(&e.draft, e.file != e.main)
                 } else {
                     e.block.as_ref().map(|b| b.range.clone())
                 }
-                .context("请先在排版页点选可编辑的正文")?;
+                .context(Text::ClickBody.get())?;
                 block_range(&e.draft, e.file != e.main, r, chars)
-                    .context("生成的编号或跨结构选区不能作为插入位置")?
+                    .context(Text::InvalidSelection.get())?
             }
         } else {
             let text = e.draft.replace("\r\n", "\n");
             let index = |i| disk_offset(&e.draft, tex::byte_index(&text, i));
             index(chars.start)..index(chars.end)
         };
-        Ok(Self {
-            file: e.file.clone(),
-            root: e.root.clone(),
-            source: e.draft.clone(),
-            range,
-            paper,
-        })
+        Ok(range)
     }
     fn ordinary_paragraph(&self, e: &Editor) -> bool {
         if !self.paper {
@@ -187,7 +174,7 @@ impl Target {
     fn body(&self, e: &Editor) -> Result<Range<usize>> {
         tex::body(&self.source, e.file != e.main)
             .filter(|r| r.start <= self.range.start && self.range.end <= r.end)
-            .context("请在文档正文中定位光标")
+            .context(Text::PlaceBodyCaret.get())
     }
 
     fn paragraph(&self, e: &Editor, body: Range<usize>) -> Option<Range<usize>> {
@@ -259,7 +246,7 @@ impl Target {
 
     fn object_paragraph(&self, e: &Editor) -> Result<Range<usize>> {
         self.paragraph(e, self.body(e)?)
-            .context("请点选单个普通正文段落；标题、表格或复杂环境内的插入点可在源码视图指定")
+            .context(Text::PickParagraph.get())
     }
 
     fn block_insertion(&self, e: &Editor) -> Result<usize> {
@@ -281,45 +268,61 @@ impl Target {
     }
 
     pub fn insert_image(&self, ctx: &egui::Context, e: &mut Editor) -> Result<bool> {
-        let at = self.block_insertion(e)?;
+        let typst = e.typst_source();
+        let formats: &[&str] = if typst {
+            &["png", "jpg", "jpeg", "svg", "pdf", "webp", "gif"]
+        } else {
+            &["png", "jpg", "jpeg", "pdf"]
+        };
+        let at = if typst {
+            self.range.end
+        } else {
+            self.block_insertion(e)?
+        };
         let Some(file) = rfd::FileDialog::new()
-            .set_title("插入图片")
+            .set_title(Text::InsertImage.get())
             .set_directory(&e.root)
-            .add_filter("图片", &["png", "jpg", "jpeg", "pdf"])
+            .add_filter(Text::Image.get(), formats)
             .pick_file()
         else {
             return Ok(false);
         };
         self.valid(e)?;
-        let file = file.canonicalize().context("找不到所选图片")?;
+        let file = file.canonicalize().context(Text::MissingImage.get())?;
         ensure!(
-            file.is_file() && image_file(&file),
-            "请选择 PNG、JPEG 或 PDF 图片"
+            file.is_file()
+                && file
+                    .extension()
+                    .is_some_and(|s| formats.iter().any(|ext| s.eq_ignore_ascii_case(ext))),
+            Text::SupportedImage.get()
         );
         let relative = match file.strip_prefix(&e.root) {
             Ok(path) => path.to_owned(),
-            Err(_) => Path::new("figures").join(file.file_name().context("缺少图片文件名")?),
+            Err(_) => {
+                Path::new("figures").join(file.file_name().context(Text::MissingImageName.get())?)
+            }
         };
         let path = relative
             .to_str()
-            .context("图片路径不是有效的 UTF-8")?
+            .context(Text::ImagePathEncoding.get())?
             .replace('\\', "/");
         ensure!(
-            !path.contains(['{', '}', '%', '#', '\n', '\r', '~', '^', '"']),
-            "图片路径含有 LaTeX 特殊字符，请先重命名"
+            (typst && !path.contains(['"', '\n', '\r']))
+                || !path.contains(['{', '}', '%', '#', '\n', '\r', '~', '^', '"']),
+            Text::RenameImage.get()
         );
         let dest = e.root.join(&relative);
         if file != dest {
-            let parent = dest.parent().context("缺少图片目录")?;
+            let parent = dest.parent().context(Text::ImageFolderMissing.get())?;
             fs::create_dir_all(parent)?;
             ensure!(
                 parent.canonicalize()?.starts_with(&e.root),
-                "图片目录位于工程外"
+                Text::ImageFolderOutside.get()
             );
             if dest.exists() {
                 ensure!(
                     fs::read(&file)? == fs::read(&dest)?,
-                    "工程中已有同名图片，请先重命名"
+                    Text::ImageExists.get()
                 );
             } else {
                 let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
@@ -331,7 +334,11 @@ impl Target {
                 d.blank = false;
             }
         }
-        self.figure(ctx, e, at, &path)?;
+        if typst {
+            self.typst_image(ctx, e, &path)?;
+        } else {
+            self.figure(ctx, e, at, &path)?;
+        }
         Ok(true)
     }
     fn figure(&self, ctx: &egui::Context, e: &mut Editor, at: usize, path: &str) -> Result<()> {
@@ -356,11 +363,12 @@ impl Target {
     ) -> Result<Range<usize>> {
         let mut preamble = None;
         if let Some(package) = package {
+            let owner = e.tex_preamble()?;
             let disk;
-            let master = if e.main == e.file {
+            let master = if owner == e.file {
                 &self.source
             } else {
-                disk = e.current_text(&e.main)?;
+                disk = e.current_text(&owner)?;
                 &disk
             };
             if let Some(pos) = package_position(master, package)? {
@@ -372,16 +380,16 @@ impl Target {
                         "\n"
                     }
                 );
-                if e.main == e.file {
+                if owner == e.file {
                     ensure!(
                         pos <= range.start || range.end <= pos,
-                        "选区跨越了导言区和正文"
+                        Text::CrossesPreamble.get()
                     );
                     preamble = Some((pos, line));
                 } else {
                     let mut next = master.clone();
                     next.insert_str(pos, &line);
-                    e.write_text(&e.main.clone(), master, &next)?;
+                    e.write_text(&owner, master, &next)?;
                 }
             }
         }
@@ -405,7 +413,7 @@ impl Target {
                 && e.draft == self.source
                 && !e.conflict
                 && e.current_text(&e.file)? == e.base,
-            "原文已更新，请重新选择插入位置"
+            Text::Reselect.get()
         );
         Ok(())
     }
@@ -415,6 +423,9 @@ impl Target {
 
     pub fn insert_source(&self, ctx: &egui::Context, e: &mut Editor, kind: Kind) -> Result<()> {
         self.valid(e)?;
+        if e.typst_source() {
+            return self.typst_insert(ctx, e, kind);
+        }
         let selected = self.selected();
         let (range, prefix, content, suffix) = match kind {
             Kind::FigurePath => return self.figure(ctx, e, self.block_insertion(e)?, ""),
@@ -528,14 +539,6 @@ impl Target {
     }
 }
 
-fn image_file(p: &Path) -> bool {
-    p.extension().is_some_and(|x| {
-        ["png", "jpg", "jpeg", "pdf"]
-            .iter()
-            .any(|s| x.eq_ignore_ascii_case(s))
-    })
-}
-
 fn package_position(source: &str, name: &str) -> Result<Option<usize>> {
     let mut depth = 0usize;
     let mut comment = false;
@@ -570,5 +573,5 @@ fn package_position(source: &str, name: &str) -> Result<Option<usize>> {
             _ => {}
         }
     }
-    anyhow::bail!("未能定位主文件导言区，请在源码中加载 {name} 宏包")
+    anyhow::bail!(i18n::load_package(name))
 }

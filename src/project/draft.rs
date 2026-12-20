@@ -1,3 +1,4 @@
+use crate::i18n::Text;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs,
@@ -12,14 +13,16 @@ pub enum Template {
     Blank,
     Article,
     Notes,
+    Typst,
 }
 
 impl Template {
     pub fn source(self) -> &'static str {
         match self {
+            Self::Typst => Text::TypstSource.get(),
             Self::Blank => include_str!("../../templates/blank.tex"),
-            Self::Article => include_str!("../../templates/article.tex"),
-            Self::Notes => include_str!("../../templates/notes.tex"),
+            Self::Article => Text::ArticleSource.get(),
+            Self::Notes => Text::NotesSource.get(),
         }
     }
 }
@@ -37,7 +40,11 @@ impl Draft {
     pub fn new(template: Template) -> Result<Self> {
         let storage = tempfile::tempdir()?;
         let root = storage.path().canonicalize()?;
-        let entry = root.join("main.tex");
+        let entry = root.join(if template == Template::Typst {
+            "main.typ"
+        } else {
+            "main.tex"
+        });
         fs::write(&entry, template.source())?;
         Ok(Self {
             _storage: storage,
@@ -48,7 +55,7 @@ impl Draft {
         })
     }
 
-    pub fn from_archive(path: &Path) -> Result<Option<Self>> {
+    pub fn from_archive(path: &Path) -> Result<Self> {
         let storage = tempfile::tempdir()?;
         unpack(path, storage.path())?;
         let mut root = storage.path().canonicalize()?;
@@ -61,10 +68,8 @@ impl Draft {
                 break;
             }
         }
-        let Some(entry) = choose_main(&root)? else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
+        let entry = choose_main(&root)?;
+        Ok(Self {
             _storage: storage,
             root,
             entry,
@@ -75,7 +80,7 @@ impl Draft {
                     .into_owned(),
             ),
             blank: false,
-        }))
+        })
     }
 
     pub fn save_project(&self, to: &Path) -> Result<PathBuf> {
@@ -116,7 +121,7 @@ pub fn export_project(root: &Path, main: &Path, target: &Path, archive: bool) ->
             "请选择工程外尚不存在的文件夹"
         );
     }
-    let entries = crate::project::Inputs::read(root, main)?;
+    let entries = crate::project::Inputs::scan(root, main, true)?;
     let files: Vec<_> = entries.paths().cloned().collect();
     let mut metadata = Vec::new();
     for reviews in [
@@ -136,7 +141,7 @@ pub fn export_project(root: &Path, main: &Path, target: &Path, archive: bool) ->
     }
     let unchanged = || -> Result<()> {
         ensure!(
-            crate::project::Inputs::read(root, main)? == entries,
+            crate::project::Inputs::scan(root, main, true)? == entries,
             "工程在导出期间已更新，请重试"
         );
         for (file, data) in &metadata {
@@ -166,21 +171,28 @@ pub fn export_project(root: &Path, main: &Path, target: &Path, archive: bool) ->
         let mut tmp = NamedTempFile::new_in(parent)?;
         let opts =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let options = |size: u64| opts.large_file(size >= u64::from(u32::MAX));
         let mut zip = zip::ZipWriter::new(&mut tmp);
         for p in &entries.dirs {
             zip.add_directory(format!("{}/", p.to_string_lossy().replace('\\', "/")), opts)?;
         }
         for p in files {
-            zip.start_file(p.to_string_lossy().replace('\\', "/"), opts)?;
+            let name = p.to_string_lossy().replace('\\', "/");
             if let Some(text) = entries.texts.get(&p) {
+                zip.start_file(name, options(text.len() as u64))?;
                 zip.write_all(text.as_bytes())?;
             } else {
-                io::copy(&mut fs::File::open(root.join(p))?, &mut zip)?;
+                let mut input = fs::File::open(root.join(p))?;
+                zip.start_file(name, options(input.metadata()?.len()))?;
+                io::copy(&mut input, &mut zip)?;
             }
         }
         for (p, data) in &metadata {
             if let Some(data) = data {
-                zip.start_file(p.to_string_lossy().replace('\\', "/"), opts)?;
+                zip.start_file(
+                    p.to_string_lossy().replace('\\', "/"),
+                    options(data.len() as u64),
+                )?;
                 zip.write_all(data)?;
             }
         }
@@ -237,24 +249,15 @@ pub fn project_id(root: &Path) -> Result<String> {
     ensure!(path.canonicalize()?.starts_with(root), "工程标识位于工程外");
     Ok(uuid::Uuid::parse_str(fs::read_to_string(path)?.trim())?.to_string())
 }
-pub fn remember_main(root: &Path, main: &Path) -> Result<()> {
-    let dir = root.join(".lowerleaf");
-    fs::create_dir_all(&dir)?;
-    ensure!(dir.canonicalize()?.starts_with(root), "设置目录位于工程外");
-    let mut tmp = NamedTempFile::new_in(&dir)?;
-    tmp.write_all(main.to_string_lossy().as_bytes())?;
-    tmp.persist(dir.join("main"))?;
-    Ok(())
-}
 pub(crate) const ARXIV: &str = "00README.json";
 
 pub(crate) fn manifest(root: &Path) -> Option<String> {
     let path = root.join(ARXIV);
     let meta = path.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > 128 * 1024 {
+    if !meta.is_file() {
         return None;
     }
-    fs::read_to_string(path).ok()
+    fs::read_to_string(path).ok().filter(|s| !s.contains('\0'))
 }
 
 // Only a single top-level manuscript can identify the active program.
@@ -308,67 +311,61 @@ pub(crate) fn submission(text: &str) -> Option<(PathBuf, String)> {
     .then(|| (file, program.to_owned()))
 }
 
-pub fn choose_main(root: &Path) -> Result<Option<PathBuf>> {
-    if let Ok(rel) = fs::read_to_string(root.join(".lowerleaf/main")) {
-        let rel = Path::new(rel.trim());
+// Package authors put the library in [package] and the author manuscript
+// under [template]. Only accept an entry discovered by the project walk.
+fn template_entry(source: &str) -> Option<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        template: Entry,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        path: PathBuf,
+        entrypoint: PathBuf,
+    }
+    let entry = toml::from_str::<Manifest>(source).ok()?.template;
+    let path = entry.path.join(entry.entrypoint);
+    Some(path.strip_prefix(".").unwrap_or(&path).to_owned())
+}
+
+pub fn choose_main(root: &Path) -> Result<PathBuf> {
+    let local = super::compile_prefs::CompilePrefs::load(root);
+    let default = fs::read_to_string(root.join(".lowerleaf/main"))
+        .ok()
+        .map(|s| PathBuf::from(s.trim()));
+    for rel in local.last.iter().chain(default.iter()) {
         if rel.components().all(|c| matches!(c, Component::Normal(_)))
-            && crate::project::is_tex(rel)
+            && (super::is_tex(rel) || super::is_typst(rel))
             && let Ok(p) = root.join(rel).canonicalize()
             && p.starts_with(root)
             && p.is_file()
         {
-            return Ok(Some(p));
+            return Ok(p);
         }
     }
-    let mut mains = Vec::new();
-    for entry in WalkDir::new(root).into_iter().filter_entry(|e| {
-        !matches!(
-            e.file_name().to_str(),
-            Some(".git" | "target" | "node_modules" | ".lowerleaf")
-        )
-    }) {
-        let entry = entry?;
-        let p = entry.path();
-        if entry.file_type().is_file()
-            && crate::project::is_tex(p)
-            && fs::read_to_string(p).is_ok_and(|s| {
-                s.lines()
-                    .any(|l| l.trim_start().starts_with("\\documentclass"))
-            })
-        {
-            mains.push(p.to_owned());
-        }
-    }
-    if let Some((entry, _)) = manifest(root).and_then(|s| submission(&s))
-        && let Some(known) = mains
-            .iter()
-            .find(|p| p.strip_prefix(root).is_ok_and(|rel| rel == entry))
+    let inputs = super::Inputs::read(root, Path::new(""))?;
+    let allowed = |path: &Path| super::targets::manuscript(path) && inputs.texts.contains_key(path);
+    if let Some((entry, _)) = inputs
+        .texts
+        .get(Path::new(ARXIV))
+        .and_then(|s| submission(s))
+        && allowed(&entry)
     {
-        return Ok(Some(known.clone()));
+        return Ok(root.join(entry));
     }
-    let conventional = root.join("main.tex");
-    let entry = if mains.contains(&conventional) {
-        conventional
-    } else if mains.len() == 1 {
-        mains.remove(0)
-    } else {
-        ensure!(
-            !mains.is_empty(),
-            "模板中没有找到带有 \\documentclass 的 UTF-8 主文件"
-        );
-        let Some(p) = rfd::FileDialog::new()
-            .set_title("选择编译主文件")
-            .set_directory(root)
-            .add_filter("LaTeX", &["tex", "ltx"])
-            .pick_file()
-        else {
-            return Ok(None);
-        };
-        let p = p.canonicalize()?;
-        ensure!(mains.contains(&p), "请选择此模板内的主文件");
-        p
-    };
-    Ok(Some(entry))
+    if let Some(path) = inputs
+        .texts
+        .get(Path::new("typst.toml"))
+        .and_then(|s| template_entry(s))
+        && allowed(&path)
+    {
+        return Ok(root.join(path));
+    }
+    // A directory with only modules or assets opens in browse mode.
+    let catalog = super::targets::Catalog::read(&inputs);
+    Ok(catalog
+        .recommended()
+        .map_or_else(|| root.to_owned(), |p| root.join(p)))
 }
 
 pub fn write_source(path: &Path, source: &str) -> Result<()> {
@@ -437,13 +434,7 @@ fn utf8_comments(data: &[u8]) -> Option<String> {
         return None;
     };
     let text = encoding.decode_without_bom_handling_and_without_replacement(data)?;
-    if encoding == encoding_rs::GBK
-        && text
-            .chars()
-            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
-            .take(16)
-            .count()
-            < 16
+    if encoding == encoding_rs::GBK && !text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
     {
         return None;
     }
@@ -456,31 +447,24 @@ fn utf8_comments(data: &[u8]) -> Option<String> {
 
 fn unpack(path: &Path, root: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(fs::File::open(path)?).context("无法读取 ZIP 模板")?;
-    ensure!(archive.len() <= 10_000, "模板文件数超过 10000");
-    let mut remaining = 256_u64 << 20;
+    #[cfg(windows)]
+    let mut available = crate::platform::windows::free_space(root);
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
+        let entry = archive.by_index(i)?;
         let relative = entry.enclosed_name().context("ZIP 中含有不安全的路径")?;
-        if relative
-            .components()
-            .any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "__MACOSX")))
-        {
+        if relative.components().any(|c| {
+            c.as_os_str()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"))
+                || c.as_os_str() == "__MACOSX"
+        }) {
             continue;
         }
         for c in relative.components() {
             let Component::Normal(name) = c else {
                 bail!("无效的模板文件名")
             };
-            let name = name.to_string_lossy();
-            let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
             ensure!(
-                !name.contains(':')
-                    && !name.ends_with(['.', ' '])
-                    && !matches!(
-                        stem.as_str(),
-                        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-                    )
-                    && !((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4),
+                name.to_str().is_some_and(super::files::valid_name),
                 "模板文件名无法安全保存"
             );
         }
@@ -490,21 +474,24 @@ fn unpack(path: &Path, root: &Path) -> Result<()> {
             fs::create_dir_all(target)?;
             continue;
         }
-        ensure!(entry.size() <= remaining, "模板解压后超过 256 MiB");
+        let expected = entry.size();
+        #[cfg(windows)]
+        if let Some(space) = &mut available {
+            *space = space
+                .checked_sub(expected)
+                .context("无法解压工程，临时目录可用空间不足")?;
+        }
         fs::create_dir_all(target.parent().context("缺少文件夹")?)?;
         let mut out = fs::File::create_new(&target)?;
-        let mut size = io::copy(&mut (&mut entry).take(remaining + 1), &mut out)?;
-        if size <= remaining && size <= 1024 * 1024 && crate::project::is_tex(&target) {
-            drop(out);
-            if let Some(text) = utf8_comments(&fs::read(&target)?) {
-                size = text.len() as u64;
-                ensure!(size <= remaining, "模板解压后超过 256 MiB");
-                fs::write(&target, text)?;
-            }
+        // Check the member against its own ZIP record while streaming it.
+        let written = io::copy(&mut entry.take(expected.saturating_add(1)), &mut out)?;
+        ensure!(written == expected, "ZIP 中的文件长度与目录记录不符");
+        drop(out);
+        if crate::project::is_tex(&target)
+            && let Some(text) = utf8_comments(&fs::read(&target)?)
+        {
+            fs::write(&target, text)?;
         }
-        remaining = remaining
-            .checked_sub(size)
-            .context("模板解压后超过 256 MiB")?;
     }
     Ok(())
 }

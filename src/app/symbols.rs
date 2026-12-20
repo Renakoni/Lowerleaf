@@ -1,10 +1,12 @@
+use crate::i18n::{Language, Text};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use std::sync::LazyLock;
 
 pub struct Symbol {
-    group: &'static str,
+    group: usize,
     pub command: &'static str,
-    terms: &'static str,
+    folded_command: String,
+    terms: String,
     pub package: Option<&'static str>,
 }
 
@@ -15,18 +17,32 @@ static SYMBOLS: LazyLock<Vec<Symbol>> = LazyLock::new(|| {
         .lines()
         .map(|line| {
             let mut cols = line.split('\t');
+            let id = cols.next().unwrap();
+            let group = GROUPS.iter().position(|(key, _)| *key == id).unwrap();
+            let command = cols.next().unwrap();
+            let terms = cols.next().unwrap_or_default();
+            let package = cols.next().filter(|p| !p.is_empty());
+            let chinese = GROUPS[group].1.in_language(Language::Chinese);
             Symbol {
-                group: cols.next().unwrap(),
-                command: cols.next().unwrap(),
-                terms: cols.next().unwrap_or_default(),
-                package: cols.next().filter(|p| !p.is_empty()),
+                group,
+                command,
+                folded_command: command.trim_start_matches('\\').to_lowercase(),
+                terms: format!("{command} {id} {chinese} {terms} {}", package.unwrap_or(""))
+                    .to_lowercase(),
+                package,
             }
         })
         .collect()
 });
 
 const TILE: usize = 40;
-const GROUPS: [&str; 5] = ["希腊", "箭头", "运算", "关系", "其他"];
+const GROUPS: [(&str, Text); 5] = [
+    ("greek", Text::Greek),
+    ("arrows", Text::Arrows),
+    ("operators", Text::Operators),
+    ("relations", Text::Relations),
+    ("other", Text::Other),
+];
 static INK: LazyLock<image::GrayImage> = LazyLock::new(|| {
     image::load_from_memory(include_bytes!("../../assets/symbols.png"))
         .expect("symbol atlas")
@@ -46,6 +62,15 @@ pub struct Palette {
     draw: bool,
     strokes: Vec<Vec<Pos2>>,
     matches: Vec<usize>,
+}
+
+#[test]
+fn symbol_categories_are_searchable_in_both_languages() {
+    for (index, (id, title)) in GROUPS.iter().enumerate() {
+        let first = SYMBOLS.iter().find(|s| s.group == index).unwrap();
+        assert!(first.terms.contains(id));
+        assert!(first.terms.contains(title.in_language(Language::Chinese)));
+    }
 }
 
 impl Palette {
@@ -69,55 +94,45 @@ impl Palette {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .desired_width(260.)
-                    .hint_text("搜索符号、名称或 LaTeX 命令"),
+                    .hint_text(Text::SymbolHint.get()),
             );
             if field.changed() {
                 self.draw = false;
             }
-            ui.toggle_value(&mut self.draw, "手写");
+            ui.toggle_value(&mut self.draw, Text::Handwriting.get());
         });
         let hits: Vec<usize> = if self.draw {
             self.drawing(ui);
             self.matches.clone()
         } else if self.query.trim().is_empty() {
-            ui.horizontal(|ui| {
-                for (i, name) in GROUPS.iter().enumerate() {
-                    ui.selectable_value(&mut self.group, i, *name);
+            ui.horizontal_wrapped(|ui| {
+                for (i, (_, name)) in GROUPS.iter().enumerate() {
+                    ui.selectable_value(&mut self.group, i, name.get());
                 }
             });
             (0..SYMBOLS.len())
-                .filter(|&i| SYMBOLS[i].group == GROUPS[self.group])
+                .filter(|&i| SYMBOLS[i].group == self.group)
                 .collect()
         } else {
             let query = self.query.trim().to_lowercase();
             let mut found: Vec<_> = SYMBOLS
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| {
-                    let terms = format!(
-                        "{} {} {} {}",
-                        s.command,
-                        s.group,
-                        s.terms,
-                        s.package.unwrap_or("")
-                    )
-                    .to_lowercase();
-                    query.split_whitespace().all(|q| terms.contains(q))
-                })
+                .filter(|(_, s)| query.split_whitespace().all(|q| s.terms.contains(q)))
                 .map(|(i, _)| i)
                 .collect();
+            let q = query.trim_start_matches('\\');
+            let raw = self.query.trim().trim_start_matches('\\');
             found.sort_by_key(|&i| {
-                let command = SYMBOLS[i].command.trim_start_matches('\\').to_lowercase();
-                let q = query.trim_start_matches('\\');
-                let exact = SYMBOLS[i].command.trim_start_matches('\\')
-                    == self.query.trim().trim_start_matches('\\');
+                let command = &SYMBOLS[i].folded_command;
+                let exact = SYMBOLS[i].command.trim_start_matches('\\') == raw;
                 (!exact, command != q, !command.starts_with(q))
             });
             found
         };
         let mut chosen = None;
         if hits.is_empty() && !self.draw {
-            ui.weak("没有匹配的符号");
+            ui.weak(Text::NoSymbols.get());
         }
         egui::ScrollArea::vertical()
             .id_salt(("symbol-grid", self.group, &self.query, self.draw))
@@ -207,11 +222,11 @@ impl Palette {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "在这里画符号",
+                Text::DrawHere.get(),
                 egui::FontId::proportional(15.),
                 Color32::GRAY,
             );
-        } else if ui.small_button("清除笔迹").clicked() {
+        } else if ui.small_button(Text::ClearDrawing.get()).clicked() {
             self.strokes.clear();
             self.matches.clear();
         } else if response.drag_stopped() || response.clicked() {

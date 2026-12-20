@@ -1,33 +1,44 @@
+use crate::i18n::{self, Text};
+#[cfg(test)]
+mod chrome_tests;
 mod commands;
+#[cfg(test)]
+mod compilation_tests;
 mod convert;
 mod dialogs;
 mod editing;
 #[cfg(test)]
-#[path = "../../research/bench/editor.rs"]
 mod editor_bench;
 mod eps;
 mod export;
 mod frame;
+mod groups;
 pub(crate) mod insert;
 mod menus;
 mod navigator;
 mod paper;
 mod preferences;
 mod recent;
+mod resource;
 mod review;
+mod scroll;
+#[cfg(test)]
+mod scroll_tests;
 mod settings;
 mod source;
 mod symbols;
 mod theme;
 mod toolbar;
 mod tools;
+#[cfg(test)]
+mod typst_tests;
 mod versions;
 mod writing;
 
 use self::{
     editing::{View, active_widget_id, block_id, editing_id, writing_id},
     insert::Target,
-    preferences::{Preferences, Zoom},
+    preferences::Zoom,
     settings::Settings,
 };
 use crate::{
@@ -37,7 +48,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Context as Gui, Key};
+pub(crate) use preferences::Preferences;
 use std::path::PathBuf;
+pub(crate) use theme::fonts;
 
 enum Next {
     New(Template),
@@ -55,9 +68,15 @@ enum Info {
 pub struct App {
     pub(crate) editor: Option<Editor>,
     view: View,
+    groups: groups::Groups,
+    document_regions: [egui::Rect; 2],
+    resources: resource::Viewer,
     focus: bool,
     format: Option<Format>,
     zoom: Zoom,
+    zoom_target: PathBuf,
+    target_zooms: std::collections::BTreeMap<PathBuf, Zoom>,
+    presentation: Option<paper::Presentation>,
     tools: tools::Tools,
     message: Option<String>,
     nav: navigator::Navigator,
@@ -79,26 +98,39 @@ pub struct App {
     pdf_task: Option<std::sync::mpsc::Receiver<Result<String>>>,
     next: Option<Next>,
     gallery: bool,
+    close_pending: bool,
     closing: bool,
     title: String,
     queued_keys: Vec<egui::Event>,
 }
 
 impl App {
+    #[cfg(test)]
     pub fn start(ctx: &Gui, entry: Option<PathBuf>) -> Self {
+        Self::with_preferences(entry, Preferences::load())(ctx)
+    }
+
+    fn with_preferences(entry: Option<PathBuf>, prefs: Preferences) -> impl FnOnce(&Gui) -> Self {
+        prefs.language.activate();
         let mut app = Self {
             editor: None,
             view: View::Source,
+            groups: Default::default(),
+            document_regions: [egui::Rect::NOTHING; 2],
+            resources: Default::default(),
             focus: true,
             format: None,
             zoom: Zoom::Width,
+            zoom_target: Default::default(),
+            target_zooms: Default::default(),
+            presentation: None,
             tools: Default::default(),
             message: None,
             nav: Default::default(),
             versions: Default::default(),
             blank_start: false,
             menu_open: false,
-            prefs: Preferences::load(),
+            prefs,
             recent: recent::load(),
             file_menu_open: false,
             form: None,
@@ -113,18 +145,22 @@ impl App {
             pdf_task: None,
             next: None,
             gallery: false,
+            close_pending: false,
             closing: false,
             title: String::new(),
             queued_keys: Vec::new(),
         };
         let action = entry.map_or(Next::New(Template::Blank), Self::open_action);
-        if let Err(e) = app.perform(action, ctx) {
-            if app.editor.is_none() {
-                let _ = app.perform(Next::New(Template::Blank), ctx);
+        let opening = Self::prepare(action);
+        move |ctx| {
+            if let Err(e) = opening.map(|attach| attach(&mut app, ctx)) {
+                if app.editor.is_none() {
+                    let _ = app.perform(Next::New(Template::Blank), ctx);
+                }
+                app.message = Some(format!("{e:#}"));
             }
-            app.message = Some(format!("{e:#}"));
+            app
         }
-        app
     }
     fn open_action(path: PathBuf) -> Next {
         if path.is_dir() {
@@ -152,7 +188,14 @@ impl App {
         self.proof_history = None;
         self.edit_key = None;
         self.message = None;
-        if !e.reviewing && e.root.join(crate::project::revisions::FILE).is_file() {
+        if !e.has_target() {
+            self.prefs.sidebar = true;
+        }
+        if e.has_target()
+            && !e.is_typst()
+            && !e.reviewing
+            && e.root.join(crate::project::revisions::FILE).is_file()
+        {
             let result = crate::project::revisions::Revisions::load(&e.root).and_then(|set| {
                 if !set.pending.is_empty() {
                     e.set_review(true)?;
@@ -164,6 +207,11 @@ impl App {
         if e.reviewing {
             self.nav.review();
         }
+        self.groups = Default::default();
+        self.resources = Default::default();
+        self.groups.preset(view, &e.file, &e.main);
+        self.zoom_target = e.main.clone();
+        self.target_zooms.clear();
         self.editor = Some(e);
         self.view = view;
         self.focus = true;
@@ -171,44 +219,45 @@ impl App {
         self.tools = Default::default();
         self.format = None;
     }
-    fn perform(&mut self, action: Next, ctx: &Gui) -> Result<()> {
-        match action {
-            Next::New(t) => self.install(
-                Editor::from_draft(Draft::new(t)?, ctx)?,
-                if t == Template::Blank {
-                    View::Proof
-                } else {
-                    View::Split
-                },
-            ),
-            Next::Open(path) => {
-                self.install(Editor::open(&path, ctx)?, View::Split);
-                self.remember(&path);
-            }
-            Next::Folder(root) => {
-                let root = root.canonicalize()?;
-                if let Some(p) = draft::choose_main(&root)? {
-                    self.install(Editor::open_in(&p, Some(&root), ctx)?, View::Split);
-                    self.remember(&root);
+    // At launch the compiler can work during window creation. Opening a
+    // document in an existing window attaches it immediately.
+    fn prepare(action: Next) -> Result<impl FnOnce(&mut Self, &Gui)> {
+        let close = matches!(action, Next::Close);
+        let (draft, recent) = match action {
+            Next::New(t) => (Some(Draft::new(t)?), None),
+            Next::Open(path) => (None, Some(path)),
+            Next::Folder(root) => (None, Some(root.canonicalize()?)),
+            Next::Import(path) => (Some(Draft::from_archive(&path)?), Some(path)),
+            Next::Close => (None, None),
+        };
+        let pending = match (&draft, &recent) {
+            (Some(d), _) => Some(Editor::prepare(&d.entry, Some(&d.root))?),
+            (_, Some(path)) => Some(Editor::prepare(path, None)?),
+            _ => None,
+        };
+        Ok(move |app: &mut Self, ctx: &Gui| {
+            if let Some(attach) = pending {
+                let mut editor = attach(ctx);
+                let blank = draft.as_ref().is_some_and(|d| d.blank);
+                editor.untitled = draft;
+                app.install(editor, if blank { View::Proof } else { View::Split });
+                if let Some(path) = recent {
+                    app.remember(&path);
                 }
-            }
-            Next::Import(path) => {
-                if let Some(draft) = Draft::from_archive(&path)? {
-                    self.install(Editor::from_draft(draft, ctx)?, View::Split);
-                    self.remember(&path);
-                }
-            }
-            Next::Close => {
-                self.closing = true;
+            } else if close {
+                app.closing = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-        }
+        })
+    }
+    fn perform(&mut self, action: Next, ctx: &Gui) -> Result<()> {
+        Self::prepare(action)?(self, ctx);
         Ok(())
     }
     fn remember(&mut self, path: &std::path::Path) {
         match recent::update(Some(path)) {
             Ok(entries) => self.recent = entries,
-            Err(e) => self.message = Some(format!("无法更新最近打开记录 · {e}")),
+            Err(e) => self.message = Some(i18n::recent_error(e)),
         }
     }
     fn request(&mut self, action: Next, ctx: &Gui) -> Result<()> {
@@ -230,6 +279,7 @@ impl App {
         if open {
             self.nav.focus_panel();
         } else if let Some(e) = &self.editor
+            && self.groups.resource.is_none()
             && (!Target::on_paper(e, self.view, self.blank_start)
                 || self.blank_start
                 || e.inline.is_some()
@@ -253,7 +303,7 @@ impl App {
         }
     }
     fn save(&mut self, ctx: &Gui, as_new: bool) -> Result<bool> {
-        let e = self.editor.as_mut().context("没有可保存的稿件")?;
+        let e = self.editor.as_mut().context(Text::NoDocument.get())?;
         if !as_new && e.untitled.is_none() {
             e.flush()?;
             return Ok(true);
@@ -265,12 +315,16 @@ impl App {
         let picker = rfd::FileDialog::new();
         let target = if let Some(name) = is_project {
             picker
-                .set_title("保存完整工程 · 输入新的文件夹名称")
+                .set_title(Text::SaveProjectAs.get())
                 .set_file_name(name)
                 .save_file()
         } else {
             let name = if e.untitled.is_some() {
-                "未命名.tex".into()
+                if e.typst_source() {
+                    Text::UntitledTypst.get().into()
+                } else {
+                    Text::UntitledTex.get().into()
+                }
             } else {
                 e.file.file_name().unwrap_or_default().to_string_lossy()
             };
@@ -280,10 +334,10 @@ impl App {
                 picker
             };
             picker
-                .set_title("保存源文件")
+                .set_title(Text::SaveSource.get())
                 .set_file_name(name.as_ref())
                 .add_filter(
-                    "源文件",
+                    Text::SourceFile.get(),
                     &[e.file
                         .extension()
                         .and_then(|ext| ext.to_str())
@@ -313,6 +367,7 @@ impl App {
         {
             e.flush()?;
             let path = e.untitled.as_ref().unwrap().save_project(&target)?;
+            e.save_compile_preferences(&target.canonicalize()?)?;
             let mut saved = Editor::open_in(&path, Some(&target), ctx)?;
             saved.switch(&e.file)?;
             saved
@@ -333,7 +388,7 @@ impl App {
                     .parent()
                     .and_then(|p| p.canonicalize().ok())
                     .is_none_or(|p| !p.starts_with(&d.root))),
-                "请选择工作区以外的保存位置"
+                Text::OutsideWorkspace.get()
             );
             let text = if e.reviewing {
                 std::fs::read_to_string(e.root.join(&e.file))?
@@ -344,8 +399,8 @@ impl App {
             };
             draft::write_source(&target, &text)?;
             if e.untitled.is_none() && e.file != e.main {
-                e.status = format!("已另存为 {}", target.display());
-                if crate::project::is_tex(&target) {
+                e.status = i18n::saved_as(target.display());
+                if crate::project::is_tex(&target) || crate::project::is_typst(&target) {
                     self.remember(&target);
                 }
                 return Ok(true);
@@ -355,7 +410,7 @@ impl App {
         if e.reviewing {
             next.set_review(true)?;
         }
-        next.status = "已保存".into();
+        next.status = Text::Saved.get().into();
         let view = self.view;
         self.install(next, view);
         self.remember(&target);
@@ -373,23 +428,24 @@ impl App {
         Ok(true)
     }
     pub(crate) fn import_review(&mut self, zip: &std::path::Path) -> Result<()> {
-        let Some(package) = Draft::from_archive(zip)? else {
-            return Ok(());
-        };
-        let e = self.editor.as_mut().context("请先打开接收意见的工程")?;
+        let package = Draft::from_archive(zip)?;
+        let e = self
+            .editor
+            .as_mut()
+            .context(Text::OpenReviewProject.get())?;
         e.flush()?;
         ensure!(
             package.root.join(".lowerleaf/project-id").is_file()
                 && e.root.join(".lowerleaf/project-id").is_file()
                 && draft::project_id(&e.root)? == draft::project_id(&package.root)?,
-            "工程标识不同。请选择从当前工程导出的审阅 ZIP"
+            Text::WrongProject.get()
         );
         let other = crate::project::revisions::Revisions::load(&package.root)?;
         let changes = crate::project::revisions::Revisions::import(&e.root, &other)?;
         let notes = self.nav.import_notes(e, &package.root)?;
         e.set_review(true)?;
         self.nav.review();
-        self.message = Some(format!("已导入 {changes} 条段落建议、{notes} 条批注"));
+        self.message = Some(i18n::reviews_imported(changes, notes));
         Ok(())
     }
 

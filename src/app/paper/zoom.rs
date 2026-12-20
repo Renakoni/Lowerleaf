@@ -1,4 +1,5 @@
 use super::BLANK_SIZE;
+use crate::i18n::{self, Text};
 use crate::{
     app::{preferences::Zoom, theme::GREEN, toolbar::Icon},
     editor::Editor,
@@ -64,6 +65,9 @@ impl Zoom {
 }
 
 fn page_size(e: &Editor) -> Vec2 {
+    if let Some(size) = e.opening_sizes().and_then(|p| p.get(e.reading_page)) {
+        return (*size).into();
+    }
     if let Some(page) = e.edition.as_ref().and_then(|d| d.pages.get(e.reading_page)) {
         return page.size.into();
     }
@@ -73,16 +77,20 @@ fn page_size(e: &Editor) -> Vec2 {
     BLANK_SIZE
 }
 
-pub(super) fn control(ui: &mut Ui, zoom: &mut Zoom, e: &Editor, viewport: Vec2, compact: bool) {
+pub(super) fn control(
+    ui: &mut Ui,
+    zoom: &mut Zoom,
+    e: &Editor,
+    viewport: Vec2,
+    can_present: bool,
+) -> bool {
     let page = page_size(e);
     let scale = zoom.width(page, viewport) / page.x;
     let percent = (scale * 100.).round() as i32;
-    let label = match zoom {
-        Zoom::Width if !compact => "适合宽度".to_string(),
-        Zoom::Page if !compact => "适合整页".to_string(),
-        _ => format!("{percent}%"),
-    };
-    let (plus, minus) = if ui.memory(|m| m.top_modal_layer().is_none()) {
+    let label = format!("{percent}%");
+    let mut present = false;
+    let (plus, minus) = if !e.compilation.comparing && ui.memory(|m| m.top_modal_layer().is_none())
+    {
         ui.input_mut(|i| {
             (
                 i.consume_key(Modifiers::COMMAND, Key::Plus)
@@ -94,14 +102,15 @@ pub(super) fn control(ui: &mut Ui, zoom: &mut Zoom, e: &Editor, viewport: Vec2, 
         (false, false)
     };
     // The proof toolbar lays out its controls from right to left.
-    if Icon::ZoomIn.button(ui, "", "放大  Ctrl++", false).clicked() || plus {
+    if Icon::ZoomIn
+        .button(ui, "", Text::ZoomInHint.get(), false)
+        .clicked()
+        || plus
+    {
         zoom.step(scale, 1.);
     }
     let id = ui.make_persistent_id("zoom-menu");
-    let (rect, button) = ui.allocate_exact_size(
-        vec2(if compact { 57. } else { 80. }, 20.),
-        egui::Sense::click(),
-    );
+    let (rect, button) = ui.allocate_exact_size(vec2(58., 20.), egui::Sense::click());
     button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
     if button.hovered() || button.has_focus() || egui::Popup::is_id_open(ui.ctx(), id) {
         ui.painter()
@@ -122,28 +131,32 @@ pub(super) fn control(ui: &mut Ui, zoom: &mut Zoom, e: &Editor, viewport: Vec2, 
     ));
     let button = button
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("页面缩放  {percent}% · Ctrl + 滚轮"));
+        .on_hover_text(i18n::zoom_hint(percent));
     if button.clicked() {
         egui::Popup::toggle_id(ui.ctx(), id);
         ui.data_mut(|d| d.insert_temp(id, percent.to_string()));
     }
     if Icon::ZoomOut
-        .button(ui, "", "缩小  Ctrl+-", false)
+        .button(ui, "", Text::ZoomOutHint.get(), false)
         .clicked()
         || minus
     {
         zoom.step(scale, -1.);
     }
-    ui.visuals_mut().window_fill = Color32::WHITE;
-    ui.visuals_mut().window_stroke = egui::Stroke::new(1_f32, Color32::from_gray(223));
-    ui.visuals_mut().menu_corner_radius = 9.into();
+    // Popup creates a new layer with the app's dark defaults before drawing its children.
+    let frame = egui::Frame::popup(ui.style())
+        .fill(super::toolbar::SURFACE)
+        .stroke(egui::Stroke::new(1_f32, Color32::from_rgb(205, 214, 209)))
+        .corner_radius(8)
+        .inner_margin(6);
     egui::Popup::from_response(&button)
+        .frame(frame)
         .id(id)
         .open_memory(None)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .layout(egui::Layout::top_down_justified(egui::Align::LEFT))
         .align(egui::RectAlign::BOTTOM_START)
-        .width(button.rect.width())
+        .width(156.)
         .show(|ui| {
             *ui.visuals_mut() = egui::Visuals::light();
             ui.visuals_mut().override_text_color = Some(ink);
@@ -167,7 +180,8 @@ pub(super) fn control(ui: &mut Ui, zoom: &mut Zoom, e: &Editor, viewport: Vec2, 
                 if ui
                     .add_enabled(
                         value.is_some(),
-                        egui::Button::new(RichText::new("应用").color(GREEN)).frame(false),
+                        egui::Button::new(RichText::new(Text::ApplyZoom.get()).color(GREEN))
+                            .frame(false),
                     )
                     .clicked()
                     || enter
@@ -178,7 +192,7 @@ pub(super) fn control(ui: &mut Ui, zoom: &mut Zoom, e: &Editor, viewport: Vec2, 
             ui.data_mut(|d| d.insert_temp(id, input));
             ui.separator();
             egui::ScrollArea::vertical()
-                .max_height((ui.ctx().screen_rect().height() - 136.).clamp(100., 336.))
+                .max_height((ui.ctx().screen_rect().height() - 156.).clamp(100., 368.))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
@@ -190,8 +204,20 @@ pub(super) fn control(ui: &mut Ui, zoom: &mut Zoom, e: &Editor, viewport: Vec2, 
                                 choice = Some(mode);
                             }
                         };
-                        row(ui, Zoom::Width, "适合宽度".to_owned());
-                        row(ui, Zoom::Page, "适合整页".to_owned());
+                        row(ui, Zoom::Width, Text::FitWidth.get().to_owned());
+                        row(ui, Zoom::Page, Text::FitWholePage.get().to_owned());
+                        ui.separator();
+                        present = ui
+                            .add_enabled(
+                                can_present,
+                                egui::Button::selectable(
+                                    false,
+                                    RichText::new(Text::Presentation.get()).size(13.),
+                                )
+                                .shortcut_text("F5"),
+                            )
+                            .on_disabled_hover_text(Text::WaitToPresent.get())
+                            .clicked();
                         ui.separator();
                         for n in PRESETS {
                             row(ui, Zoom::Scale(n as f32 / 100.), format!("{n}%"));
@@ -200,7 +226,10 @@ pub(super) fn control(ui: &mut Ui, zoom: &mut Zoom, e: &Editor, viewport: Vec2, 
                 });
             if let Some(mode) = choice {
                 *zoom = mode;
+            }
+            if present || choice.is_some() {
                 egui::Popup::close_id(ui.ctx(), id);
             }
         });
+    present
 }

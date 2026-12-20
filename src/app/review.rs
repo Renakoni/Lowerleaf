@@ -1,3 +1,4 @@
+use crate::i18n::{self, Text};
 use crate::{
     app::editing::View,
     editor::Editor,
@@ -66,7 +67,7 @@ pub fn decisions(ui: &mut egui::Ui, enabled: bool) -> Option<bool> {
         if ui
             .add_enabled(
                 enabled,
-                egui::Button::new("接受")
+                egui::Button::new(Text::Accept.get())
                     .small()
                     .fill(crate::app::theme::GREEN),
             )
@@ -75,7 +76,7 @@ pub fn decisions(ui: &mut egui::Ui, enabled: bool) -> Option<bool> {
             decision = Some(true);
         }
         if ui
-            .add_enabled(enabled, egui::Button::new("拒绝").small())
+            .add_enabled(enabled, egui::Button::new(Text::Reject.get()).small())
             .clicked()
         {
             decision = Some(false);
@@ -85,7 +86,7 @@ pub fn decisions(ui: &mut egui::Ui, enabled: bool) -> Option<bool> {
 }
 
 fn change_list(ui: &mut egui::Ui, e: &mut Editor, view: &mut View) -> Result<()> {
-    ui.strong(format!("段落建议 · {}", e.revisions.pending.len()));
+    ui.strong(i18n::suggestion(e.revisions.pending.len()));
     let mut go = None;
     for c in &e.revisions.pending {
         let mark = e
@@ -143,15 +144,15 @@ impl Review {
         let text = &e.draft;
         let line = text
             .get(..r.start)
-            .context("选区已更新")?
+            .context(Text::SelectionChanged.get())?
             .matches('\n')
             .count()
             + 1;
         if r.is_empty() {
-            r = mapping::line_range(text, line).context("请选中要批注的文字")?;
+            r = mapping::line_range(text, line).context(Text::SelectComment.get())?;
         }
-        let quote = text.get(r.clone()).context("选区已更新")?;
-        ensure!(!quote.trim().is_empty(), "请选中要批注的文字");
+        let quote = text.get(r.clone()).context(Text::SelectionChanged.get())?;
+        ensure!(!quote.trim().is_empty(), Text::SelectComment.get());
         let selected = r.clone();
         let note = Note {
             id: uuid::Uuid::new_v4().to_string(),
@@ -173,7 +174,10 @@ impl Review {
     pub fn import(&mut self, e: &mut Editor, root: &Path) -> Result<usize> {
         let path = e.root.join(".lowerleaf/reviews.json");
         if path.try_exists()? {
-            ensure!(path.canonicalize()?.starts_with(&e.root), "批注位于工程外");
+            ensure!(
+                path.canonicalize()?.starts_with(&e.root),
+                Text::NotesOutside.get()
+            );
         }
         self.load(&path)?;
         let mut other = Self::default();
@@ -208,7 +212,7 @@ impl Review {
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()
-                .context("无法读取工程批注")?
+                .context(Text::NotesReadError.get())?
                 .unwrap_or_default();
             self.notes = notes;
             self.paper_notes.clear();
@@ -226,13 +230,13 @@ impl Review {
             fs::create_dir_all(parent)?;
             ensure!(
                 parent.canonicalize()?.starts_with(&e.root),
-                "批注目录位于工程外"
+                Text::NotesFolderOutside.get()
             );
             let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
             tmp.write_all(update.as_bytes())?;
             tmp.as_file().sync_all()?;
             tmp.persist_noclobber(path)
-                .context("批注文件已更新，请重试")?;
+                .context(Text::NotesChanged.get())?;
         }
         self.disk = Some(update);
         self.paper_notes.clear();
@@ -253,7 +257,7 @@ impl Review {
         if path.exists() {
             ensure!(
                 path.canonicalize()?.starts_with(&e.root),
-                "批注文件位于工程外"
+                Text::NotesFileOutside.get()
             );
         }
         self.load(&path)
@@ -347,55 +351,59 @@ impl Review {
         let composing = self.target.is_some();
         let mut open = true;
         let mut submit = false;
-        egui::Window::new(if composing { "添加批注" } else { "批注" })
-            .id(egui::Id::new((
-                "annotation",
-                &e.root,
-                &note.file,
-                &note.id,
-                note.line,
-                &note.quote,
-            )))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(260.)
-            .default_pos(
-                self.caret_screen
-                    .or_else(|| ctx.pointer_latest_pos())
-                    .unwrap_or(ctx.screen_rect().center())
-                    + egui::vec2(0., 5.),
-            )
-            .show(ctx, |ui| {
-                ui.set_max_width(330.);
-                ui.add(egui::Label::new(egui::RichText::new(&note.quote).italics()).truncate())
-                    .on_hover_text(&note.quote);
-                if composing {
-                    let response = ui.add(
-                        egui::TextEdit::multiline(&mut self.comment)
-                            .desired_rows(2)
-                            .hint_text("写下批注…"),
-                    );
-                    if std::mem::take(&mut self.focus_note) {
-                        response.request_focus();
-                    }
-                    submit = ui
-                        .add_enabled(
-                            !self.comment.trim().is_empty(),
-                            egui::Button::new("保存批注"),
-                        )
-                        .clicked();
-                } else {
-                    ui.label(&note.comment);
-                    submit = ui
-                        .small_button(if note.resolved {
-                            "重新打开"
-                        } else {
-                            "标为已解决"
-                        })
-                        .clicked();
+        egui::Window::new(if composing {
+            Text::AddComment.get()
+        } else {
+            Text::Comment.get()
+        })
+        .id(egui::Id::new((
+            "annotation",
+            &e.root,
+            &note.file,
+            &note.id,
+            note.line,
+            &note.quote,
+        )))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(260.)
+        .default_pos(
+            self.caret_screen
+                .or_else(|| ctx.pointer_latest_pos())
+                .unwrap_or(ctx.screen_rect().center())
+                + egui::vec2(0., 5.),
+        )
+        .show(ctx, |ui| {
+            ui.set_max_width(330.);
+            ui.add(egui::Label::new(egui::RichText::new(&note.quote).italics()).truncate())
+                .on_hover_text(&note.quote);
+            if composing {
+                let response = ui.add(
+                    egui::TextEdit::multiline(&mut self.comment)
+                        .desired_rows(2)
+                        .hint_text(Text::CommentHint.get()),
+                );
+                if std::mem::take(&mut self.focus_note) {
+                    response.request_focus();
                 }
-            });
+                submit = ui
+                    .add_enabled(
+                        !self.comment.trim().is_empty(),
+                        egui::Button::new(Text::SaveComment.get()),
+                    )
+                    .clicked();
+            } else {
+                ui.label(&note.comment);
+                submit = ui
+                    .small_button(if note.resolved {
+                        Text::Reopen.get()
+                    } else {
+                        Text::Resolve.get()
+                    })
+                    .clicked();
+            }
+        });
         if submit {
             let previous = self.notes.clone();
             if composing {
@@ -407,7 +415,7 @@ impl Review {
                     .notes
                     .iter_mut()
                     .find(|n| **n == note)
-                    .context("这条批注已更新，请重新打开")?;
+                    .context(Text::CommentChanged.get())?;
                 n.resolved = !n.resolved;
             }
             if let Err(err) = self.save(e, &e.root.join(".lowerleaf/reviews.json")) {
@@ -435,12 +443,12 @@ impl Review {
             ui.add_space(6.);
             ui.separator();
         }
-        ui.strong("批注");
+        ui.strong(Text::Comment.get());
         if ui
             .small_button(if self.target.is_some() {
-                "重新选取原文"
+                Text::ReselectOriginal.get()
             } else {
-                "为选区留言…"
+                Text::LeaveComment.get()
             })
             .clicked()
         {
@@ -455,7 +463,7 @@ impl Review {
             )?;
             self.capture(e, t.range)?;
         }
-        ui.checkbox(&mut self.resolved, "显示已解决");
+        ui.checkbox(&mut self.resolved, Text::ShowResolved.get());
         let mut jump = None;
         egui::ScrollArea::vertical()
             .id_salt("reviews")
@@ -492,7 +500,7 @@ impl Review {
                 e.inputs
                     .as_ref()
                     .is_some_and(|p| p.texts.contains_key(&n.file)),
-                "批注对应的文件已移走"
+                Text::CommentMoved.get()
             );
             e.flush()?;
             e.block = None;
@@ -512,7 +520,7 @@ impl Review {
                 }
                 e.jump = Some(range);
             } else {
-                anyhow::bail!("已打开文件。批注原文已改变或出现多次，无法唯一定位");
+                anyhow::bail!(Text::AmbiguousComment.get());
             }
         }
         Ok(())

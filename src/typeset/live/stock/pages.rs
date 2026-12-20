@@ -1,9 +1,10 @@
-//! Small, literal article bodies. Never pass arbitrary project text to the preview engine.
+//! Literal article bodies. Never pass arbitrary project text to the preview engine.
 use super::*;
 use crate::project::Inputs;
 use std::path::PathBuf;
 
 use crate::typeset::edition::View;
+use crate::typeset::edition::standby::write_layout;
 use crate::typeset::picture::{Placement, Replacement};
 
 #[derive(Clone)]
@@ -114,15 +115,12 @@ fn series<'a>(start: &str, lines: &mut impl Iterator<Item = &'a str>) -> Option<
             let (pair, rest) = row.strip_prefix('(')?.split_once(')')?;
             let (x, y) = pair.split_once(',')?;
             points += 1;
-            if points > 2048
-                || ![x, y].iter().all(|v| {
-                    let v = v.trim();
-                    v.len() <= 32
-                        && v.bytes()
-                            .all(|b| b.is_ascii_digit() || b".+-eE".contains(&b))
-                        && v.parse::<f64>().is_ok_and(f64::is_finite)
-                })
-            {
+            if ![x, y].iter().all(|v| {
+                let v = v.trim();
+                v.bytes()
+                    .all(|b| b.is_ascii_digit() || b".+-eE".contains(&b))
+                    && v.parse::<f64>().is_ok_and(f64::is_finite)
+            }) {
                 return None;
             }
             row = rest;
@@ -133,7 +131,6 @@ fn series<'a>(start: &str, lines: &mut impl Iterator<Item = &'a str>) -> Option<
 
 fn simple(s: &str) -> bool {
     !s.is_empty()
-        && s.len() < 80
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
@@ -164,7 +161,7 @@ fn article(inputs: &Inputs, main: &Path, edit: Option<(&Path, &str)>) -> Option<
     };
     let (head, tail) = source(main)?.split_once(r"\begin{document}")?;
     let (body, end) = tail.split_once(r"\end{document}")?;
-    if !end.trim().is_empty() || head.contains("^^") || head.len() > 1024 {
+    if !end.trim().is_empty() || head.contains("^^") {
         return None;
     }
     let pre: Vec<_> = head
@@ -210,9 +207,6 @@ fn article(inputs: &Inputs, main: &Path, edit: Option<(&Path, &str)>) -> Option<
             text.push_str(line);
         }
         text.push('\n');
-        if text.len() > 64 * 1024 {
-            return None;
-        }
     }
     let mut figure = None;
     let mut vector = false;
@@ -522,10 +516,10 @@ impl Specimen {
         };
         let mut machine = Machine::open(&s.root, &s.main, &s.inputs, &art, stop, None)?;
         let pages = machine.initial.as_ref().context("pages")?.1;
-        ensure!((2..=17).contains(&pages));
+        ensure!(pages >= 2);
         machine.close(stop)?;
         let path = machine.dir.path().join("worker.pdf");
-        ensure!(path.metadata()?.len() <= 8 * 1024 * 1024);
+        Edition::check_pdf_memory(&path)?;
         Ok(Self {
             inputs: s.inputs.clone(),
             pages,
@@ -578,7 +572,6 @@ struct Machine {
 }
 struct Press {
     last_chart: Option<Vec<u8>>,
-    chart_bytes: usize,
     pending: Option<View>,
     machine: Machine,
     count: u32,
@@ -600,16 +593,12 @@ impl Machine {
         let dir = tempfile::tempdir()?;
         if let Some(change) = prior {
             // The disk already contains the replacement. A cold start must
-            // reproduce the accepted page using the mirror's original bytes.
-            ensure!(change.before.len() <= 4 * 1024 * 1024);
+            // reproduce the accepted page using the mirror's original geometry.
             let file = art.figure.as_deref().context("original image")?;
-            fs::write(dir.path().join(file), change.before.as_slice())?;
+            write_layout(fs::File::create(dir.path().join(file))?, &change.before)?;
         } else if let Some(file) = &art.figure {
             let path = root.join(file);
-            ensure!(
-                fs::symlink_metadata(&path)?.is_file()
-                    && fs::metadata(&path)?.len() <= 4 * 1024 * 1024
-            );
+            ensure!(fs::symlink_metadata(&path)?.is_file());
             ensure!(inputs.same_dependencies(&Inputs::read(root, main)?));
             fs::copy(&path, dir.path().join(file))?;
             ensure!(inputs.same_dependencies(&Inputs::read(root, main)?));
@@ -628,10 +617,8 @@ impl Machine {
         let xe = engine == "xelatex";
         let src = format!("{compression}{}\n{}", art.header, include_str!("pages.tex"));
         fs::write(dir.path().join("worker.tex"), src)?;
-        let mut cmd = command(engine);
+        let mut cmd = crate::typeset::preview_command(engine);
         if xe {
-            #[cfg(windows)]
-            crate::typeset::texlive::font_cache(&mut cmd);
             cmd.arg("-output-driver=xdvipdfmx -q -E -z 0");
         }
         let mut child = ChildGuard(
@@ -715,6 +702,89 @@ impl Machine {
     }
 }
 
+// Only retain the tagged page description. There may be arbitrarily large
+// raster streams before or after it in the growing worker PDF.
+fn tagged_page(
+    mut file: fs::File,
+    offset: &mut u64,
+    tag: &[u8],
+    stop: &AtomicBool,
+) -> Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut bytes = [0u8; 65536];
+    let mut pos = file.seek(SeekFrom::Start(*offset))?;
+    let mut carry = 0;
+    let mut begin = None;
+    let mut marker = None;
+    let mut progress = Instant::now();
+    loop {
+        ensure!(!stop.load(Ordering::Relaxed));
+        let n = file.read(&mut bytes[carry..])?;
+        if n == 0 {
+            ensure!(
+                progress.elapsed() < Duration::from_secs(2),
+                "waiting for page stream"
+            );
+            thread::sleep(Duration::from_millis(3));
+            continue;
+        }
+        progress = Instant::now();
+        let window = &bytes[..carry + n];
+        let base = pos - carry as u64;
+        if marker.is_none() {
+            let at = window.windows(tag.len()).position(|s| s == tag);
+            let prefix = &window[..at.unwrap_or(window.len())];
+            if let Some(i) = prefix.windows(8).rposition(|s| s == b"\nstream\n") {
+                begin = Some(base + i as u64 + 8);
+            }
+            marker = at.map(|i| base + i as u64);
+        }
+        if let Some(at) = marker {
+            let skip = (at + tag.len() as u64).saturating_sub(base) as usize;
+            if let Some(i) = window[skip..].windows(10).position(|s| s == b"\nendstream") {
+                let begin = begin.context("stream start")?;
+                let end = base + (skip + i) as u64;
+                // All bytes already present belong to this or an earlier request.
+                *offset = file.metadata()?.len();
+                file.seek(SeekFrom::Start(begin))?;
+                let len = usize::try_from(end - begin)?;
+                let mut page = Vec::new();
+                page.try_reserve_exact(len)?;
+                page.resize(len, 0);
+                file.read_exact(&mut page)?;
+                let index = usize::try_from(at - begin)?;
+                page.drain(index..index + tag.len());
+                return Ok(page);
+            }
+        }
+        pos += n as u64;
+        let end = window.len();
+        carry = end.min(tag.len().max(10) - 1);
+        bytes.copy_within(end - carry..end, 0);
+    }
+}
+
+#[test]
+fn page_after_large_rasters_and_split_stream_markers() -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = tempfile::tempfile()?;
+    let mut offset = 0;
+    let stop = AtomicBool::new(false);
+    let tag = b"%LLPAGE2:3\n";
+    for (prefix, edge) in [(72 << 20, 4), (65536, 15), (65536, 27)] {
+        file.seek(SeekFrom::Start(offset + prefix - edge))?;
+        file.write_all(b"\nstream\nq\n%LLPAGE2:3\nQ\nendstream\n")?;
+        file.write_all(b"\nstream\ntrailing bytes\nendstream\n")?;
+        let end = file.stream_position()?;
+        assert_eq!(
+            tagged_page(file.try_clone()?, &mut offset, tag, &stop)?,
+            b"q\nQ"
+        );
+        assert_eq!(offset, end);
+    }
+    Ok(())
+}
+
 impl Press {
     fn open(req: &Request, ready: Option<Machine>, stop: &AtomicBool) -> Result<Self> {
         let art = &req.old;
@@ -730,7 +800,6 @@ impl Press {
         let baseline = Baseline::read(req)?;
         let mut press = Self {
             last_chart: None,
-            chart_bytes: 0,
             pending: None,
             machine,
             count: 0,
@@ -751,7 +820,7 @@ impl Press {
             return false;
         }
         // The machine still has the file that was present during startup.
-        // Subsequent image edits use content names. A text edit starts fresh.
+        // Subsequent image edits use fresh names. A text edit starts fresh.
         if self.last_chart.is_some() {
             return matches!(req.source, Source::Picture(..))
                 && self.page == req.page
@@ -795,7 +864,6 @@ impl Press {
     }
 
     fn typeset(&mut self, body: &str, stop: &AtomicBool) -> Result<Vec<u8>> {
-        use std::io::{Seek, SeekFrom};
         // Use the first page stream only for the exact text that produced it.
         let (number, n) =
             if let Some((_, n)) = self.machine.initial.take().filter(|(old, _)| old == body) {
@@ -804,7 +872,7 @@ impl Press {
                 self.count += 1;
                 (self.count, self.machine.run(body, self.count, stop)?)
             };
-        ensure!(n > self.page && n <= 16);
+        ensure!(n > self.page);
         let path = self.machine.dir.path().join("worker.pdf");
         let tag = format!("LLPAGE{number}:{}", self.page + 1);
         let tag = if self.machine.xe {
@@ -813,29 +881,11 @@ impl Press {
             format!("%{tag}\n")
         }
         .into_bytes();
-        let mut chunk = Vec::new();
         let start = Instant::now();
         loop {
             ensure!(start.elapsed() < Duration::from_secs(2) && !stop.load(Ordering::Relaxed));
-            if let Ok(mut file) = fs::File::open(&path) {
-                file.seek(SeekFrom::Start(self.offset))?;
-                file.take(12 * 1024 * 1024).read_to_end(&mut chunk)?;
-                self.offset += chunk.len() as u64;
-                ensure!(self.offset < 64 * 1024 * 1024);
-                if let Some(at) = chunk.windows(tag.len()).position(|s| s == tag)
-                    && let Some(tail) = chunk[at..].windows(10).position(|s| s == b"\nendstream")
-                {
-                    let first = chunk[..at]
-                        .windows(8)
-                        .rposition(|s| s == b"\nstream\n")
-                        .context("start")?
-                        + 8;
-                    chunk.truncate(at + tail);
-                    chunk.drain(at..at + tag.len());
-                    return Ok(chunk.split_off(first));
-                }
-                self.offset -= chunk.len() as u64;
-                chunk.clear();
+            if let Ok(file) = fs::File::open(&path) {
+                return tagged_page(file, &mut self.offset, &tag, stop);
             }
             thread::sleep(Duration::from_millis(3));
         }
@@ -870,24 +920,29 @@ impl Press {
         bytes: &[u8],
         stop: &Arc<AtomicBool>,
     ) -> Result<Placement> {
-        use sha2::{Digest, Sha256};
         let asset = req.old.figure.as_ref().context("figure")?;
         let (_, ext) = asset.split_once('.').context("suffix")?;
-        let new = format!("LL{:x}.{ext}", Sha256::digest(bytes));
-        ensure!(!asset.eq_ignore_ascii_case(&new));
+        let mut file = tempfile::Builder::new()
+            .prefix("LL")
+            .suffix(&format!(".{ext}"))
+            .tempfile_in(self.machine.dir.path())?;
+        let new = file
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("picture")?;
         // A caption or label may itself contain the exact file name.
         let mut body = String::new();
         for line in req.old.body.split_inclusive('\n') {
             if width(line.trim()) == Some(asset.as_str()) {
-                body.push_str(&line.replace(asset, &new));
+                body.push_str(&line.replace(asset, new));
             } else {
                 body.push_str(line);
             }
         }
         ensure!(body != req.old.body);
-        self.chart_bytes += bytes.len();
-        ensure!(self.chart_bytes <= 32 * 1024 * 1024);
-        fs::write(self.machine.dir.path().join(new), bytes)?;
+        write_layout(&mut file, bytes)?;
+        let _path = file.into_temp_path();
         let data = self.typeset(&body, stop)?;
         let need = resources(&data, &self.baseline.font, self.baseline.stride)?;
         let (_, stream, original) = self
@@ -1150,11 +1205,7 @@ pub(super) struct Trial {
 }
 
 fn eligible(inputs: &Inputs) -> bool {
-    inputs.texts.len() <= 16
-        && inputs.dirs.len() <= 32
-        && inputs.paths().take(33).count() <= 32
-        && inputs.texts.keys().all(|p| crate::project::is_tex(p))
-        && inputs.texts.values().map(String::len).sum::<usize>() <= 65536
+    inputs.texts.keys().all(|p| crate::project::is_tex(p))
 }
 
 impl Trial {
@@ -1169,14 +1220,7 @@ impl Trial {
             return None;
         }
         let old = article(inputs, main, None)?;
-        // Avoid loading a large raster twice during startup. Use the
-        // second slot for paragraphs which need no image decoding.
-        let large = old
-            .figure
-            .as_ref()
-            .and_then(|s| inputs.asset_size(Path::new(s)))
-            .is_some_and(|size| size >= 1024 * 1024);
-        let reading = (!large && !old.header.contains(r"\usepackage{pgfplots}"))
+        let reading = (!old.header.contains(r"\usepackage{pgfplots}"))
             .then(|| Arc::new(AtomicBool::new(true)));
         let start = Start {
             reading: reading.clone(),
@@ -1197,11 +1241,9 @@ impl Trial {
 
 fn pair(main: &Path, doc: &Edition, edit: (&Path, &str)) -> Option<(Article, String)> {
     let inputs = &doc.inputs;
-    if doc.pages.len() > 16
-        || edit.1.len() > 65536
-        || !eligible(inputs)
+    if !eligible(inputs)
         || !inputs.texts.contains_key(edit.0)
-        || doc.pdf.metadata().ok()?.len() > 8 * 1024 * 1024
+        || Edition::check_pdf_memory(&doc.pdf).is_err()
     {
         return None;
     }
@@ -1225,8 +1267,8 @@ impl super::super::Live {
         main: &Path,
         after: &Arc<Inputs>,
     ) -> Option<impl FnMut(&Replacement) -> Option<Placement> + use<>> {
-        let channel = self.resident.as_ref()?.trial.worker.as_ref()?.edits.clone();
-        if doc.pages.len() > 16 || !eligible(&doc.inputs) {
+        let channel = self.resident.trial.worker.as_ref()?.edits.clone();
+        if !eligible(&doc.inputs) {
             return None;
         }
         let old = article(&doc.inputs, main, None)?;
@@ -1254,13 +1296,11 @@ impl super::super::Live {
     }
 
     pub(crate) fn has_page_worker(&self) -> bool {
-        self.resident
-            .as_ref()
-            .is_some_and(|r| r.trial.worker.is_some())
+        self.resident.trial.worker.is_some()
     }
 
     pub fn can_repage(&self, main: &Path, doc: &Edition, edit: (&Path, &str)) -> bool {
-        self.resident.is_some() && pair(main, doc, edit).is_some()
+        pair(main, doc, edit).is_some()
     }
 
     pub fn article(
@@ -1272,7 +1312,7 @@ impl super::super::Live {
         page: usize,
         edit: (&Path, &str),
     ) -> Option<ColorImage> {
-        let worker = self.resident.as_mut()?;
+        let worker = &mut self.resident;
         let trial = &mut worker.trial;
         if trial.last != self.serial {
             trial.last = self.serial;

@@ -3,11 +3,13 @@
 //! Check the original bytes. Comparing parsed numbers would round PDF reals.
 use anyhow::{Context, Result, ensure};
 use lopdf::{Document, Object, ObjectId, xref::XrefEntry};
-use std::{cell::Cell, collections::HashMap, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
 
 fn offsets(doc: &Document) -> Result<Vec<(usize, u32)>> {
-    // Bound the cost of walking the reference graph as well as file size.
-    ensure!(doc.reference_table.entries.len() <= 8192);
     ensure!(
         !doc.trailer.has(b"Encrypt") && !doc.trailer.has(b"Prev") && !doc.trailer.has(b"XRefStm")
     );
@@ -57,41 +59,54 @@ fn without_info(doc: &Document, container: u32, info: u32) -> Result<Vec<u8>> {
 }
 
 mod alphabet;
+// Count every incoming edge, but expand each reachable object only once.
+fn references(doc: &Document) -> Result<HashMap<ObjectId, usize>> {
+    let mut counts = HashMap::new();
+    let mut pending: Vec<_> = doc.trailer.iter().map(|(_, v)| v).collect();
+    while let Some(value) = pending.pop() {
+        match value {
+            Object::Array(items) => pending.extend(items),
+            Object::Dictionary(dict) => pending.extend(dict.iter().map(|(_, v)| v)),
+            Object::Stream(s) => pending.extend(s.dict.iter().map(|(_, v)| v)),
+            Object::Reference(id) => {
+                let n = counts.entry(*id).or_insert(0);
+                *n += 1;
+                if *n == 1 {
+                    pending.push(doc.objects.get(id).context("missing PDF reference")?);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(counts)
+}
+
 fn pages(
     mut doc: Document,
     changes: &[ObjectId],
     info: ObjectId,
     count: usize,
-    font: &alphabet::Subset,
+    packed: &alphabet::Packed,
 ) -> Result<Vec<(usize, ObjectId)>> {
     // A stream referenced by two pages, an appearance or a form is not private.
-    let refs = changes
-        .iter()
-        .chain(&font.private)
-        .map(|&id| (id, Cell::new(0)))
-        .collect::<HashMap<_, _>>();
-    let metadata = Cell::new(0);
-    let reachable = doc.traverse_objects(|obj| {
-        if let Object::Reference(id) = obj {
-            if *id == info {
-                metadata.set(metadata.get() + 1);
-            }
-            if let Some(n) = refs.get(&*id) {
-                n.set(n.get() + 1);
-            }
-        }
-    });
-    ensure!(metadata.get() == 1 && refs.values().all(|n| n.get() == 1));
-    ensure!(font.containers.iter().all(|id| !reachable.contains(id)));
+    let mut refs = references(&doc)?;
+    ensure!(refs.get(&info) == Some(&1));
+    ensure!(
+        changes
+            .iter()
+            .chain(&packed.private)
+            .all(|id| refs.get(id) == Some(&1))
+    );
+    ensure!(packed.containers.iter().all(|id| !refs.contains_key(id)));
     doc.get_dictionary(info)?;
     // Never ignore an object stream or xref stream if the page tree itself
     // can reach it as a resource.
     if let Some(XrefEntry::Compressed { container, .. }) = doc.reference_table.get(info.0) {
-        ensure!(!reachable.contains(&(*container, 0)));
+        ensure!(!refs.contains_key(&(*container, 0)));
     }
     for (&id, entry) in &doc.reference_table.entries {
         if matches!(*entry,XrefEntry::Normal {offset,..} if offset as usize==doc.xref_start) {
-            ensure!(!reachable.contains(&(id, 0)));
+            ensure!(!refs.contains_key(&(id, 0)));
         }
     }
     let pages = doc.get_pages();
@@ -99,6 +114,7 @@ fn pages(
     // Do not follow shared arrays. The owning page must refer to this
     // stream directly, either alone or in a one-element inline array.
     let mut targets = Vec::new();
+    let modified: HashSet<_> = changes.iter().copied().collect();
     for (i, &id) in pages.values().enumerate() {
         let Ok(value) = doc.get_dictionary(id)?.get(b"Contents") else {
             continue;
@@ -108,9 +124,10 @@ fn pages(
             _ => value,
         };
         if let Ok(content) = direct.as_reference()
-            && let Some(n) = refs.get(&content)
+            && modified.contains(&content)
         {
-            ensure!(n.replace(0) == 1);
+            // A malformed page tree can list the same page twice.
+            ensure!(refs.remove(&content) == Some(1));
             let stream = doc.get_object(content)?.as_stream()?;
             ensure!(
                 stream
@@ -119,16 +136,59 @@ fn pages(
                     .all(|(key, _)| matches!(key.as_slice(), b"Length" | b"Filter"))
             );
             targets.push((i, content));
+            // Poppler draws annotation appearances. Only cut this edge on
+            // pages we are going to extract again, never on retained pages.
+            if !packed.extra.is_empty() {
+                doc.get_dictionary_mut(id)?.remove(b"Annots");
+            }
         }
     }
     ensure!(targets.len() == changes.len());
+    if !packed.extra.is_empty() {
+        // A bookmark or a named destination can move with the text. Cut
+        // navigation roots only in this disposable analysis graph. Shared
+        // dependencies must remain reachable through their other owners.
+        let root = doc.trailer.get(b"Root")?.as_reference()?;
+        ensure!(refs.get(&root) == Some(&1));
+        let destinations = doc
+            .catalog()?
+            .get_deref(b"Names", &doc)
+            .and_then(Object::as_dict)
+            .is_ok_and(|n| n.len() == 1 && n.has(b"Dests"));
+        let catalog = doc.catalog_mut()?;
+        catalog.remove(b"Outlines");
+        if destinations {
+            catalog.remove(b"Names");
+        }
+        let retained = references(&doc)?;
+        ensure!(
+            packed.extra.iter().all(|id| !retained.contains_key(id)),
+            "shared resource"
+        );
+    }
     Ok(targets)
 }
 
-pub(super) fn changed(previous: &Path, current: &Path, count: usize) -> Result<Vec<usize>> {
+pub(super) fn changed(
+    previous: &Path,
+    current: &Path,
+    count: usize,
+    words: usize,
+) -> Result<Vec<usize>> {
     let read = |p: &Path| -> Result<_> {
-        ensure!(fs::metadata(p)?.len() <= 16 * 1024 * 1024);
+        super::Edition::check_pdf_memory(p)?;
         let bytes = fs::read(p)?;
+        // Dense vector art can cost more to parse twice than the text it
+        // would save. Estimate that cost before loading either object graph.
+        // This raw count is a scheduling hint only, never a reuse proof.
+        ensure!(
+            bytes
+                .windows(4)
+                .filter(|w| *w == b" 0 R")
+                .nth(words / 4)
+                .is_none(),
+            "dense PDF"
+        );
         let doc = Document::load_mem(&bytes)?;
         let index = offsets(&doc)?;
         Ok((bytes, doc, index))
@@ -174,8 +234,8 @@ pub(super) fn changed(previous: &Path, current: &Path, count: usize) -> Result<V
         }
         changes.push((id, 0));
     }
-    let font = alphabet::isolate(&a, &b, &mut changes)?;
-    let targets = pages(a, &changes, info, count, &font)?;
-    ensure!(targets == pages(b, &changes, info, count, &font)?);
+    let packed = alphabet::isolate(&a, &b, &mut changes)?;
+    let targets = pages(a, &changes, info, count, &packed)?;
+    ensure!(targets == pages(b, &changes, info, count, &packed)?);
     Ok(targets.into_iter().map(|(index, _)| index).collect())
 }

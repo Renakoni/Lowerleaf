@@ -38,7 +38,7 @@ pub(super) fn changed(
             && b[1] >= 0.
             && b[2] <= size[0] * density
             && b[3] <= size[1] * density)
-            .then(|| ink::draw(t.old, b, new, density));
+            .then(|| ink::draw(t.old, b, new, density))?;
     }
     // An italic glyph can overhang its nominal word box on either side.
     let original = ink::area(t, old, density)?;
@@ -103,11 +103,11 @@ pub(super) fn changed(
     {
         let stable = unchanged(prefix, common, old, &new, rect);
         new.retain(|g| overlaps(g.bounds, cut));
-        let mut frame = ink::draw(erase, rect, new, density);
+        let mut frame = ink::draw(erase, rect, new, density)?;
         retain(&mut frame, t, rect, &stable);
         return Some(frame);
     }
-    Some(ink::draw(erase_all, b, new, density))
+    ink::draw(erase_all, b, new, density)
 }
 
 // Copy old pixels only for unchanged glyphs clear of both sets of
@@ -160,7 +160,11 @@ fn retain(frame: &mut Frame, t: &Target, rect: Box2, stable: &[u8]) {
     let proof = &proof.pixels;
     let width = frame.image.width();
     let end = (x + width).min(old[2]).min(proof.width());
-    for (j, line) in frame.image.pixels.chunks_exact_mut(width).enumerate() {
+    for (j, line) in std::sync::Arc::make_mut(&mut frame.image)
+        .pixels
+        .chunks_exact_mut(width)
+        .enumerate()
+    {
         let row = y + j;
         if row < old[1] || row >= old[3] || row >= proof.height() {
             continue;

@@ -67,7 +67,7 @@ fn repack(old: &Face<'_>, local: &Face<'_>, ids: &BTreeSet<u16>) -> Result<Vec<u
     let mut offsets = Vec::new();
     let mut advances = Vec::new();
     for i in 0..n {
-        offsets.extend_from_slice(&(outlines.len() as u32).to_be_bytes());
+        offsets.extend_from_slice(&u32::try_from(outlines.len())?.to_be_bytes());
         let id = GlyphId(i);
         let (bytes, (width, left)) = if ids.contains(&i) {
             let new = b.get(id)?;
@@ -79,12 +79,11 @@ fn repack(old: &Face<'_>, local: &Face<'_>, ids: &BTreeSet<u16>) -> Result<Vec<u
             (a.get(id)?, metrics(old, id)?)
         };
         outlines.extend_from_slice(bytes);
-        ensure!(outlines.len() <= 12 * 1024 * 1024);
         outlines.resize(outlines.len().next_multiple_of(2), 0);
         advances.extend_from_slice(&width.to_be_bytes());
         advances.extend_from_slice(&left.to_be_bytes());
     }
-    offsets.extend_from_slice(&(outlines.len() as u32).to_be_bytes());
+    offsets.extend_from_slice(&u32::try_from(outlines.len())?.to_be_bytes());
     let raw = old.raw_face();
     let mut out = raw
         .data
@@ -103,7 +102,6 @@ fn repack(old: &Face<'_>, local: &Face<'_>, ids: &BTreeSet<u16>) -> Result<Vec<u
         };
         let offset = out.len();
         out.extend_from_slice(bytes);
-        ensure!(out.len() <= 16 * 1024 * 1024);
         out.resize(out.len().next_multiple_of(4), 0);
         if &tag == b"head" {
             ensure!(bytes.len() >= 54);
@@ -117,8 +115,8 @@ fn repack(old: &Face<'_>, local: &Face<'_>, ids: &BTreeSet<u16>) -> Result<Vec<u
         let at = 12 + 16 * i + 4;
         let checksum = sum(&out[offset..]);
         out[at..at + 4].copy_from_slice(&checksum.to_be_bytes());
-        out[at + 4..at + 8].copy_from_slice(&(offset as u32).to_be_bytes());
-        out[at + 8..at + 12].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+        out[at + 4..at + 8].copy_from_slice(&u32::try_from(offset)?.to_be_bytes());
+        out[at + 8..at + 12].copy_from_slice(&u32::try_from(bytes.len())?.to_be_bytes());
     }
     let at = start.context("head")?;
     let adjustment = 0xb1b0afbau32.wrapping_sub(sum(&out));
@@ -148,7 +146,7 @@ pub(super) fn supply(
     };
     let dir = PathBuf::from(std::env::var_os("WINDIR").context("system fonts")?).join("Fonts");
     let path = dir.join(file);
-    ensure!(path.is_absolute() && path.metadata()?.len() <= 64 * 1024 * 1024);
+    ensure!(path.is_absolute());
     let data = fs::read(path)?;
     let local = Face::parse(&data, 0).ok().context("system font")?;
     ensure!(
@@ -162,7 +160,7 @@ pub(super) fn supply(
     let id = desc.get(b"FontFile2")?.as_reference()?;
     let src = pdf.get_object(id)?.as_stream()?;
     let plain = src.get_plain_content()?;
-    ensure!(plain.len() <= 8 * 1024 * 1024 && plain.starts_with(&[0, 1, 0, 0]));
+    ensure!(plain.starts_with(&[0, 1, 0, 0]));
     let old = Face::parse(&plain, 0).ok().context("embedded font")?;
     ensure!(
         old.units_per_em() == local.units_per_em()

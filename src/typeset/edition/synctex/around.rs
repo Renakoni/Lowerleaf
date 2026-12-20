@@ -92,8 +92,8 @@ impl Edition {
         {
             return None;
         }
-        let top = lines[n - 1].y + lines[n - 1].depth as f32;
-        let bottom = normal.y - normal.height as f32;
+        let top = lines[n - 1].y + lines[n - 1].depth;
+        let bottom = normal.y - normal.height;
         if bottom <= top {
             return None;
         }
@@ -102,8 +102,12 @@ impl Edition {
         let mut command = format!("\\tolerance=9999\\relax\\parshape={} ", n + 1);
         command.push_str(&format!("{}sp {}sp ", offset, first.width).repeat(n));
         command.push_str(&format!("0sp {}sp\\relax ", normal.width));
-        let band =
-            [first.x, first.x + first.width as f32, (top + bottom) * 0.5].map(|x| x / 65781.76);
+        let band = [
+            first.x,
+            first.x + first.width as f32,
+            (top + bottom) as f32 * 0.5,
+        ]
+        .map(|x| x / 65781.76);
         Some(Wrap {
             context,
             count: lines.len(),

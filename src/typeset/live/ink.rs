@@ -1,7 +1,8 @@
 //! Rasterize each size and subpixel phase once per font within an engine session.
 mod coverage;
 use super::{
-    Box2, Color32, ColorImage, Font, FontArc, Frame, GlyphId, PxScale, Target, overlaps, union,
+    Box2, Color32, ColorImage, Font, FontArc, Frame, GlyphId, PxScale, Surface, Target, overlaps,
+    union,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -56,6 +57,18 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    fn samples(&self, [x, y]: [i32; 2]) -> impl Iterator<Item = ((usize, usize), u8)> {
+        let l = self.bounds[0] as i32 + x;
+        let t = self.bounds[1] as i32 + y;
+        let w = self.mask.width;
+        self.mask.alpha.iter().enumerate().map(move |(i, &a)| {
+            (
+                ((l + (i % w) as i32) as usize, (t + (i / w) as i32) as usize),
+                a,
+            )
+        })
+    }
+
     pub(super) fn same_stamp(&self, other: &Self) -> bool {
         self.origin == other.origin
             && self.bounds == other.bounds
@@ -80,7 +93,10 @@ struct Key {
 }
 
 #[derive(Default)]
-pub(super) struct Cache(HashMap<Key, Arc<Mask>>);
+pub(super) struct Cache {
+    masks: HashMap<Key, Arc<Mask>>,
+    bytes: usize,
+}
 
 impl Cache {
     pub(super) fn place(
@@ -112,17 +128,19 @@ impl Cache {
             scale: [scale.x.to_bits(), scale.y.to_bits()],
             phase,
         };
-        let mask = if let Some(mask) = self.0.get(&key) {
+        let mask = if let Some(mask) = self.masks.get(&key) {
             mask.clone()
         } else {
             let mask = Arc::new(coverage::render(face, id, scale, phase)?);
-            let area = mask.alpha.len();
-            if area <= 4096 {
-                if self.0.len() >= 2048 {
-                    self.0.clear();
-                }
-                self.0.insert(key, mask.clone());
+            // Account for the whole cache in page-sized units. A large
+            // glyph can be reused just like a run of small characters.
+            let size = mask.alpha.len() + size_of::<Mask>() + size_of::<(Key, Arc<Mask>)>();
+            if self.bytes + size > super::Edition::RASTER_EDGE.pow(2) {
+                self.masks.clear();
+                self.bytes = 0;
             }
+            self.bytes += size;
+            self.masks.insert(key, mask.clone());
             mask
         };
         let l = x.floor() + mask.offset[0];
@@ -141,26 +159,48 @@ impl Cache {
     }
 }
 
-pub(super) fn rule(bounds: Box2, [x, y]: [f32; 2], density: f32) -> Option<Placed> {
+fn pixels<T: Copy>(width: usize, height: usize, fill: T) -> Option<Vec<T>> {
+    let n = width.checked_mul(height)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(n).ok()?;
+    data.resize(n, fill);
+    Some(data)
+}
+
+pub(super) fn rule(bounds: Box2, [x, y]: [f32; 2], density: f32, xdv: bool) -> Option<Placed> {
     let [l, t, r, b] = bounds;
     let origin = [l + x, t + y];
-    let start = origin[0] * density;
-    let [l, t, r, b] = [l + x, t + y, r + x, b + y].map(|v| (v * density).round());
-    let width = (r - l) as usize;
-    let height = ((b - t) as usize).max(1);
-    if width == 0 || width > 4096 || height > 8 {
+    // The PDF decoder supplies horizontal strokes. xdvipdfmx's
+    // pdf_dev_set_rule fills a rectangle above 5 bp and otherwise
+    // strokes along the longer axis, starting at the bottom left.
+    let solid = xdv && (r - l).min(b - t) > 5.;
+    let vertical = xdv && b - t >= r - l;
+    let raw = [l + x, t + y, r + x, b + y].map(|v| v * density);
+    let [l, t, r, b] = raw.map(f32::round);
+    let gap = if vertical { raw[3] - b } else { l - raw[0] };
+    let cap = !solid && gap > 0.;
+    let left = if cap && !vertical { l - 1. } else { l };
+    let width = ((r - left) as usize).max(usize::from(vertical));
+    let height = ((b - t) as usize)
+        .max(usize::from(!vertical))
+        .checked_add(usize::from(cap && vertical))?;
+    if width == 0 || height == 0 {
         return None;
     }
-    // A horizontal stroke whose left cap is snapped right can leave
-    // one or two of sixteen AA samples in the preceding column.
-    let left = start.floor();
-    let width = width + usize::from(left < l);
-    let mut alpha = vec![255; width * height];
-    if left < l {
-        for row in alpha.chunks_exact_mut(width) {
-            row[0] = 0;
+    let mut alpha = pixels(width, height, 255)?;
+    // A snapped start cap can leave one or two of sixteen AA samples.
+    if cap {
+        let sample = if gap > 0.25 { 11 } else { 4 };
+        if vertical {
+            let last = alpha.len() - width;
+            alpha[last..].fill(0);
+            alpha[last] = sample;
+        } else {
+            for row in alpha.chunks_exact_mut(width) {
+                row[0] = 0;
+            }
+            alpha[0] = sample;
         }
-        alpha[0] = if start - left < 0.75 { 11 } else { 4 };
     }
     let mask = Arc::new(Mask {
         offset: [0., 0.],
@@ -168,10 +208,43 @@ pub(super) fn rule(bounds: Box2, [x, y]: [f32; 2], density: f32) -> Option<Place
         alpha,
     });
     Some(Placed {
-        bounds: [left, t, r, t + height as f32],
+        bounds: [left, t, left + width as f32, t + height as f32],
         origin,
         mask,
     })
+}
+
+// A radical's bar can gain or lose a pixel in thickness across a page
+// break. Remove its own samples, preserving overlapping ink on the cap.
+pub(super) fn move_rule(
+    image: &mut ColorImage,
+    bounds: Box2,
+    copied: [i32; 2],
+    origin: [f32; 2],
+    density: f32,
+) {
+    let (Some(before), Some(after)) = (
+        rule(bounds, [0.; 2], density, false),
+        rule(bounds, origin, density, false),
+    ) else {
+        return;
+    };
+    let inside = |(x, y): (usize, usize)| x < image.width() && y < image.height();
+    if !after.samples([0; 2]).all(|(p, _)| inside(p))
+        || !before
+            .samples(copied)
+            .all(|(p, a)| inside(p) && (a < 255 || image[p] == Color32::BLACK))
+    {
+        return;
+    }
+    for (p, a) in before.samples(copied) {
+        if image[p] == Color32::from_gray(255 - a) {
+            image[p] = Color32::WHITE;
+        }
+    }
+    for (p, a) in after.samples([0; 2]) {
+        image[p] = Color32::from_gray(255 - black_over(255 - image[p].r(), a));
+    }
 }
 
 pub(super) fn area(t: &Target, glyphs: &[Placed], density: f32) -> Option<Box2> {
@@ -204,7 +277,7 @@ pub(super) fn area(t: &Target, glyphs: &[Placed], density: f32) -> Option<Box2> 
         return None;
     }
     let (w, h) = ((b[2] - b[0]) as usize, (b[3] - b[1]) as usize);
-    if w == 0 || h == 0 || w.checked_mul(h)? > 4_000_000 {
+    if w == 0 || h == 0 {
         return None;
     }
     Some(b)
@@ -212,7 +285,7 @@ pub(super) fn area(t: &Target, glyphs: &[Placed], density: f32) -> Option<Box2> 
 
 pub(super) fn compose(t: &Target, glyphs: Vec<Placed>, density: f32) -> Option<Frame> {
     let b = area(t, &glyphs, density)?;
-    Some(draw(t.old, b, glyphs, density))
+    draw(t.old, b, glyphs, density)
 }
 
 // The page renderer accumulates alpha before compositing onto white.
@@ -223,27 +296,138 @@ fn black_over(a: u8, b: u8) -> u8 {
     (a + b - ((p + (p >> 8) + 128) >> 8)) as u8
 }
 
-pub(super) fn draw(old: Box2, b: Box2, glyphs: Vec<Placed>, density: f32) -> Frame {
+#[test]
+fn moved_radical_keeps_the_stem_and_resnaps_its_bar() {
+    let mut image = ColorImage::filled([18, 5], Color32::WHITE);
+    image[(2, 1)] = Color32::from_gray(67);
+    for x in 3..15 {
+        image[(x, 1)] = Color32::BLACK;
+    }
+    move_rule(
+        &mut image,
+        [2.816, 0.837, 14.525, 2.243],
+        [0, 0],
+        [-0.06, 0.344],
+        1.,
+    );
+    assert!((60..=67).contains(&image[(2, 1)].r()));
+    assert_eq!(image[(2, 2)], Color32::WHITE);
+    for y in 1..=2 {
+        for x in 3..14 {
+            assert_eq!(image[(x, y)], Color32::BLACK);
+        }
+        assert_eq!(image[(14, y)], Color32::WHITE);
+    }
+}
+
+#[test]
+fn wide_rule_and_large_mask_keep_their_full_extents() {
+    let bounds = [0., 0., 8192., 512.];
+    let target = Target {
+        page: 0,
+        grid: super::Grid {
+            density: 1.,
+            stretch: [1.; 2],
+        },
+        old: bounds,
+        first: bounds,
+        rows: 0,
+        others: Vec::new(),
+        proof: None,
+    };
+    let first = rule([0., 0., 8192., 1.], [0.; 2], 1., false).unwrap();
+    let last = rule([0., 500., 8192., 512.], [0.; 2], 1., true).unwrap();
+    let frame = compose(&target, vec![first, last], 1.).unwrap();
+    assert_eq!(frame.image.size, [8192, 512]);
+    assert_eq!(frame.image[(8191, 511)], Color32::BLACK);
+    assert_eq!(frame.image[(0, 1)], Color32::TRANSPARENT);
+}
+
+#[test]
+fn rule_caps_follow_the_stroke_axis_and_not_a_filled_rectangle() {
+    let h = rule([0.625, 0., 20., 2.], [0.; 2], 1., true).unwrap();
+    assert_eq!(h.mask.alpha[0], 11);
+    assert_eq!(h.mask.alpha[20], 0);
+    let v = rule([0., 0., 2., 20.125], [0.; 2], 1., true).unwrap();
+    assert_eq!(v.bounds, [0., 0., 2., 21.]);
+    assert_eq!(&v.mask.alpha[40..], &[4, 0]);
+    let rect = rule([0.625, 0., 20., 10.], [0.; 2], 1., true).unwrap();
+    assert_eq!(rect.bounds, [1., 0., 20., 10.]);
+    assert!(rect.mask.alpha.iter().all(|&a| a == 255));
+    assert!(pixels(usize::MAX, 2, 0u8).is_none());
+}
+
+#[test]
+fn a_large_glyph_rasterizes_into_the_requested_box() {
+    use eframe::egui::{FontDefinitions, FontFamily};
+    let fonts = FontDefinitions::default();
+    let data = &fonts.font_data[&fonts.families[&FontFamily::Proportional][0]];
+    let face = Face::open(data.font.to_vec(), data.index).unwrap();
+    let Face::OpenType(font, ..) = &face else {
+        unreachable!()
+    };
+    let mut cache = Cache::default();
+    let mut render = |x| {
+        cache
+            .place(&face, font.glyph_id('W'), PxScale::from(3600.), x, 0.)
+            .unwrap()
+    };
+    let mask = render(0.).mask;
+    assert!(Arc::ptr_eq(&mask, &render(4000.).mask));
+    assert!(mask.alpha.len() > 4_000_000);
+    assert!(mask.alpha.contains(&255));
+    assert!(mask.alpha.contains(&0));
+}
+
+pub(super) fn draw(old: Box2, b: Box2, glyphs: Vec<Placed>, density: f32) -> Option<Frame> {
+    render(old, b, glyphs, density, Surface::Overlay)
+}
+
+pub(super) fn column(b: Box2, glyphs: Vec<Placed>, density: f32) -> Option<Frame> {
+    render(b.map(|v| v / density), b, glyphs, density, Surface::Column)
+}
+
+fn render(
+    old: Box2,
+    b: Box2,
+    glyphs: Vec<Placed>,
+    density: f32,
+    surface: Surface,
+) -> Option<Frame> {
     let (w, h) = ((b[2] - b[0]) as usize, (b[3] - b[1]) as usize);
-    let mut image = ColorImage::filled([w, h], Color32::TRANSPARENT);
+    let paper = surface == Surface::Column;
+    let blank = if paper {
+        Color32::WHITE
+    } else {
+        Color32::TRANSPARENT
+    };
+    let mut image = ColorImage::new([w, h], pixels(w, h, blank)?);
     for Placed { bounds, mask, .. } in glyphs {
         let left = (bounds[0] - b[0]) as usize;
         let top = (bounds[1] - b[1]) as usize;
+        if left.checked_add(mask.width)? > w || top.checked_add(mask.alpha.len() / mask.width)? > h
+        {
+            return None;
+        }
         for (j, row) in mask.alpha.chunks_exact(mask.width).enumerate() {
             let k = (j + top) * w + left;
             for (p, &v) in image.pixels[k..k + mask.width].iter_mut().zip(row) {
-                *p = Color32::from_black_alpha(black_over(p.a(), v));
+                *p = if paper {
+                    Color32::from_gray(255 - black_over(255 - p.r(), v))
+                } else {
+                    Color32::from_black_alpha(black_over(p.a(), v))
+                };
             }
         }
     }
-    Frame {
+    Some(Frame {
         old,
         new: b.map(|x| x / density),
-        image,
+        image: image.into(),
         band: None,
-        backed: false,
+        surface,
         verified_rules: Vec::new(),
-    }
+    })
 }
 
 // Compare the old image using the same sequence of 8-bit blend
@@ -314,9 +498,9 @@ pub(super) fn layer(t: &Target, area: Box2, old: &[Placed], new: &[Placed]) -> O
     Some(Frame {
         old: region,
         new: region,
-        backed: true,
+        surface: Surface::OverImage,
         band: None,
-        image: base,
+        image: base.into(),
         verified_rules: Vec::new(),
     })
 }

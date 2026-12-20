@@ -1,11 +1,10 @@
 use super::App;
+use crate::i18n::{self, Text};
 use crate::{editor::Editor, project::draft};
 use anyhow::Result;
 #[cfg(windows)]
-use {
-    anyhow::{Context, ensure},
-    eframe::egui::Context as Gui,
-};
+use anyhow::{Context, ensure};
+use eframe::egui::Context as Gui;
 
 impl App {
     pub(super) fn save_page_image(&mut self) -> Result<()> {
@@ -21,7 +20,7 @@ impl App {
             .save_file()
         {
             e.export_page_png(&path)?;
-            self.message = Some(format!("已导出第 {} 页 · {}", e.page + 1, path.display()));
+            self.message = Some(i18n::page_exported(e.page + 1, path.display()));
         }
         Ok(())
     }
@@ -32,10 +31,10 @@ impl App {
         let proof = if e.reviewing {
             None
         } else {
-            let doc = e.edition.clone().context("等待排版完成")?;
+            let doc = e.edition.clone().context(Text::WaitForCompilation.get())?;
             ensure!(
-                e.current_inputs()? == *doc.inputs,
-                "工程已更新，请等待当前排版"
+                !doc.provisional && e.current_inputs()? == *doc.inputs,
+                Text::ProjectChanged.get()
             );
             Some(doc)
         };
@@ -59,13 +58,12 @@ impl App {
                     .arg("-printdlg")
                     .arg(pdf)
                     .output()
-                    .context("无法启动 PDF 打印工具 pdftocairo")?;
+                    .context(Text::NoPrintTool.get())?;
                 ensure!(
                     out.status.success(),
-                    "打印未完成 · {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    i18n::print_failed(String::from_utf8_lossy(&out.stderr).trim())
                 );
-                Ok("打印对话框已关闭".to_owned())
+                Ok(Text::PrintClosed.get().to_owned())
             })();
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -75,7 +73,7 @@ impl App {
 
     pub(super) fn copy_project(&mut self, archive: bool) -> Result<()> {
         let e = self.editor.as_mut().unwrap();
-        let picker = rfd::FileDialog::new().set_title("保存文件树中的源码、资源与工程批注");
+        let picker = rfd::FileDialog::new().set_title(Text::SaveProjectFiles.get());
         let picker = if archive {
             picker
                 .set_file_name("manuscript.zip")
@@ -86,12 +84,12 @@ impl App {
         if let Some(p) = picker.save_file() {
             e.flush()?;
             draft::export_project(&e.root, &e.main, &p, archive)?;
-            e.status = format!("已保存到 {}", p.display());
+            e.status = i18n::saved_to(p.display());
         }
         Ok(())
     }
 
-    pub(super) fn save_pdf(&mut self) -> Result<()> {
+    pub(super) fn save_pdf(&mut self, ctx: &Gui) -> Result<()> {
         let e = self.editor.as_mut().unwrap();
         if let Some(p) = rfd::FileDialog::new()
             .set_file_name(
@@ -109,15 +107,17 @@ impl App {
                 let main = e.main.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.pdf_task = Some(rx);
+                let ctx = ctx.clone();
                 std::thread::spawn(move || {
                     let result = Editor::export_accepted(&root, &main, &p)
-                        .map(|()| format!("已导出已接受稿 PDF · {}", p.display()));
+                        .map(|()| i18n::accepted_exported(p.display()));
                     let _ = tx.send(result);
+                    ctx.request_repaint();
                 });
-                e.status = "正在导出已接受稿 PDF".into();
+                e.status = Text::ExportingAccepted.get().into();
             } else {
                 e.export(&p)?;
-                e.status = format!("已导出 {}", p.display());
+                e.status = i18n::exported(p.display());
             }
         }
         Ok(())

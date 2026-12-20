@@ -2,17 +2,20 @@
 //! The first paragraph must reproduce the glyphs already on the page.
 pub(super) mod breaks;
 mod crop;
+mod flow;
+pub(super) use flow::Flow;
 mod fonts;
 pub(super) mod joined;
 mod pages;
 mod pdf;
 mod placement;
+mod resume;
 mod theorem;
 mod xdv;
 
 use super::{
-    ColorImage, Edition, Font, Frame, GlyphId, Input, Live, PxScale, Target, command, egui, engine,
-    fs, ink, mpsc, thread,
+    ColorImage, Edition, Font, Frame, GlyphId, Input, Live, PxScale, Request, Target, Update, egui,
+    engine, fs, ink, mpsc, thread,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -35,6 +38,7 @@ pub(super) enum Shape {
 }
 
 pub(super) struct Proof {
+    pub flow: Option<Flow>,
     pub background: Option<Arc<crate::typeset::paint::Paper>>,
     pub wrap: Option<(String, [f32; 3])>,
     pub split: Option<joined::Cut>,
@@ -58,77 +62,21 @@ mod syntax;
 use placement::Positions;
 pub(super) use syntax::Alphabet;
 
-pub(super) const MAX_BYTES: usize = 4096;
-
-// Only replace the project-aware Lua worker for captions when ordinary
-// paragraphs can still use the native worker. It cannot inherit document
-// fonts, stand-alone style switches or a paragraph interrupted by a float.
-pub(super) fn figures(inputs: &crate::project::Inputs, main: &Path) -> bool {
-    let source = &inputs.texts[main];
-    let Some((pre, body)) = source.split_once(r"\begin{document}") else {
-        return false;
-    };
-    if pre.contains(r"\setmainfont") || pre.contains(r"\familydefault") {
-        return false;
-    }
-    let included = body.lines().filter_map(|line| {
-        let cmd = line.split('%').next()?.trim();
-        let path = cmd
-            .strip_prefix(r"\input{")
-            .or_else(|| cmd.strip_prefix(r"\include{"))?
-            .strip_suffix('}')?;
-        let key = Path::new(path);
-        let target = inputs.texts.get(key).or_else(|| {
-            if key.extension().is_none() {
-                inputs.texts.get(&key.with_extension("tex"))
-            } else {
-                None
-            }
-        })?;
-        Some(target.as_str())
-    });
-    let mut caption = false;
-    for part in std::iter::once(body).chain(included) {
-        let mut after_float = false;
-        for line in part.lines() {
-            let cmd = line.split('%').next().unwrap_or_default().trim();
-            if after_float && !cmd.is_empty() && !cmd.starts_with('\\') {
-                return false;
-            }
-            if matches!(
-                cmd,
-                r"\raggedright"
-                    | r"\raggedleft"
-                    | r"\bfseries"
-                    | r"\itshape"
-                    | r"\slshape"
-                    | r"\scshape"
-                    | r"\sffamily"
-                    | r"\ttfamily"
-                    | r"\small"
-                    | r"\footnotesize"
-                    | r"\scriptsize"
-                    | r"\tiny"
-                    | r"\large"
-                    | r"\Large"
-                    | r"\LARGE"
-                    | r"\huge"
-                    | r"\Huge"
-            ) {
-                return false;
-            }
-            after_float = matches!(
-                cmd,
-                r"\end{figure}" | r"\end{figure*}" | r"\end{table}" | r"\end{table*}"
-            );
-            caption |= cmd.starts_with(r"\caption{");
-        }
-    }
-    caption && Profile::read(source).is_some()
+// Only a literal family name reaches fontspec. Options, paths, macros and
+// font feature expressions require the document's own context.
+fn family<'a>(pre: &'a str, cmd: &str) -> Option<&'a str> {
+    let rest = pre.split_once(cmd)?.1.trim_start().strip_prefix('{')?;
+    let (name, rest) = rest.split_once('}')?;
+    (!name.trim().is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-'))
+        && !rest.trim_start().starts_with('[')
+        && !rest.contains(cmd))
+    .then_some(name)
 }
 
 // Read only declarations which can be reconstructed from fixed names.
-// The project-aware Lua backend remains available for custom preambles.
 fn package(cmd: &str) -> Option<(&str, &str)> {
     let (options, rest) = cmd.trim_start().split_once('{')?;
     let names = rest.strip_suffix('}')?;
@@ -241,7 +189,7 @@ fn simple_article(head: &str) -> bool {
     let blank = crate::project::draft::Template::Blank.source();
     if blank
         .split_once(r"\begin{document}")
-        .is_some_and(|(head, _)| pre == head)
+        .is_some_and(|(head, _)| pre.lines().eq(head.lines()))
     {
         return true;
     }
@@ -303,7 +251,6 @@ pub(super) fn tail(before: &str, after: &str, at: usize) -> Option<(usize, usize
     let several = |s: &str| s.lines().any(|l| l.trim().is_empty());
     (!old.is_empty()
         && !new.is_empty()
-        && old.len().max(new.len()) <= MAX_BYTES
         && (several(old) || several(new))
         && terminal(before, start, end, new))
     .then_some((start, end))
@@ -328,7 +275,6 @@ pub(super) fn continuation<'a>(
         // package files can still change the page layout.
         || inputs.paths().any(|p| inputs.has_asset(p)
             && !matches!(p.extension().and_then(|s| s.to_str()), Some("png" | "jpg" | "jpeg")))
-        || before.len().max(after.len()) > MAX_BYTES
     {
         return None;
     }
@@ -350,9 +296,7 @@ pub(super) fn continuation<'a>(
         return None;
     }
     let suffix = rest.trim_end().strip_suffix(r"\end{document}")?.trim();
-    let size = before.len().max(after.len()) + 2 + suffix.len();
-    if size > MAX_BYTES
-        || !simple_article(head)
+    if !simple_article(head)
         || before.trim().is_empty()
         || after.trim().is_empty()
         || !suffix.is_empty() && !rest.lines().take(2).all(|s| s.trim().is_empty())
@@ -372,20 +316,56 @@ struct Profile {
     exe: &'static str,
     header: String,
     chinese: bool,
+    sample: String,
+    infer: bool,
 }
 
 fn chinese(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c) || "，。；：、！？（）“”‘’《》【】—…".contains(c)
 }
 
+impl Proof {
+    fn plain_han(&self) -> bool {
+        self.before
+            .chars()
+            .chain(self.after.chars())
+            .all(|c| chinese(c) || c.is_whitespace())
+    }
+}
+
 fn ctex_option(s: &str) -> bool {
     matches!(
         s,
-        "UTF8" | "fontset=fandol" | "fontset=windows" | "scheme=plain" | "scheme=chinese"
+        "UTF8"
+            | "fontset=fandol"
+            | "fontset=windows"
+            | "scheme=plain"
+            | "scheme=chinese"
+            | "zihao=-4"
+            | "zihao=5"
     )
 }
 
 impl Profile {
+    // A local class may select a different CJK font set. Only pass the
+    // base class and its recognized literal options to the stock worker.
+    fn cjk_base(inputs: &crate::project::Inputs, main: &Path, driver: &str) -> Option<Self> {
+        fn directive<'a>(text: &'a str, cmd: &str) -> Option<&'a str> {
+            text.lines()
+                .find_map(|line| line.split('%').next()?.trim().strip_prefix(cmd))
+        }
+        let (_, name) = package(directive(&inputs.texts[main], r"\documentclass")?)?;
+        let file = main.with_file_name(format!("{name}.cls"));
+        let base = directive(inputs.texts.get(&file)?, r"\LoadClass")?;
+        let (_, class) = package(base)?;
+        if !matches!(class, "ctexbook" | "ctexart" | "ctexrep") {
+            return None;
+        }
+        Self::with_driver(
+            &format!("\\documentclass{base}\n\\begin{{document}}"),
+            driver,
+        )
+    }
     fn read(source: &str) -> Option<Self> {
         Self::with_driver(source, engine(source))
     }
@@ -500,9 +480,7 @@ impl Profile {
         if options("lmodern").is_some() {
             header.push_str("\\usepackage{lmodern}\n");
         }
-        let font = ["TeX Gyre Pagella", "TeX Gyre Termes", "Times New Roman"]
-            .into_iter()
-            .find(|name| exe != "pdflatex" && pre.contains(&format!("\\setmainfont{{{name}}}")));
+        let font = family(&pre, r"\setmainfont").filter(|_| exe != "pdflatex");
         if let Some(font) = font {
             header.push_str(&format!(
                 "\\usepackage{{fontspec}}\n\\setmainfont{{{font}}}\n"
@@ -517,8 +495,8 @@ impl Profile {
         let ams = options("amsfonts").is_some() || options("amssymb").is_some();
         if unicode_math {
             header.push_str("\\usepackage{unicode-math}\n");
-            if pre.contains(r"\setmathfont{TeX Gyre Pagella Math}") {
-                header.push_str("\\setmathfont{TeX Gyre Pagella Math}\n");
+            if let Some(math) = family(&pre, r"\setmathfont") {
+                header.push_str(&format!("\\setmathfont{{{math}}}\n"));
             }
         } else if ams {
             header.push_str("\\usepackage{amsfonts}\n");
@@ -534,23 +512,29 @@ impl Profile {
             links: options("hyperref").is_some(),
             chinese,
             alphabet,
+            sample: if chinese && exe != "pdflatex" {
+                "测"
+            } else {
+                "A"
+            }
+            .into(),
+            infer: false,
         })
     }
 
     fn literal(&self, s: &str, shape: Shape) -> Option<String> {
-        if s.len() > MAX_BYTES
-            || !s.chars().all(|c| {
-                c.is_ascii_alphanumeric()
+        let inserted = matches!(shape, Shape::Paragraph(_)) && s.contains(r"\[");
+        if !s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
                     || " \t\n\r.,;:!?()-+=/\\{}$^_'`~%#&".contains(c)
-                    || matches!(shape, Shape::Display(..)) && matches!(c, '[' | ']')
+                    || (inserted || matches!(shape, Shape::Display(..))) && matches!(c, '[' | ']')
                     || self.chinese && chinese(c)
                     // Precomposed Latin letters are single input characters
                     // in both Unicode engines. Missing glyphs are rejected below.
                     || self.exe != "pdflatex"
                         && matches!(c, '\u{00c0}'..='\u{024f}' | '\u{1e00}'..='\u{1eff}')
                         && c.is_alphabetic()
-            })
-        {
+        }) {
             return None;
         }
         match shape {
@@ -560,16 +544,17 @@ impl Profile {
             Shape::Table(..) => {
                 self.alphabet.tabular(s)?;
             }
+            Shape::Paragraph(_) => {
+                self.alphabet.paragraph(s)?;
+            }
             _ => {
                 self.alphabet.visible(s)?;
             }
         }
         // Only inject a fixed paragraph boundary after validating the literal.
         if matches!(shape, Shape::Paragraph(_)) && s.lines().any(|l| l.trim().is_empty()) {
-            if s.contains(['\\', '$']) {
-                return None;
-            }
             let mut text = String::new();
+            let mut start = 0;
             let mut next = false;
             for line in s.lines().map(str::trim) {
                 if line.is_empty() {
@@ -577,11 +562,19 @@ impl Profile {
                     continue;
                 }
                 if !text.is_empty() {
-                    text.push_str(if next { r"\LLnext " } else { " " });
+                    if next {
+                        // A blank line cannot split a formula or a macro argument.
+                        self.alphabet.visible(&text[start..])?;
+                        text.push_str(r"\LLnext ");
+                        start = text.len();
+                    } else {
+                        text.push(' ');
+                    }
                 }
                 text.push_str(line);
                 next = false;
             }
+            self.alphabet.visible(&text[start..])?;
             return (!text.is_empty()).then_some(text);
         }
         let mut text = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -597,18 +590,19 @@ impl Profile {
 
 pub(super) struct Worker {
     trial: pages::Trial,
+    pub(super) warm_body: bool,
     pub(super) latin_modern: bool,
     pub(super) alphabet: Alphabet,
     pub(super) headers: theorem::Headers,
     pub(super) titles: bool,
     cancel: Arc<AtomicBool>,
-    thread: thread::JoinHandle<()>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
-impl Worker {
-    pub fn stop(self) {
+impl Drop for Worker {
+    fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        let _ = self.thread.join();
+        let _ = self.thread.take().unwrap().join();
     }
 }
 
@@ -707,7 +701,43 @@ pub(super) fn start(
     inherited_lm: bool,
 ) -> Option<Live> {
     let source = &inputs.texts[main];
-    let mut profile = Profile::with_driver(source, inputs.driver(main))?;
+    let driver = inputs.driver(main);
+    let mut profile = Profile::with_driver(source, driver).or_else(|| {
+        // For unknown classes, use the captured Lua font or infer the
+        // CJK body size. The old glyphs must still match the proof.
+        if !inputs
+            .texts
+            .iter()
+            .any(|(p, s)| crate::project::is_tex(p) && s.chars().any(chinese))
+        {
+            if driver != "-lualatex" {
+                return None;
+            }
+            return Profile::with_driver("\\documentclass{article}\n\\begin{document}", driver);
+        }
+        let mut p = Profile::cjk_base(inputs, main, driver).or_else(|| {
+            Profile::with_driver("\\documentclass[UTF8]{ctexart}\n\\begin{document}", driver)
+        })?;
+        p.infer = true;
+        p.header.push_str("\\def\\LLinfer{}\n");
+        Some(p)
+    })?;
+    // In pdfTeX the first character in each block of 256 loads a new
+    // metric file. Pay that cost once in the worker's initial shipout.
+    if profile.chinese && profile.exe == "pdflatex" {
+        let mut banks = [false; 256];
+        for (path, s) in &inputs.texts {
+            if crate::project::is_tex(path) {
+                for c in s.chars().filter(|&c| chinese(c)) {
+                    let used = &mut banks[c as usize >> 8];
+                    if !*used {
+                        profile.sample.push(c);
+                        *used = true;
+                    }
+                }
+            }
+        }
+    }
     if inherited_lm {
         if profile.exe != "pdflatex" && !profile.header.contains(r"\usepackage[T1]{fontenc}") {
             profile.header.push_str("\\usepackage[T1]{fontenc}\n");
@@ -724,6 +754,8 @@ pub(super) fn start(
     let stop = cancel.clone();
     let (trial, reading) =
         pages::Trial::warm(inputs, root, &main, &ctx, &cancel).unwrap_or_default();
+    let sample = resume::Sample::plan(root, &main, source, &profile);
+    let warm_body = profile.infer && profile.exe != "pdflatex" && reading.is_none();
     let thread = thread::spawn(move || {
         // Do not start a second idle engine while the article alone
         // can handle the first edit.
@@ -736,7 +768,16 @@ pub(super) fn start(
         } else {
             None
         };
-        let result = serve(profile, &main, first, edits, output, ctx, stop.clone());
+        let result = serve(
+            profile,
+            &main,
+            first,
+            edits,
+            output,
+            ctx,
+            stop.clone(),
+            sample,
+        );
         #[cfg(test)]
         if let Err(e) = &result
             && !stop.load(Ordering::Relaxed)
@@ -748,12 +789,13 @@ pub(super) fn start(
     Some(Live {
         input,
         frames,
-        rtex: None,
-        resident: Some(Worker {
+        waiting: None,
+        resident: Worker {
             trial,
+            warm_body,
             latin_modern,
             cancel,
-            thread,
+            thread: Some(thread),
             headers: theorem::Headers::read(source),
             titles: standard(source)
                 && source
@@ -765,13 +807,15 @@ pub(super) fn start(
                         })
                     }),
             alphabet,
-        }),
+        },
         serial: 0,
         submitted: None,
     })
 }
 
 struct Base {
+    draft: Option<(String, Layout)>,
+    placed: bool,
     split: Option<joined::Cut>,
     witness: joined::Witness,
     positions: Positions,
@@ -779,19 +823,27 @@ struct Base {
     page: Arc<ColorImage>,
     origin: [f32; 2],
     shape: Shape,
-    dimensions: [i32; 2],
+    layout: Layout,
     old: super::Box2,
     rules: Vec<super::Box2>,
     glyphs: Vec<ink::Placed>,
-    overflow: Vec<[f32; 3]>,
+}
+
+struct Run<'a> {
+    target: &'a Target,
+    base: &'a Base,
+    layout: &'a Layout,
+    boxed: bool,
+    removing: bool,
+    split: bool,
 }
 
 impl Base {
     // A changed overflow can hide a new line break in a different paragraph
     // context (e.g. a minipage). Only keep already verified, untouched lines.
     fn unchanged_overflow(&self, layout: &Layout, new: &[ink::Placed], density: f32) -> bool {
-        self.overflow == layout.overflow
-            && self.overflow.iter().all(|&[_, top, bottom]| {
+        self.layout.overflow == layout.overflow
+            && self.layout.overflow.iter().all(|&[_, top, bottom]| {
                 let y0 = (self.origin[1] + top) * density;
                 let y1 = (self.origin[1] + bottom) * density;
                 let on_line = |g: &&ink::Placed| g.bounds[1] < y1 && g.bounds[3] > y0;
@@ -819,27 +871,113 @@ fn plain_tail(proof: &Proof, main: &Path) -> bool {
             })
 }
 
+// A page can arrive while the worker is handing a draft to TeX. Keep the
+// newest source edit together with any pages already loaded for that edit.
+fn receive(
+    first: Input,
+    edits: &mpsc::Receiver<Input>,
+    pending: &mut Option<Box<Request>>,
+    prime: &mut Option<(i32, i32)>,
+) -> bool {
+    for input in std::iter::once(first).chain(edits.try_iter()) {
+        match input {
+            Input::Edit(edit) => *pending = Some(edit),
+            Input::Prime(size) => *prime = Some(size),
+            Input::Page(id, page, image) => {
+                if let Some(edit) = pending.as_mut().filter(|e| e.serial == id) {
+                    let t = &mut edit.target;
+                    let flow = t.proof.as_mut().unwrap().flow.as_mut().unwrap();
+                    flow.next[page - t.page - 1] = Some(image);
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn serve(
     profile: Profile,
     main: &Path,
     mut waiting: Option<Input>,
     edits: mpsc::Receiver<Input>,
-    output: mpsc::Sender<(u64, Frame)>,
+    output: mpsc::Sender<Update>,
     ctx: egui::Context,
     stop: Arc<AtomicBool>,
+    sample: Option<resume::Sample>,
 ) -> Result<()> {
-    let start = || Session::new(&profile, stop.clone());
-    let mut session = start()?;
-    let mut previous: Option<Base> = None;
+    let restart = || Session::new(&profile, stop.clone(), None).map(|(worker, _)| worker);
+    let mut prime = None;
+    let mut pending = None;
+    // A newly inferred body size can load another set of fonts. Keep the
+    // measured boxes available during both startup and this second warm-up.
+    let preview_until_ready = |bank: &mut resume::Bank,
+                               ready: thread::ScopedJoinHandle<'_, Result<Session>>,
+                               mut first: Option<Input>,
+                               pending: &mut Option<Box<Request>>,
+                               prime: &mut Option<(i32, i32)>| {
+        while (first.is_some() || !ready.is_finished()) && !stop.load(Ordering::Relaxed) {
+            let edit = if let Some(edit) = first.take() {
+                edit
+            } else {
+                match edits.recv_timeout(Duration::from_millis(8)) {
+                    Ok(edit) => edit,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => break,
+                }
+            };
+            if !receive(edit, &edits, pending, prime) {
+                break;
+            }
+            let Some(request) = pending.as_ref() else {
+                continue;
+            };
+            let mut need = None;
+            if let Some(frames) = bank.preview(request, &profile, &mut need) {
+                let _ = output.send(Update::Patch(request.serial, frames));
+                ctx.request_repaint();
+            }
+            if let Some(page) = need {
+                let _ = output.send(Update::NeedPage(request.serial, page));
+                ctx.request_repaint();
+            }
+        }
+        ready.join().map_err(|_| anyhow::anyhow!("TeX start"))?
+    };
+    let (mut session, mut bank) = if let Some(sample) = sample {
+        if let Some((mut bank, refresh)) = sample.load(&profile) {
+            let mut measured = None;
+            let worker = thread::scope(|scope| -> Result<Session> {
+                let start = || {
+                    let (worker, fresh) =
+                        Session::new(&profile, stop.clone(), refresh.then_some(sample))?;
+                    measured = fresh;
+                    Ok(worker)
+                };
+                let ready = scope.spawn(start);
+                preview_until_ready(&mut bank, ready, waiting.take(), &mut pending, &mut prime)
+            })?;
+            waiting = pending
+                .take()
+                .map(Input::Edit)
+                .or_else(|| prime.take().map(Input::Prime));
+            (worker, measured.or_else(|| profile.chinese.then_some(bank)))
+        } else {
+            Session::new(&profile, stop.clone(), Some(sample))?
+        }
+    } else {
+        (restart()?, None)
+    };
+    let mut bases: Vec<Option<Base>> = Vec::new();
     let mut settings = breaks::Settings::default();
-    let mut cache = ink::Cache::default();
+    let mut cache = flow::Cache::default();
     thread::scope(|scope| {
         let mut next = None;
-        while !stop.load(Ordering::Relaxed) {
+        'requests: while !stop.load(Ordering::Relaxed) {
             // The private output stream grows on every shipout. Prepare a
             // replacement while serving edits, with a hard cap on overlap.
             if session.count >= 2048 && next.is_none() {
-                next = Some(scope.spawn(start));
+                next = Some(scope.spawn(restart));
             }
             let first = if let Some(edit) = waiting.take() {
                 edit
@@ -852,8 +990,8 @@ fn serve(
                         .map_err(|_| anyhow::anyhow!("TeX restart"))??;
                     #[cfg(test)]
                     eprintln!("Lowerleaf resident handover");
-                    cache = ink::Cache::default();
-                    previous = None;
+                    cache = flow::Cache::default();
+                    bases.clear();
                     continue;
                 }
                 match edits.recv_timeout(Duration::from_millis(100)) {
@@ -865,134 +1003,344 @@ fn serve(
                 let Ok(edit) = edits.recv() else { break };
                 edit
             };
-            let Input::Edit(request) = edits.try_iter().last().unwrap_or(first) else {
+            if !receive(first, &edits, &mut pending, &mut prime) {
                 return Ok(());
-            };
-            let Some(t) = request.target else { continue };
-            let Some(proof) = t.proof.as_ref() else {
-                continue;
-            };
-            if profile.links && proof.before.contains(r"\LL") {
-                continue;
             }
-            let Some(mut after) = profile.literal(&proof.after, proof.shape) else {
-                continue;
-            };
-            let mut before = if t.rows == 0 {
-                String::new()
-            } else if let Some(text) = profile.literal(&proof.before, proof.shape) {
-                text
-            } else {
-                continue;
-            };
-            // SyncTeX records absolute sp on both PDF backends. Starting
-            // the first line at the same abscissa preserves Td/Tm rounding.
-            let column = if matches!(session.decoder, Decoder::Pdf(_)) {
-                proof
-                    .column
-                    .filter(|n| (0..100_000_000).contains(n))
-                    .unwrap_or(-1)
-            } else {
-                -1
-            };
-            let mut boxed = false;
-            if t.rows != 0 && matches!(proof.shape, Shape::Paragraph(_)) {
-                // An unchanged page does not distinguish ordinary text from a minipage.
-                // Validate the literal first, then prepend only a fixed private instruction.
-                let Some(setup) = settings.resolve(proof, main, &request.file) else {
-                    continue;
+            if let Some((em, leading)) = prime.take()
+                && (pending.is_none() || bank.is_some())
+            {
+                let profile = &profile;
+                if bank.as_ref().and_then(resume::Bank::body_size) == Some(em) {
+                    session.resize = None;
+                }
+                let warm = move || {
+                    let body = session.resize.as_mut().map(|r| r.command(profile));
+                    let sample = format!(
+                        r"\LLsize{{{em}}}{{{leading}}}{}",
+                        body.as_ref().unwrap_or(&profile.sample)
+                    );
+                    let layout = session.measure(
+                        &sample,
+                        Shape::Paragraph(Default::default()),
+                        false,
+                        -1,
+                    )?;
+                    if let Some(mut record) = session.resize.take() {
+                        record.save(session.dir.path(), profile, layout);
+                    }
+                    Ok(session)
                 };
-                if [r"\LLSection{", r"\LLSubsection{", r"\LLMinor{"]
-                    .iter()
-                    .any(|s| before.starts_with(s))
-                {
-                    if !setup.is_empty() {
-                        continue;
-                    }
-                    boxed = true;
-                }
-                if let Some((cmd, _)) = &proof.wrap {
-                    if !setup.is_empty() {
-                        continue;
-                    }
-                    before.insert_str(0, cmd);
-                    after.insert_str(0, cmd);
-                }
-                if setup.is_empty() && proof.tight_edge {
-                    continue;
-                }
-                if !setup.is_empty() {
-                    // A minipage can end before the next visible line. Preserve
-                    // its natural height and depth without outer baseline glue.
-                    boxed = true;
-                    before.insert_str(0, setup);
-                    after.insert_str(0, setup);
-                }
-            }
-            if proof.split.is_some() {
-                if boxed {
-                    continue;
-                }
-                before.insert_str(0, r"\LLobserve ");
-                after.insert_str(0, r"\LLobserve ");
-            }
-            if !previous.as_ref().is_some_and(|b| {
-                b.text == before
-                    && b.split == proof.split
-                    && b.old == t.old
-                    && b.shape == proof.shape
-                    && b.rules == proof.rules
-                    && Arc::ptr_eq(&b.page, &proof.pixels)
-            }) {
-                let mut positions = Positions::default();
-                let (layout, origin, glyphs, witness) = if t.rows == 0 {
-                    // Calibrate the private shipout against the empty line's
-                    // baseline and indent. No old glyphs need to be removed.
-                    let probe = session.measure("A", proof.shape, false, column)?;
-                    let [a] = probe.marks.as_slice() else {
-                        continue;
-                    };
-                    if probe.rows != 1 || probe.dimensions[1] != 0 {
-                        continue;
-                    }
-                    let origin = [t.first[0] - a.x, t.first[1] - a.y];
-                    (probe, origin, Vec::new(), joined::Witness::default())
+                session = if let Some(bank) = &mut bank {
+                    let first = pending.take().map(Input::Edit);
+                    thread::scope(|s| {
+                        preview_until_ready(bank, s.spawn(warm), first, &mut pending, &mut prime)
+                    })?
                 } else {
-                    let mut layout = session.measure(&before, proof.shape, boxed, column)?;
-                    let Some(witness) = layout.visible(proof.split.as_ref()) else {
-                        continue;
-                    };
-                    let Some(origin) = layout.anchor(proof, &t, &mut cache) else {
-                        continue;
-                    };
-                    if matches!(session.decoder, Decoder::Xdv(_)) {
-                        positions = layout.remember(proof, origin[0]);
-                    } else {
-                        positions = layout.pdf_rows(proof, origin[1]);
-                    }
-                    layout.adjust(&positions);
-                    let Some(glyphs) = layout.outlines(origin, t.grid.density, &mut cache) else {
-                        continue;
-                    };
-                    (layout, origin, glyphs, witness)
+                    warm()?
                 };
-                previous = Some(Base {
-                    split: proof.split.clone(),
-                    witness,
-                    positions,
-                    text: before,
-                    page: proof.pixels.clone(),
-                    origin,
-                    shape: proof.shape,
-                    dimensions: layout.dimensions,
-                    old: t.old,
-                    rules: proof.rules.clone(),
-                    glyphs,
-                    overflow: layout.overflow,
+            }
+            let Some(request) = pending.take() else {
+                continue;
+            };
+            let first = &request.target;
+            let others = first.others_in_flow();
+            let count = 1 + others.len();
+            let targets = std::iter::once(first).chain(others);
+            // Keep the measured font and break model for literal Han text.
+            // Unsupported shapes or mismatched old ink go to the live engine.
+            if let Some(bank) = &mut bank
+                && targets
+                    .clone()
+                    .all(|t| t.proof.as_ref().is_some_and(Proof::plain_han))
+            {
+                let mut need = None;
+                if let Some(frames) = bank.preview(&request, &profile, &mut need) {
+                    let _ = output.send(Update::Patch(request.serial, frames));
+                    if let Some(page) = need {
+                        let _ = output.send(Update::NeedPage(request.serial, page));
+                        pending = Some(request);
+                    }
+                    ctx.request_repaint();
+                    continue;
+                }
+            }
+            // A new edit above the current paragraph changes its index.
+            // Keep its measurement with its original place on the proof.
+            if count != bases.len()
+                || targets
+                    .clone()
+                    .zip(&bases)
+                    .any(|(t, b)| b.as_ref().is_some_and(|b| b.old != t.old))
+            {
+                bases = targets
+                    .clone()
+                    .map(|t| {
+                        let at = bases
+                            .iter()
+                            .position(|b| b.as_ref().is_some_and(|b| b.old == t.old))?;
+                        bases.swap_remove(at)
+                    })
+                    .collect();
+            }
+            let mut runs = Vec::with_capacity(count);
+            for (t, previous) in targets.zip(&mut bases) {
+                let Some(proof) = t.proof.as_ref() else {
+                    continue 'requests;
+                };
+                if profile.links && proof.before.contains(r"\LL") {
+                    continue 'requests;
+                }
+                let removing = proof.flow.is_some() && proof.after.trim().is_empty();
+                let mut after = if removing {
+                    String::new()
+                } else if let Some(text) = profile.literal(&proof.after, proof.shape) {
+                    text
+                } else {
+                    continue 'requests;
+                };
+                let mut before = if t.rows == 0 {
+                    String::new()
+                } else if let Some(text) = profile.literal(&proof.before, proof.shape) {
+                    text
+                } else {
+                    continue 'requests;
+                };
+                // SyncTeX records absolute sp on both PDF backends. Starting
+                // the first line at the same abscissa preserves Td/Tm rounding.
+                let column = if matches!(session.decoder, Decoder::Pdf(_)) {
+                    proof
+                        .column
+                        .filter(|n| (0..100_000_000).contains(n))
+                        .unwrap_or(-1)
+                } else {
+                    -1
+                };
+                let mut boxed = false;
+                if t.rows != 0 && matches!(proof.shape, Shape::Paragraph(_)) {
+                    // An unchanged page does not distinguish ordinary text from a minipage.
+                    // Validate the literal first, then prepend only a fixed private instruction.
+                    let Some(setup) = settings.resolve(proof, main, &request.file) else {
+                        continue 'requests;
+                    };
+                    if [r"\LLSection{", r"\LLSubsection{", r"\LLMinor{"]
+                        .iter()
+                        .any(|s| before.starts_with(s))
+                    {
+                        if !setup.is_empty() {
+                            continue 'requests;
+                        }
+                        boxed = true;
+                    }
+                    if let Some((cmd, _)) = &proof.wrap {
+                        if !setup.is_empty() {
+                            continue 'requests;
+                        }
+                        before.insert_str(0, cmd);
+                        after.insert_str(0, cmd);
+                    }
+                    if setup.is_empty() && proof.tight_edge {
+                        continue 'requests;
+                    }
+                    if !setup.is_empty() {
+                        // A minipage can end before the next visible line. Preserve
+                        // its natural height and depth without outer baseline glue.
+                        boxed = true;
+                        before.insert_str(0, setup);
+                        after.insert_str(0, setup);
+                    }
+                }
+                if proof.split.is_some() && boxed {
+                    continue 'requests;
+                }
+                let combined = !boxed && proof.flow.is_some() && before.contains(r"\LLnext");
+                let multiline =
+                    !boxed && proof.flow.is_some() && t.rows > 1 && proof.split.is_none();
+                if combined || removing || proof.split.is_some() || multiline {
+                    before.insert_str(0, r"\LLflow ");
+                }
+                if !boxed && (proof.flow.is_some() || proof.split.is_some()) {
+                    after.insert_str(0, r"\LLflow ");
+                }
+                if profile.infer {
+                    let Some(flow) = &proof.flow else {
+                        continue 'requests;
+                    };
+                    let Some((em, leading)) =
+                        flow.doc.cjk_body(t.page, &request.file, flow.lines.end().1)
+                    else {
+                        continue 'requests;
+                    };
+                    let setup = format!(r"\LLsize{{{em}}}{{{leading}}}");
+                    before.insert_str(0, &setup);
+                    after.insert_str(0, &setup);
+                } else if !profile.chinese
+                    && !boxed
+                    && let Some(flow) = &proof.flow
+                    && let Some(context) = flow.doc.contexts.get(flow.lines.end())
+                    && context.start == flow.lines.start().1
+                    && !proof.before.contains(['\\', '$'])
+                {
+                    before.insert_str(0, &context.setup);
+                    after.insert_str(0, &context.setup);
+                }
+                if !previous.as_ref().is_some_and(|b| {
+                    b.text == before
+                        && b.split == proof.split
+                        && b.old == t.old
+                        && b.shape == proof.shape
+                        && b.rules == proof.rules
+                        && Arc::ptr_eq(&b.page, &proof.pixels)
+                }) {
+                    let mut positions = Positions::default();
+                    let mut placed = combined;
+                    let (layout, origin, glyphs, witness) = if t.rows == 0 {
+                        // Calibrate the private shipout against the empty line's
+                        // baseline and indent. No old glyphs need to be removed.
+                        let probe = session.measure("A", proof.shape, false, column)?;
+                        let [a] = probe.marks.as_slice() else {
+                            continue 'requests;
+                        };
+                        if probe.rows != 1 || probe.dimensions[1] != 0 {
+                            continue 'requests;
+                        }
+                        let origin = [t.first[0] - a.x, t.first[1] - a.y];
+                        (probe, origin, Vec::new(), joined::Witness::default())
+                    } else {
+                        let mut layout = session.measure(&before, proof.shape, boxed, column)?;
+                        if combined
+                            && proof
+                                .flow
+                                .as_ref()
+                                .unwrap()
+                                .original(t, &mut layout)
+                                .is_none()
+                        {
+                            continue 'requests;
+                        }
+                        let Some(witness) = layout.visible(proof.split.as_ref()) else {
+                            continue 'requests;
+                        };
+                        let origin = layout.anchor(proof, t, &mut cache.ink).or_else(|| {
+                            if !multiline || combined {
+                                return None;
+                            }
+                            proof.flow.as_ref()?.original(t, &mut layout)?;
+                            placed = true;
+                            layout.anchor(proof, t, &mut cache.ink)
+                        });
+                        let Some(origin) = origin else {
+                            continue 'requests;
+                        };
+                        if matches!(session.decoder, Decoder::Xdv(_)) {
+                            positions = layout.remember(proof, origin[0]);
+                        } else {
+                            positions = layout.pdf_rows(proof, origin[1]);
+                        }
+                        layout.adjust(&positions);
+                        let Some(glyphs) = layout.outlines(origin, proof.size, &mut cache.ink)
+                        else {
+                            continue 'requests;
+                        };
+                        (layout, origin, glyphs, witness)
+                    };
+                    *previous = Some(Base {
+                        draft: None,
+                        placed,
+                        split: proof.split.clone(),
+                        witness,
+                        positions,
+                        text: before,
+                        page: proof.pixels.clone(),
+                        origin,
+                        shape: proof.shape,
+                        layout,
+                        old: t.old,
+                        rules: proof.rules.clone(),
+                        glyphs,
+                    });
+                }
+                let base = previous.as_mut().unwrap();
+                let split = after.contains(r"\LLnext");
+                if matches!(proof.shape, Shape::Paragraph(_))
+                    && after.contains(r"\[")
+                    && (boxed || proof.flow.is_none() || proof.split.is_some() || count > 1)
+                {
+                    continue 'requests;
+                }
+                let layout = if removing {
+                    &base.layout
+                } else {
+                    // Adjacent drafts usually change just one of the spans.
+                    if base.draft.as_ref().is_none_or(|(s, _)| s != &after) {
+                        let layout = session.measure(&after, proof.shape, boxed, column)?;
+                        base.draft = Some((after, layout));
+                    }
+                    &base.draft.as_ref().unwrap().1
+                };
+                runs.push(Run {
+                    target: t,
+                    base,
+                    layout,
+                    boxed,
+                    removing,
+                    split,
                 });
             }
-            let base = previous.as_ref().unwrap();
-            let mut layout = session.measure(&after, proof.shape, boxed, column)?;
+            if runs.iter().any(|r| r.layout.rows == 0) || count > 1 && runs.iter().any(|r| r.boxed)
+            {
+                continue;
+            }
+            let run = &runs[0];
+            let (t, base, layout) = (run.target, run.base, run.layout);
+            let proof = t.proof.as_ref().unwrap();
+            let total = |[height, depth]: [i32; 2]| i64::from(height) + i64::from(depth);
+            let fits = |layout: &Layout| {
+                layout.rows == t.rows && base.layout.dimensions == layout.dimensions
+                    || proof.room.is_some_and(|room| {
+                        total(layout.dimensions) - total(base.layout.dimensions) <= i64::from(room)
+                    })
+            };
+            if !run.boxed
+                && let Some(flow) = &proof.flow
+                && (count > 1
+                    // A continuation can gain descenders without changing
+                    // the vbox height. Use its actual line boundaries.
+                    || flow.after_display
+                    || run.removing
+                    || !fits(layout)
+                    || proof.split.is_some()
+                    || !base.layout.overflow.is_empty()
+                    || !layout.overflow.is_empty()
+                    || run.split
+                    || proof.after.contains(r"\[")
+                    || base.placed)
+            {
+                let mut need = None;
+                let frames = flow.reflow(&runs, &mut cache, &mut need);
+                if let Some(frames) = frames {
+                    if output.send(Update::Patch(request.serial, frames)).is_err() {
+                        return Ok(());
+                    }
+                    ctx.request_repaint();
+                    if need.is_none() {
+                        continue;
+                    }
+                }
+                if let Some(page) = need {
+                    // A page turn or another keystroke invalidates this
+                    // continuation. A cache hit only needs placement.
+                    if output.send(Update::NeedPage(request.serial, page)).is_err() {
+                        return Ok(());
+                    }
+                    pending = Some(request);
+                    ctx.request_repaint();
+                    continue;
+                }
+            }
+            if count > 1 || base.placed || run.removing {
+                continue;
+            }
+            let mut layout = layout.clone();
             let Some(witness) = layout.visible(proof.split.as_ref()) else {
                 continue;
             };
@@ -1000,18 +1348,13 @@ fn serve(
                 continue;
             }
             layout.adjust(&base.positions);
-            let total = |[height, depth]: [i32; 2]| i64::from(height) + i64::from(depth);
-            let fits = layout.rows == t.rows && base.dimensions == layout.dimensions
-                || proof.room.is_some_and(|room| {
-                    total(layout.dimensions) - total(base.dimensions) <= i64::from(room)
-                });
             if layout.rows > 0
-                && fits
-                && let Some(glyphs) = layout.outlines(base.origin, t.grid.density, &mut cache)
+                && fits(&layout)
+                && let Some(glyphs) = layout.outlines(base.origin, proof.size, &mut cache.ink)
                 && (base.unchanged_overflow(&layout, &glyphs, t.grid.density)
                     || plain_tail(proof, main))
                 && let Some(mut frame) = crop::changed(
-                    &t,
+                    t,
                     &base.glyphs,
                     glyphs,
                     proof.size,
@@ -1025,7 +1368,10 @@ fn serve(
                 }
                 frame.verified_rules.clone_from(&proof.rules);
                 let frame = t.grid.align(frame);
-                if output.send((request.serial, frame)).is_err() {
+                if output
+                    .send(Update::Patch(request.serial, vec![(t.page, frame)]))
+                    .is_err()
+                {
                     return Ok(());
                 }
                 ctx.request_repaint();
@@ -1052,6 +1398,7 @@ struct Session {
     dir: tempfile::TempDir,
     stop: Arc<AtomicBool>,
     decoder: Decoder,
+    resize: Option<resume::Sample>,
     count: usize,
 }
 
@@ -1077,18 +1424,22 @@ fn response(rx: &mpsc::Receiver<String>, seconds: u64, stop: &AtomicBool) -> Res
 }
 
 impl Session {
-    fn new(profile: &Profile, stop: Arc<AtomicBool>) -> Result<Self> {
+    fn new(
+        profile: &Profile,
+        stop: Arc<AtomicBool>,
+        mut record: Option<resume::Sample>,
+    ) -> Result<(Self, Option<resume::Bank>)> {
         let dir = tempfile::tempdir()?;
         fs::write(
             dir.path().join("worker.tex"),
             profile.header.clone() + include_str!("paragraph.tex"),
         )?;
-        let mut cmd = command(profile.exe);
+        let mut cmd = crate::typeset::preview_command(profile.exe);
         let xe = profile.exe == "xelatex";
         if xe {
-            #[cfg(windows)]
-            crate::typeset::texlive::font_cache(&mut cmd);
             cmd.args(["-no-pdf", "-cnf-line=dvi_buf_size=1024"]);
+        } else if profile.exe == "lualatex" {
+            cmd.arg("-cnf-line=max_print_line=1024");
         }
         let mut child = ChildGuard(
             cmd.current_dir(dir.path())
@@ -1108,7 +1459,19 @@ impl Session {
         let stdout = child.0.stdout.take().unwrap();
         let (tx, lines) = mpsc::channel();
         thread::spawn(move || {
+            let mut hyphens = None;
             for raw in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+                if raw.starts_with(b"LLHB") {
+                    hyphens = Some(String::from("LLV H "));
+                    continue;
+                } else if let Some(s) = &mut hyphens {
+                    if raw.starts_with(b"LLHE") {
+                        let _ = tx.send(hyphens.take().unwrap());
+                    } else {
+                        s.push_str(String::from_utf8_lossy(&raw).trim_end_matches('\r'));
+                    }
+                    continue;
+                }
                 if (raw.starts_with(b"LL")
                     || raw.starts_with(b"Missing character:")
                     || raw.starts_with(br"Overfull \hbox"))
@@ -1124,29 +1487,40 @@ impl Session {
         // the real font names only after TeX has selected the math families.
         let fonts = thread::scope(|scope| -> Result<fonts::Fonts> {
             let (input, mut names) = std::io::pipe()?;
-            let mut lookup = command("kpsewhich");
+            #[cfg(windows)]
+            let mut lookup = crate::typeset::texlive::lookup();
+            #[cfg(not(windows))]
+            let mut lookup = crate::platform::command("kpsewhich");
             lookup
                 .current_dir(dir.path())
                 .args(["-interactive", "cmr10.tfm"]);
-            let paths = scope.spawn(|| {
-                crate::typeset::process::capture(lookup, input.into(), &stop, 75, 128 * 1024)
-            });
+            let paths =
+                scope.spawn(|| crate::typeset::process::capture(lookup, input.into(), &stop, 75));
             let header = response(&lines, 60, &stop)?;
             fonts::Fonts::read(&header, |files| {
                 for file in files {
                     writeln!(names, "{file}").ok()?;
                 }
                 drop(names);
-                paths.join().ok()?.ok()
+                let bytes = paths.join().ok()?.ok()?;
+                if let Some(r) = &mut record {
+                    r.paths.clone_from(&bytes);
+                }
+                Some(bytes)
+            })
+            .inspect(|_| {
+                if let Some(r) = &mut record {
+                    r.header = header;
+                }
             })
             .context("font mapping")
         })?;
-        let sample = if !fonts.gbsn.is_empty() {
+        let sample = if let Some(r) = &mut record {
+            r.command(profile)
+        } else if !fonts.gbsn.is_empty() {
             fonts.gbsn.clone()
-        } else if profile.chinese && profile.exe != "pdflatex" {
-            "测".into()
         } else {
-            "A".into()
+            profile.sample.clone()
         };
         let decoder = if xe {
             Decoder::Xdv(xdv::Xdv::new(fonts))
@@ -1160,15 +1534,33 @@ impl Session {
             stop,
             bytes: None,
             decoder,
+            resize: None,
             count: 0,
             #[cfg(windows)]
             _job: job,
         };
-        session.measure(&sample, Shape::Paragraph(Default::default()), false, -1)?;
-        Ok(session)
+        let measured = session.measure(&sample, Shape::Paragraph(Default::default()), false, -1);
+        if measured.is_err() && record.is_some() && !session.stop.load(Ordering::Relaxed) {
+            // An unsupported test box must not take the ordinary worker down.
+            let stop = session.stop.clone();
+            drop(session);
+            return Self::new(profile, stop, None);
+        }
+        let measured = measured?;
+        let bank = record
+            .as_mut()
+            .and_then(|r| r.save(session.dir.path(), profile, measured));
+        if profile.infer && bank.is_some() {
+            session.resize = record;
+        }
+        Ok((session, bank))
     }
 
     fn measure(&mut self, text: &str, shape: Shape, boxed: bool, column: i64) -> Result<Layout> {
+        // Only the initial calibration pages may enter the saved sample.
+        if self.resize.is_some() && !text.contains(r"\LLsample{") {
+            self.resize = None;
+        }
         let (style, width, indent, above, below) = match shape {
             Shape::Paragraph(p) if boxed => (4, p.width, p.indent, -1, -1),
             Shape::Paragraph(p) => (
@@ -1193,6 +1585,8 @@ impl Session {
             // Missing subfonts may prompt TeX to generate a metric file. Avoid
             // starting that work or losing the current interactive session.
             return Ok(Layout {
+                xdv: false,
+                display: None,
                 vertical: Vec::new(),
                 marks: Vec::new(),
                 rules: Vec::new(),
@@ -1209,6 +1603,38 @@ impl Session {
         stdin.flush()?;
         self.count += 1;
         let lines = response(&self.lines, 5, &self.stop)?;
+        if let Some(record) = &mut self.resize {
+            record.header.extend(
+                lines
+                    .iter()
+                    .filter(|line| {
+                        line.starts_with("LLTFM ")
+                            || line.starts_with("LLW ")
+                            || line.starts_with("LLFONT ")
+                    })
+                    .cloned(),
+            );
+        }
+        if lines.iter().any(|s| s.starts_with("LLTFM ")) {
+            let fonts = match &mut self.decoder {
+                Decoder::Pdf(pdf) => &mut pdf.0,
+                Decoder::Xdv(xdv) => &mut xdv.fonts,
+            };
+            // Only the first use of a new design size needs a file lookup.
+            fonts.extend(&lines, |files| {
+                #[cfg(windows)]
+                let mut lookup = crate::typeset::texlive::lookup();
+                #[cfg(not(windows))]
+                let mut lookup = crate::platform::command("kpsewhich");
+                lookup.current_dir(self.dir.path()).args(files);
+                let bytes =
+                    crate::typeset::process::capture(lookup, Stdio::null(), &self.stop, 15).ok()?;
+                if let Some(record) = &mut self.resize {
+                    record.paths.extend_from_slice(&bytes);
+                }
+                Some(bytes)
+            });
+        }
         let info = lines
             .iter()
             .find_map(|line| line.strip_prefix("LLBOX "))
@@ -1228,11 +1654,7 @@ impl Session {
             self.bytes = Some(fs::File::open(self.dir.path().join(name))?);
         }
         let mut data = Vec::new();
-        self.bytes
-            .as_mut()
-            .unwrap()
-            .take(1024 * 1024)
-            .read_to_end(&mut data)?;
+        self.bytes.as_mut().unwrap().read_to_end(&mut data)?;
         let mut rules = Vec::new();
         let mut overflow = Vec::new();
         let marks = match &mut self.decoder {
@@ -1242,6 +1664,9 @@ impl Session {
                 ensure!(data.windows(end.len()).any(|s| s == end.as_bytes()));
                 for info in lines.iter().filter_map(|l| l.strip_prefix("LLCJK ")) {
                     pdf.0.cjk(info);
+                }
+                for info in lines.iter().filter_map(|l| l.strip_prefix("LLFONT ")) {
+                    pdf.0.lua(info);
                 }
                 Some(
                     pdf.decode(&data, self.count, &mut rules, &mut overflow)
@@ -1261,11 +1686,23 @@ impl Session {
             && !lines.iter().any(|l| l.starts_with("Missing character:"))
             && warnings == overflow.len()
             && (warnings == 0 || matches!(shape, Shape::Paragraph(_)));
+        let vertical: Vec<_> = lines
+            .iter()
+            .filter_map(|l| {
+                if self.count == 1 && (l.starts_with("LLCJK ") || l.starts_with("LLFONT ")) {
+                    Some(l.clone())
+                } else {
+                    l.strip_prefix("LLV ").map(str::to_owned)
+                }
+            })
+            .collect();
         Ok(Layout {
-            vertical: lines
-                .iter()
-                .filter_map(|l| l.strip_prefix("LLV ").map(str::to_owned))
-                .collect(),
+            xdv: matches!(self.decoder, Decoder::Xdv(_)),
+            display: text
+                .contains(r"\[")
+                .then(|| flow::Display::read(&vertical, rows))
+                .flatten(),
+            vertical,
             marks,
             rules,
             dimensions,
@@ -1302,7 +1739,10 @@ impl Mark {
     }
 }
 
+#[derive(Clone)]
 struct Layout {
+    xdv: bool,
+    display: Option<flow::Display>,
     vertical: Vec<String>,
     marks: Vec<Mark>,
     overflow: Vec<[f32; 3]>,
@@ -1315,9 +1755,11 @@ impl Layout {
     fn outlines(
         &self,
         origin: [f32; 2],
-        density: f32,
+        size: [f32; 2],
         cache: &mut ink::Cache,
     ) -> Option<Vec<ink::Placed>> {
+        let pixels = Edition::RASTER_EDGE as f64 / f64::from(size[0].max(size[1]));
+        let density = pixels as f32;
         let mut outlines = Vec::with_capacity(self.marks.len());
         for g in &self.marks {
             let font = &g.font;
@@ -1325,16 +1767,18 @@ impl Layout {
                 x: density * g.em[0],
                 y: density * g.em[1],
             };
+            // Match Splash's phase before converting to single precision.
+            let x = ((f64::from(g.x) + f64::from(origin[0])) * pixels * 4.).floor();
             outlines.push(cache.place(
                 font,
                 g.id,
                 scale,
-                (g.x + origin[0]) * density,
+                x as f32 / 4.,
                 (g.y + origin[1]) * density,
             )?);
         }
         for &r in &self.rules {
-            outlines.push(ink::rule(r, origin, density)?);
+            outlines.push(ink::rule(r, origin, density, self.xdv)?);
         }
         Some(outlines)
     }
@@ -1384,7 +1828,7 @@ impl Layout {
             return Some([x, y]);
         }
         let density = Edition::RASTER_EDGE as f32 / p.size[0].max(p.size[1]);
-        let expected = ink::compose(t, self.outlines([x, y], density, cache)?, density)?;
+        let expected = ink::compose(t, self.outlines([x, y], p.size, cache)?, density)?;
         let [left, top, _, _] = expected.new.map(|v| (v * density).round() as usize);
         let mut both = 0;
         let mut either = 0;
@@ -1448,6 +1892,102 @@ mod tests {
     }
 
     #[test]
+    fn only_literal_font_families_enter_the_paragraph_worker() {
+        let main = |text| family(text, r"\setmainfont");
+        assert_eq!(
+            main(r"\setmainfont {TeX Gyre Schola}"),
+            Some("TeX Gyre Schola")
+        );
+        for input in [
+            r"\setmainfont{\family}",
+            r"\setmainfont{../custom.otf}",
+            r"\setmainfont[Scale=1.1]{Example}",
+            r"\setmainfont{Example}[Color=blue]",
+            r"\setmainfont{First}\setmainfont{Second}",
+        ] {
+            assert!(main(input).is_none());
+        }
+    }
+
+    #[test]
+    fn a_local_class_can_select_its_ctex_font_set() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let main = Path::new("main.tex");
+        fs::write(dir.path().join(main), r"\documentclass{paper}")?;
+        let class = dir.path().join("paper.cls");
+        fs::write(
+            &class,
+            "\\LoadClass[zihao=-4,fontset=fandol]{ctexbook}\n\\input{extra}",
+        )?;
+        let mut inputs = crate::project::Inputs::read(dir.path(), main)?;
+        let p = Profile::cjk_base(&inputs, main, "-lualatex").unwrap();
+        assert!(p.header.contains("fontset=fandol") && !p.header.contains("input"));
+        inputs.texts.insert(
+            "paper.cls".into(),
+            r"\LoadClass[fontset=\variable]{ctexbook}".into(),
+        );
+        assert!(Profile::cjk_base(&inputs, main, "-xelatex").is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires TeX Live and the bundled engines"]
+    fn math_follows_the_inferred_body_size() -> Result<()> {
+        for driver in ["-lualatex", "-xelatex"] {
+            let mut p = Profile::with_driver(
+                r"\documentclass[UTF8,fontset=fandol]{ctexart}\begin{document}",
+                driver,
+            )
+            .unwrap();
+            p.infer = true;
+            p.header.push_str("\\def\\LLinfer{}\n");
+            let (mut session, _) = Session::new(&p, Arc::new(AtomicBool::new(false)), None)?;
+            let shape = Shape::Paragraph(Default::default());
+            for size in [12, 10, 12] {
+                let setup = format!(r"\LLsize{{{}}}{{{}}}", size * 65536, 18 * 65536);
+                session.measure(&format!("{setup}测"), shape, false, -1)?;
+                let text = format!(r"{setup}公式 $a_i^2+\frac{{b}}{{c}}$。");
+                let layout = session.measure(&text, shape, false, -1)?;
+                assert!(layout.rows > 0, "{driver} {size}");
+                assert_eq!(layout.rules.len(), 1, "{driver} {size}");
+                assert_eq!(layout.marks.len(), 9, "{driver} {size}");
+                assert!(layout.marks.iter().any(|m| m.em[1] < size as f32 * 0.9));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires TeX Live and the bundled engines"]
+    fn display_lines_and_penalties_survive_amsmath() -> Result<()> {
+        for driver in ["-pdf", "-xelatex", "-lualatex"] {
+            let p = Profile::with_driver(
+                "\\documentclass{article}\n\\usepackage{amsmath}\n\\begin{document}",
+                driver,
+            )
+            .unwrap();
+            let (mut session, _) = Session::new(&p, Arc::new(AtomicBool::new(false)), None)?;
+            let shape = Shape::Paragraph(Default::default());
+            for (text, count) in [
+                (r"Text \[x_i^2+\frac{a}{b}\] next.", 3),
+                (r"Text \[x\]", 2),
+                (r"\[x\] next.", 3),
+            ] {
+                let layout = session.measure(&format!(r"\LLflow {text}"), shape, false, -1)?;
+                assert_eq!(layout.rows, count, "{driver} {text}");
+                let display = layout.display.unwrap();
+                assert_eq!(display.row, 1);
+                assert_eq!(display.skips[0].cost, 10000);
+                assert!(display.skips[1].space > 0);
+            }
+            let plain = session.measure(r"\LLflow Text.", shape, false, -1)?;
+            assert_eq!(plain.rows, 1);
+            assert!(plain.display.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn worker_reconstructs_only_supported_declarations() {
         let profile = Profile::read(
             r"% !TeX program = pdflatex
@@ -1465,6 +2005,15 @@ mod tests {
         assert!(!profile.header.contains("unknown") && !profile.header.contains("input"));
         assert!(Profile::read(r"\documentclass[10pt,\relax]{article}\begin{document}").is_none());
         let plain = Shape::Paragraph(Default::default());
+        let inserted = r"First \[x_i+\frac{a}{b}\] last.";
+        assert!(profile.literal(inserted, plain).is_some());
+        assert!(profile.literal(inserted, Shape::Caption(0)).is_none());
+        assert!(profile.literal(inserted, Shape::Display(0, 0)).is_none());
+        assert!(
+            profile
+                .literal("First \\[x\n\n+y\\] last.", plain)
+                .is_none()
+        );
         for valid in [
             r"Measured $\alpha_i + \beta = 2$.",
             "中文标点，。",
@@ -1478,6 +2027,14 @@ mod tests {
             "Team’s “test”—A & B, #1, 75%, file_1, $3"
         );
         assert!(profile.literal(escaped, plain).is_some());
+        assert_eq!(
+            profile
+                .literal("First $x$.\r\n\r\nSecond.", plain)
+                .as_deref(),
+            Some(r"First $x$.\LLnext Second.")
+        );
+        assert!(profile.literal("Before $x\n\n+y$.", plain).is_none());
+        assert!(profile.literal("\\emph{One\n\nTwo}", plain).is_none());
         let display = Shape::Display(0, 0);
         let table = Shape::Table(0, None);
         assert!(
@@ -1499,7 +2056,13 @@ mod tests {
         };
         assert_eq!(unicode.visible(r"$\mathbb{R}+\alpha-h$").unwrap(), "ℝ+𝛼−ℎ");
         assert!(unicode.visible(r"$\mathbb{x}$").is_none());
-        assert!(profile.literal(&"x".repeat(MAX_BYTES + 1), plain).is_none());
+        let long = "研究 Test ".repeat(1500);
+        assert_eq!(profile.literal(&long, plain).unwrap(), long.trim_end());
+        assert!(
+            profile
+                .literal(&format!(r"{long}\input{{x}}"), plain)
+                .is_none()
+        );
         assert!(
             profile
                 .literal(r"\begin{tabular}{lr}A & 5 \\ B & $x_1$\end{tabular}", table)

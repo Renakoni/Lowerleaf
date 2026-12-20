@@ -1,6 +1,7 @@
 use super::preferences::{Preferences, Zoom};
+use crate::i18n::{self, Text};
 use crate::{editor::Editor, project, typeset};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -20,14 +21,21 @@ impl Settings {
         Ok(s)
     }
     pub fn new(p: &Preferences, e: &Editor) -> Result<Self> {
-        let original = e.current_text(&e.main)?;
-        let detected = detect(e, &e.main, &original);
+        Self::for_target(p, e, e.main.clone())
+    }
+    pub(super) fn for_target(
+        p: &Preferences,
+        e: &Editor,
+        main: std::path::PathBuf,
+    ) -> Result<Self> {
+        let original = e.current_text(&main)?;
+        let detected = detect(e, &main, &original);
         Ok(Self {
             prefs: p.clone(),
             engine: detected.name.into(),
             detected,
             original,
-            main: e.main.clone(),
+            main,
             changed_main: false,
             error: None,
         })
@@ -42,28 +50,35 @@ impl Settings {
         let mut apply = false;
         let mut cancel = false;
         let modal = egui::Modal::new("preferences".into()).show(ctx, |ui| {
-            ui.set_width(390.);
-            ui.heading("设置");
+            ui.set_width(430.);
+            ui.heading(Text::Settings.get());
             ui.separator();
-            ui.strong("编辑器");
+            ui.strong(Text::Editor.get());
             egui::Grid::new("editor-prefs")
                 .num_columns(2)
                 .spacing([18., 9.])
                 .show(ui, |ui| {
-                    ui.label("源码字号");
+                    ui.label(Text::Language.get());
+                    ui.horizontal(|ui| {
+                        let language = &mut self.prefs.language;
+                        ui.selectable_value(language, i18n::Language::Chinese, Text::Chinese.get());
+                        ui.selectable_value(language, i18n::Language::English, Text::English.get());
+                    });
+                    ui.end_row();
+                    ui.label(Text::SourceFontSize.get());
                     ui.add(
                         egui::Slider::new(&mut self.prefs.font_size, 11.0..=24.)
                             .integer()
                             .suffix(" pt"),
                     );
                     ui.end_row();
-                    ui.label("默认页面缩放");
+                    ui.label(Text::DefaultZoom.get());
                     ui.horizontal(|ui| {
                         let mode = &mut self.prefs.zoom;
                         let fixed = matches!(mode, Zoom::Scale(_));
-                        ui.selectable_value(mode, Zoom::Width, "适合宽度");
-                        ui.selectable_value(mode, Zoom::Page, "整页");
-                        if ui.selectable_label(fixed, "固定").clicked() && !fixed {
+                        ui.selectable_value(mode, Zoom::Width, Text::FitWidth.get());
+                        ui.selectable_value(mode, Zoom::Page, Text::FitPage.get());
+                        if ui.selectable_label(fixed, Text::Fixed.get()).clicked() && !fixed {
                             *mode = Zoom::Scale(1.);
                         }
                         if let Zoom::Scale(n) = mode {
@@ -81,25 +96,39 @@ impl Settings {
                         }
                     });
                     ui.end_row();
-                    ui.label("工作区");
-                    ui.checkbox(&mut self.prefs.numbers, "显示源码行号");
+                    ui.label(Text::Workspace.get());
+                    ui.checkbox(&mut self.prefs.auto_pair, Text::PairDelimiters.get());
                     ui.end_row();
                     ui.label("");
-                    ui.checkbox(&mut self.prefs.sidebar, "展开侧栏");
+                    ui.checkbox(&mut self.prefs.numbers, Text::LineNumbers.get());
                     ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut self.prefs.sidebar, Text::OpenSidebar.get());
+                    ui.end_row();
+                    #[cfg(windows)]
+                    {
+                        ui.label(Text::Graphics.get());
+                        ui.checkbox(
+                            &mut self.prefs.hardware_acceleration,
+                            Text::Acceleration.get(),
+                        )
+                        .on_hover_text(Text::AccelerationHint.get());
+                        ui.end_row();
+                    }
                 });
             ui.separator();
-            ui.strong("当前工程");
+            ui.strong(Text::CurrentProject.get());
             let old = self.main.clone();
-            egui::ComboBox::from_label("编译主文件")
+            egui::ComboBox::from_label(Text::PreviewTarget.get())
                 .selected_text(self.main.display().to_string())
                 .show_ui(ui, |ui| {
                     if let Some(inputs) = &e.inputs {
                         for (file, text) in &inputs.texts {
-                            if project::is_tex(file)
-                                && text
-                                    .lines()
-                                    .any(|l| l.trim_start().starts_with(r"\documentclass"))
+                            if project::is_typst(file)
+                                || project::is_tex(file)
+                                    && text
+                                        .lines()
+                                        .any(|l| l.trim_start().starts_with(r"\documentclass"))
                             {
                                 ui.selectable_value(
                                     &mut self.main,
@@ -113,21 +142,24 @@ impl Settings {
             if self.main != old {
                 self.changed_main = true;
             }
-            egui::ComboBox::from_label("编译引擎")
-                .selected_text(&self.engine)
-                .show_ui(ui, |ui| {
-                    for name in ["LuaLaTeX", "XeLaTeX", "pdfLaTeX"] {
-                        ui.selectable_value(&mut self.engine, name.into(), name);
-                    }
-                });
+            if self.main.as_os_str().is_empty() {
+                ui.weak(Text::SelectTarget.get());
+            } else if project::is_typst(&self.main) {
+                ui.label(Text::TypstCompiler.get());
+            } else {
+                egui::ComboBox::from_label(Text::Compiler.get())
+                    .selected_text(&self.engine)
+                    .show_ui(ui, |ui| {
+                        for name in ["LuaLaTeX", "XeLaTeX", "pdfLaTeX"] {
+                            ui.selectable_value(&mut self.engine, name.into(), name);
+                        }
+                    });
+            }
             let selected = &self.detected;
             if self.engine != selected.name {
-                ui.weak("应用后会将引擎选择写入主文件开头。");
+                ui.weak(Text::EngineHint.get());
             } else if let Some(other) = selected.suggestion {
-                ui.weak(format!(
-                    "当前指定了 {}。{}可尝试 {other}。",
-                    selected.name, selected.reason
-                ));
+                ui.weak(i18n::engine_hint(selected.name, selected.reason, other));
             } else {
                 ui.weak(selected.reason);
             }
@@ -136,8 +168,10 @@ impl Settings {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                apply = ui.button("应用设置").clicked();
-                cancel = ui.button("取消").clicked();
+                apply = ui
+                    .button(Text::Apply.in_language(self.prefs.language))
+                    .clicked();
+                cancel = ui.button(Text::Cancel.get()).clicked();
             });
         });
         if self.changed_main {
@@ -147,12 +181,7 @@ impl Settings {
             self.changed_main = false;
         }
         if apply {
-            let path = e.root.join(&self.main);
             if self.engine != self.detected.name {
-                ensure!(
-                    e.current_text(&self.main)? == self.original,
-                    "主文件已在外部更新，请重新打开设置"
-                );
                 let mut lines: Vec<_> = self
                     .original
                     .trim_start_matches('\u{feff}')
@@ -189,19 +218,10 @@ impl Settings {
                 }
             }
             if self.main != e.main {
-                let mut next = Editor::open_in(&path, Some(&e.root), ctx)?;
-                ensure!(next.main == self.main, "此文件指定了其他主文件");
-                crate::project::draft::remember_main(&e.root, &self.main)?;
-                next.untitled = e.untitled.take();
-                if let Some(d) = &mut next.untitled {
-                    d.entry = path;
-                }
-                if e.reviewing {
-                    next.set_review(true)?;
-                }
-                *e = next;
+                e.select_target(&self.main)?;
             }
             self.prefs.save()?;
+            self.prefs.language.activate();
             if self.prefs.zoom != p.zoom {
                 *zoom = self.prefs.zoom;
             }
@@ -212,6 +232,20 @@ impl Settings {
     }
 }
 fn detect(e: &Editor, main: &std::path::Path, s: &str) -> typeset::Selection {
+    if main.as_os_str().is_empty() {
+        return typeset::Selection {
+            name: "",
+            reason: "",
+            suggestion: None,
+        };
+    }
+    if project::is_typst(main) {
+        return typeset::Selection {
+            name: "Typst",
+            reason: Text::LocalTypst.get(),
+            suggestion: None,
+        };
+    }
     if let Some(inputs) = e.inputs.as_ref() {
         inputs.selection(main, s)
     } else {
@@ -223,6 +257,9 @@ pub(crate) fn engine_name(e: &Editor, s: &str) -> &'static str {
 }
 
 pub(super) fn suggested_engine(e: &Editor) -> Option<&'static str> {
+    if e.is_typst() {
+        return None;
+    }
     e.inputs
         .as_ref()
         .and_then(|i| i.texts.get(&e.main))

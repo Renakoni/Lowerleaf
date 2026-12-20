@@ -9,6 +9,18 @@ use std::{
 const LOOSE: &str = r"\sloppy\hfuzz=0pt\relax ";
 const TIGHT: &str = r"\fussy\hfuzz=0pt\relax ";
 
+pub(in crate::typeset::live) fn display_edge(line: &str) -> bool {
+    line.strip_prefix(r"\begin{")
+        .or_else(|| line.strip_prefix(r"\end{"))
+        .and_then(|s| s.strip_suffix('}'))
+        .is_some_and(|s| {
+            matches!(
+                s.trim_end_matches('*'),
+                "align" | "equation" | "gather" | "multline" | "displaymath"
+            )
+        })
+}
+
 // An inline start with prose on the same line is not a safe cut.
 pub(in crate::typeset::live) fn minipage_edge(line: &str) -> bool {
     if line == r"\end{minipage}" {

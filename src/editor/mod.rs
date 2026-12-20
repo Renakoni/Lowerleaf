@@ -1,8 +1,11 @@
+mod compilation;
 mod export;
 mod paper;
 mod patches;
 mod preview;
+mod typst;
 
+use crate::i18n::{self, Text};
 use crate::{
     project::{
         self, Inputs,
@@ -25,6 +28,13 @@ use std::{
 };
 
 type ParagraphImage = ([f32; 4], [f32; 4], preview::Patch);
+const SAVE_DELAY: Duration = Duration::from_millis(320);
+
+fn wake_after(ctx: &Gui, delay: Duration) {
+    // egui subtracts one frame from a delayed repaint.
+    let frame = Duration::from_secs_f32(ctx.input(|i| i.predicted_dt));
+    ctx.request_repaint_after(delay + frame);
+}
 
 pub struct Editor {
     pub reviewing: bool,
@@ -33,27 +43,44 @@ pub struct Editor {
     pub selected_change: Option<String>,
     pub accepted_text: String,
     pub root: PathBuf,
-    pub main: PathBuf,
     pub file: PathBuf,
     pub base: String,
     pub draft: String,
     pub conflict: bool,
+    pub inline: Option<Inline>,
+    pub block: Option<PaperBlock>,
+    pub paper_cursor: bool,
+    pub paper_splice: bool,
+    pub jump: Option<Range<usize>>,
+    next_caret: Option<NextCaret>,
+    pub compilation: compilation::Compilation,
+    changed: Option<Instant>,
+    pub composing: bool,
+    disk_check: Instant,
+    pub untitled: Option<Draft>,
+    session: Session,
+}
+
+// A proof owns the complete result pipeline, including in-flight requests.
+// The writable buffer and project (including an unsaved draft) stay in Editor.
+pub struct Session {
+    pub main: PathBuf,
     clean_revision: Option<u64>,
     pub inputs: Option<Arc<Inputs>>,
+    catalog: std::cell::RefCell<(std::sync::Weak<Inputs>, project::targets::Catalog)>,
+    pub typst: typst::State,
     pub edition: Option<Arc<Edition>>,
     pub page: usize,
     pub reading_page: usize,
+    pub paper_back: Vec<(usize, [f32; 2])>,
+    pub sync_source: bool,
     pub scroll_to_page: bool,
     pub texture: Option<TextureHandle>,
     pub first_page: Option<TextureHandle>,
     pub first_page_size: egui::Vec2,
     proof: Option<Arc<egui::ColorImage>>,
-    pub inline: Option<Inline>,
-    pub block: Option<PaperBlock>,
-    pub paper_cursor: bool,
-    pub jump: Option<Range<usize>>,
+    pub paper_selection: Option<String>,
     pub highlight: Option<(usize, [f32; 4], Instant)>,
-    next_caret: Option<NextCaret>,
     pub pending: bool,
     pub eps_progress: Option<(usize, usize)>,
     pub error: Option<String>,
@@ -69,88 +96,62 @@ pub struct Editor {
     rendering: Option<Arc<Edition>>,
     pub raster_ready: bool,
     worker: Worker,
-    changed: Option<Instant>,
-    pub composing: bool,
-    disk_check: Instant,
     raster_gen: u64,
     renderer: PageRenderer,
-    pub untitled: Option<Draft>,
+    requested: bool,
 }
 
-impl Editor {
-    pub fn open(path: &Path, ctx: &Gui) -> Result<Self> {
-        Self::open_in(path, None, ctx)
+impl std::ops::Deref for Editor {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.session
     }
-    pub fn open_in(path: &Path, project_root: Option<&Path>, ctx: &Gui) -> Result<Self> {
-        let path = if path.is_dir() {
-            path.join("main.tex")
-        } else {
-            path.into()
-        };
-        let path = path
-            .canonicalize()
-            .with_context(|| format!("找不到 {}", path.display()))?;
-        let base = fs::read_to_string(&path).context("无法读取 UTF-8 的 LaTeX 源稿")?;
-        let folder = path.parent().context("无工程目录")?;
-        let mut entry = path.clone();
-        if let Some(root) = base.lines().take(12).find_map(|l| {
-            let (key, val) = l.split_once('=')?;
-            key.trim()
-                .replace(' ', "")
-                .eq_ignore_ascii_case("%!texroot")
-                .then_some(val.trim())
-        }) {
-            entry = folder
-                .join(root)
-                .canonicalize()
-                .context("找不到 % !TeX root 指定的主文件")?;
-        } else if !base.contains("\\documentclass")
-            && let Some(parent) = folder
-                .ancestors()
-                .take(4)
-                .map(|p| p.join("main.tex"))
-                .find(|p| p.is_file())
-        {
-            entry = parent.canonicalize()?;
-        }
-        let root = project_root
-            .unwrap_or(entry.parent().context("无工程目录")?)
-            .canonicalize()?;
-        let main = entry.strip_prefix(&root)?.to_owned();
-        let file = path
-            .strip_prefix(&root)
-            .context("章节位于工程目录以外")?
-            .to_owned();
-        let worker = Worker::start(root.clone(), main.clone(), ctx.clone());
+}
+impl std::ops::DerefMut for Editor {
+    fn deref_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+}
+
+impl Session {
+    fn start(
+        root: &Path,
+        main: PathBuf,
+        compilation: &compilation::Compilation,
+        reviewing: bool,
+    ) -> Self {
+        let ctx = &compilation.ctx;
+        let worker = Worker::start(
+            root.to_owned(),
+            main.clone(),
+            ctx.clone(),
+            compilation.automatic(&main),
+            reviewing,
+            false,
+            compilation.external.clone(),
+        );
+        Self::with_worker(main, worker, ctx)
+    }
+    fn with_worker(main: PathBuf, worker: Worker, ctx: &Gui) -> Self {
         let renderer = PageRenderer::start(ctx);
-        Ok(Self {
-            reviewing: false,
-            revisions: Revisions::default(),
-            edit_epoch: 0,
-            selected_change: None,
-            accepted_text: String::new(),
-            root,
+        Self {
             main,
-            file,
-            base: base.clone(),
-            draft: base,
-            conflict: false,
             clean_revision: None,
             inputs: None,
+            catalog: Default::default(),
             edition: None,
+            typst: Default::default(),
             page: 0,
             reading_page: 0,
+            paper_back: Vec::new(),
+            sync_source: false,
             scroll_to_page: true,
             texture: None,
             first_page: None,
             first_page_size: egui::Vec2::ZERO,
             proof: None,
-            inline: None,
-            block: None,
-            paper_cursor: false,
-            jump: None,
+            paper_selection: None,
             highlight: None,
-            next_caret: None,
             pending: true,
             eps_progress: None,
             error: None,
@@ -166,14 +167,98 @@ impl Editor {
             rendering: None,
             raster_ready: false,
             worker,
-            changed: None,
-            composing: false,
-            disk_check: Instant::now(),
             raster_gen: 0,
             renderer,
-            untitled: None,
+            requested: false,
+        }
+    }
+}
+
+impl Editor {
+    pub fn open(path: &Path, ctx: &Gui) -> Result<Self> {
+        Self::open_in(path, None, ctx)
+    }
+    pub fn open_in(path: &Path, project_root: Option<&Path>, ctx: &Gui) -> Result<Self> {
+        Ok(Self::prepare(path, project_root)?(ctx))
+    }
+    pub fn prepare(
+        path: &Path,
+        project_root: Option<&Path>,
+    ) -> Result<impl FnOnce(&Gui) -> Self + use<>> {
+        let path = path
+            .canonicalize()
+            .with_context(|| i18n::not_found(path.display()))?;
+        let (root, main, file, base) = if path.is_dir() {
+            if project_root.is_none() {
+                let entry = project::draft::choose_main(&path)?;
+                if entry != path {
+                    return Self::prepare(&entry, Some(&path));
+                }
+            }
+            let inputs = Inputs::read(&path, Path::new(""))?;
+            let (file, base) = inputs.texts.into_iter().next().unwrap_or_default();
+            (path, PathBuf::new(), file, base)
+        } else {
+            let base = fs::read_to_string(&path).context(Text::ReadSourceFailed.get())?;
+            let folder = path.parent().context(Text::NoProjectFolder.get())?;
+            let mut entry = path.clone();
+            if project_root.is_none() && project::is_tex(&path) {
+                if let Some(root) = project::targets::tex_root(&base) {
+                    entry = folder
+                        .join(root)
+                        .canonicalize()
+                        .context(Text::NoRoot.get())?;
+                } else if !base.contains("\\documentclass")
+                    && let Some(parent) = folder
+                        .ancestors()
+                        .take(4)
+                        .map(|p| p.join("main.tex"))
+                        .find(|p| p.is_file())
+                {
+                    entry = parent.canonicalize()?;
+                }
+            }
+            let root = project_root
+                .unwrap_or(entry.parent().context(Text::NoProjectFolder.get())?)
+                .canonicalize()?;
+            let main = entry.strip_prefix(&root)?.to_owned();
+            let file = path
+                .strip_prefix(&root)
+                .context(Text::ChapterOutside.get())?
+                .to_owned();
+            (root, main, file, base)
+        };
+        let attach = compilation::Compilation::prepare(&root, &main, &file, &base);
+        Ok(move |ctx| {
+            let (compilation, worker) = attach(ctx);
+            let session = Session::with_worker(main, worker, ctx);
+            Self {
+                session,
+                reviewing: false,
+                revisions: Revisions::default(),
+                edit_epoch: 0,
+                selected_change: None,
+                accepted_text: String::new(),
+                root,
+                file,
+                base: base.clone(),
+                draft: base,
+                conflict: false,
+                inline: None,
+                block: None,
+                paper_cursor: false,
+                paper_splice: false,
+                jump: None,
+                next_caret: None,
+                compilation,
+                changed: None,
+                composing: false,
+                disk_check: Instant::now(),
+                untitled: None,
+            }
         })
     }
+    #[cfg(test)]
     pub fn from_draft(draft: Draft, ctx: &Gui) -> Result<Self> {
         let mut e = Self::open_in(&draft.entry, Some(&draft.root), ctx)?;
         e.untitled = Some(draft);
@@ -185,27 +270,64 @@ impl Editor {
             .is_some_and(|d| !d.blank || self.draft != Template::Blank.source())
     }
     pub fn flush(&mut self) -> Result<()> {
-        self.apply()?;
-        ensure!(!self.conflict, "请先处理磁盘上的修改");
-        self.save()
+        ensure!(!self.conflict, Text::ResolveDisk.get());
+        if self.inline.is_some() {
+            self.apply()
+        } else {
+            self.save()
+        }
+    }
+    pub fn manuscript_source(&self) -> bool {
+        project::targets::manuscript(&self.file)
+    }
+    pub fn typst_source(&self) -> bool {
+        project::is_typst(&self.file)
     }
     pub fn dirty(&self) -> bool {
         self.base != self.draft
     }
+    fn start_save_timer(&self) -> Instant {
+        wake_after(&self.renderer.repaint, SAVE_DELAY);
+        Instant::now()
+    }
     pub fn edited(&mut self, preview_visible: bool) {
+        #[cfg(windows)]
+        if self.changed.is_none()
+            && self.dirty()
+            && let Some(doc) = &self.edition
+        {
+            doc.park_navigation();
+        }
         if !self.pending {
             self.clean_revision = self.error.is_none().then(|| self.worker.revision());
         }
         self.cancel_picture();
-        self.first_page = None;
+        if preview_visible {
+            self.hold_opening();
+        } else {
+            self.clear_opening();
+        }
         self.worker.editing();
         self.next_caret = None;
-        self.changed = Some(Instant::now());
+        let typing = self.changed.is_some();
+        self.changed = Some(self.start_save_timer());
         self.pending = true;
         self.inline = None;
+        if !self.automatic() || self.external_pending() {
+            return;
+        }
+        if self.is_typst() {
+            self.preview_typst();
+            return;
+        }
         if preview_visible {
             self.echo = self.project_change(&self.file, &self.draft);
             self.send_live(&self.file.clone(), &self.draft.clone());
+            if typing {
+                wake_after(&self.renderer.repaint, SAVE_DELAY / 2);
+            } else if !self.composing {
+                self.try_preview();
+            }
         } else {
             self.clear_preview();
         }
@@ -226,11 +348,14 @@ impl Editor {
             self.changed = None;
             self.pending = false;
             self.clear_preview();
-            self.status = "排版已更新".into();
+            self.status = Text::Typeset.get().into();
         }
     }
 
     pub fn current_text(&self, file: &Path) -> Result<String> {
+        if file.as_os_str().is_empty() {
+            return Ok(String::new());
+        }
         let text = fs::read_to_string(self.root.join(file))?;
         if self.reviewing {
             Ok(Revisions::load(&self.root)?.project(file, text))
@@ -238,8 +363,7 @@ impl Editor {
             Ok(text)
         }
     }
-    fn load_file(&mut self, file: &Path) -> Result<String> {
-        let raw = fs::read_to_string(self.root.join(file))?;
+    fn project_text(&mut self, file: &Path, raw: String) -> Result<String> {
         if self.reviewing {
             self.revisions = Revisions::load(&self.root)?;
             self.accepted_text.clone_from(&raw);
@@ -260,17 +384,20 @@ impl Editor {
             }
             Ok(())
         } else {
-            project::save(&self.root.join(file), expected, next)
+            self.compilation
+                .external
+                .save(&self.root, file, expected, next)
         }
     }
     pub fn set_review(&mut self, active: bool) -> Result<()> {
+        ensure!(!active || !self.is_typst(), Text::TypstNoReview.get());
         self.flush()?;
         let set = if active {
             Revisions::load(&self.root)?
         } else {
             Revisions::default()
         };
-        let disk = fs::read_to_string(self.root.join(&self.file))?;
+        let disk = self.compilation.external.accepted(&self.root, &self.file)?;
         self.accepted_text = if active { disk.clone() } else { String::new() };
         let text = set.project(&self.file, disk);
         let keep_page = !self.pending
@@ -279,8 +406,9 @@ impl Editor {
             && self.revisions.pending.is_empty()
             && set.pending.is_empty()
             && self.base == text;
+        self.compilation.clear_cache();
         self.reviewing = active;
-        self.first_page = None;
+        self.clear_opening();
         self.revisions = set;
         self.edit_epoch += 1;
         self.selected_change = None;
@@ -306,61 +434,102 @@ impl Editor {
         self.error = None;
         self.pending = !keep_page;
         self.worker.set_review(active, !keep_page);
+        if keep_page {
+            self.resume_preview();
+        }
         Ok(())
     }
     pub fn decide(&mut self, change: &Change, accept: bool) -> Result<()> {
         self.flush()?;
         self.revisions = Revisions::decide(&self.root, change, accept)?;
+        if accept {
+            self.compilation.external.local(
+                &change.file,
+                &fs::read_to_string(self.root.join(&change.file))?,
+            );
+        }
         self.edit_epoch += 1;
         self.selected_change = None;
         self.next_caret = None;
         self.jump = None;
         self.reload()?;
         self.status = if accept {
-            "已接受段落修改"
+            Text::ChangeAccepted.get()
         } else {
-            "已拒绝段落修改"
+            Text::ChangeRejected.get()
         }
         .into();
         Ok(())
     }
+    // The native preview can start before save. Feed both the same bytes
+    // without changing editor offsets while the user is composing.
+    fn saved_newlines(&self, text: &str) -> Option<String> {
+        let bare_lf = |s: &str| {
+            s.match_indices('\n')
+                .any(|(at, _)| !s[..at].ends_with('\r'))
+        };
+        (self.base.contains("\r\n") && bare_lf(text) && !bare_lf(&self.base))
+            .then(|| text.replace("\r\n", "\n").replace('\n', "\r\n"))
+    }
+
     pub fn save(&mut self) -> Result<()> {
+        ensure!(!self.composing, Text::FinishCurrentInput.get());
         if !self.dirty() {
             if self.changed.take().is_some() && self.pending {
                 // Undo before autosave can return exactly to disk without a file event.
-                self.worker.saved();
+                self.submit_saved_preview();
+                self.worker.saved(self.page);
             }
             return Ok(());
         }
-        if self.base.contains("\r\n") && !self.base.replace("\r\n", "").contains('\n') {
-            self.draft = self.draft.replace("\r\n", "\n").replace('\n', "\r\n");
+        if let Some(text) = self.saved_newlines(&self.draft) {
+            self.draft = text;
         }
         let result = if self.reviewing {
             self.write_text(&self.file.clone(), &self.base.clone(), &self.draft.clone())
         } else {
-            project::save(&self.root.join(&self.file), &self.base, &self.draft)
+            self.compilation
+                .external
+                .save(&self.root, &self.file, &self.base, &self.draft)
         };
         if let Err(err) = result {
+            self.clear_preview();
             self.conflict = true;
             self.changed = None;
             return Err(err);
         }
         self.base = self.draft.clone();
+        if self
+            .worker
+            .typst
+            .as_ref()
+            .is_some_and(|client| client.committed(&self.file, &self.draft))
+        {
+            self.changed = None;
+            self.conflict = false;
+            return Ok(());
+        }
         self.submit_saved_preview();
-        self.worker.saved();
+        self.worker.saved(self.page);
         self.changed = None;
         self.conflict = false;
         self.pending = true;
-        self.status = "已保存，正在排版".into();
+        self.status = if self.automatic() {
+            Text::SavedCompiling.get()
+        } else {
+            Text::SavedWaiting.get()
+        }
+        .into();
         Ok(())
     }
     pub fn switch(&mut self, file: &Path) -> Result<()> {
         if self.file == file {
             return Ok(());
         }
-        ensure!(self.inline.is_none(), "请先提交或取消页面文字");
+        ensure!(self.inline.is_none(), Text::FinishPage.get());
         self.save()?;
-        let text = self.load_file(file)?;
+        let raw = self.compilation.external.accepted(&self.root, file)?;
+        let text = self.project_text(file, raw)?;
         self.block = None;
         self.paper_cursor = false;
         self.clear_preview();
@@ -370,15 +539,17 @@ impl Editor {
         self.jump = None;
         self.conflict = false;
         self.changed = None;
+        self.warm_focus();
         Ok(())
     }
     pub fn reload(&mut self) -> Result<()> {
-        let file = if self.file != self.main && !self.root.join(&self.file).try_exists()? {
-            self.main.clone()
-        } else {
-            self.file.clone()
-        };
-        let text = self.load_file(&file)?;
+        let raw = self.compilation.external.accepted(&self.root, &self.file)?;
+        self.reload_buffer(self.file.clone(), raw)?;
+        self.worker.saved(self.reading_page);
+        Ok(())
+    }
+    fn reload_buffer(&mut self, file: PathBuf, raw: String) -> Result<()> {
+        let text = self.project_text(&file, raw)?;
         self.file = file;
         self.base = text.clone();
         self.draft = text;
@@ -388,9 +559,8 @@ impl Editor {
         self.clear_preview();
         self.changed = None;
         self.error = None;
-        self.status = "已载入磁盘版本".into();
+        self.status = Text::LoadedDisk.get().into();
         self.pending = true;
-        self.worker.refresh();
         Ok(())
     }
 
@@ -408,47 +578,62 @@ impl Editor {
                 }
             }
         });
-        self.sync_disk(composing || self.composing);
+        if let Some(edit) = &mut self.inline {
+            edit.composing = self.composing;
+        }
+        self.sync_disk(ctx, composing || self.composing);
         self.poll_compiler(ctx);
+        if self.is_typst() && self.automatic() && !self.external_pending() {
+            self.preview_typst();
+        }
         self.poll_pages(ctx);
         self.poll_live(ctx);
     }
 
-    fn sync_disk(&mut self, composing: bool) {
-        if self.disk_check.elapsed() >= Duration::from_millis(350) {
-            self.disk_check = Instant::now();
-            if self.reviewing
-                && let Ok(set) = Revisions::load(&self.root)
-            {
-                self.revisions = set;
-            }
-            if let Ok(raw) = fs::read_to_string(self.root.join(&self.file))
-                && let text = {
-                    if self.reviewing {
-                        self.accepted_text.clone_from(&raw);
-                    }
-                    self.revisions.project(&self.file, raw)
-                }
-                && text != self.base
-            {
-                if composing || self.dirty() || self.inline.is_some() || self.block.is_some() {
-                    self.conflict = true;
-                    self.changed = None;
-                } else {
-                    self.echo = self.project_change(&self.file, &text);
-                    self.send_live(&self.file.clone(), &text);
-                    self.base = text.clone();
-                    self.draft = text;
-                    self.pending = true;
-                }
-            }
+    fn sync_disk(&mut self, ctx: &Gui, composing: bool) {
+        if self.conflict {
+            return;
         }
-        if !self.conflict
-            && !self.composing
-            && self
-                .changed
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(320))
+        // The project scanner handles ordinary sources. Review proposals
+        // live outside its input set and can change independently.
+        if self.reviewing && !self.external_pending() {
+            let interval = Duration::from_millis(350);
+            if self.disk_check.elapsed() >= interval {
+                self.disk_check = Instant::now();
+                if let Ok(set) = Revisions::load(&self.root) {
+                    self.revisions = set;
+                    if self
+                        .revisions
+                        .project(&self.file, self.accepted_text.clone())
+                        != self.base
+                    {
+                        self.compilation.external.notice(&self.file);
+                    }
+                }
+            }
+            wake_after(ctx, interval.saturating_sub(self.disk_check.elapsed()));
+        }
+        if (composing || self.dirty() || self.inline.is_some() || self.block.is_some())
+            && self.compilation.external.file().as_ref() == Some(&self.file)
         {
+            self.clear_preview();
+            self.conflict = true;
+            self.changed = None;
+            return;
+        }
+        if !self.composing
+            && let Some(t) = self.changed
+        {
+            let left = SAVE_DELAY.saturating_sub(t.elapsed());
+            if !left.is_zero() {
+                // While typing, coalesce requests during the first half
+                // of autosave. A parked engine can use the remainder.
+                if left <= SAVE_DELAY / 2 {
+                    self.try_preview();
+                }
+                wake_after(ctx, left);
+                return;
+            }
             if let Err(e) = self.save() {
                 self.error = Some(format!("{e:#}"));
             }
@@ -463,15 +648,152 @@ impl Editor {
         if let Some(inputs) = self.inputs.clone() {
             self.pending = true;
             self.error = None;
-            self.status = "正在转换 EPS 插图".into();
+            self.status = Text::ConvertingEps.get().into();
+            self.requested = true;
             self.worker.prepare_eps(files, inputs);
         }
     }
+    pub fn project_changed(&mut self) {
+        self.worker.saved(self.reading_page);
+        self.pending = true;
+    }
     pub fn refresh(&mut self) -> Result<()> {
-        self.apply()?;
-        self.save()?;
+        ensure!(!self.external_pending(), Text::LoadExternalFirst.get());
+        if !self.has_target() {
+            if project::targets::manuscript(&self.file) {
+                self.select_target(&self.file.clone())?;
+                if self.automatic() {
+                    return Ok(());
+                }
+            } else {
+                anyhow::bail!(Text::ChooseDocument.get())
+            }
+        }
+        self.flush()?;
+        self.requested = true;
         self.worker.refresh();
         self.pending = true;
         Ok(())
     }
+}
+
+#[test]
+fn flushing_during_ime_preedit_never_saves_composition_text() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("main.typ");
+    fs::write(&path, "Original")?;
+    let mut e = Editor::open(&path, &Gui::default())?;
+    e.draft.push_str(" han");
+    e.composing = true;
+    e.edited(false);
+    assert!(e.flush().is_err());
+    assert_eq!(fs::read_to_string(&path)?, "Original");
+    e.composing = false;
+    e.draft = "Original 汉".into();
+    e.flush()?;
+    assert_eq!(fs::read_to_string(&path)?, "Original 汉");
+    Ok(())
+}
+
+#[test]
+fn external_edits_wait_for_confirmation_and_preserve_an_unsaved_draft() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("main.tex");
+    fs::write(&path, "Original")?;
+    let ctx = Gui::default();
+    let mut e = Editor::open(&path, &ctx)?;
+    for text in ["One", "Two", "Newest"] {
+        fs::write(&path, text)?;
+        e.compilation
+            .external
+            .read(&e.root, &e.main, || ctx.request_repaint())?;
+        e.sync_disk(&ctx, false);
+        assert_eq!(e.draft, "Original");
+        assert!(e.external_pending() && !e.compiling());
+        assert!(e.refresh().is_err());
+    }
+    e.load_external()?;
+    assert_eq!(e.draft, "Newest");
+    assert!(!e.external_pending());
+
+    e.draft.push_str(" local");
+    e.edited(false);
+    fs::write(&path, "Agent")?;
+    e.compilation
+        .external
+        .read(&e.root, &e.main, || ctx.request_repaint())?;
+    e.sync_disk(&ctx, false);
+    assert!(e.conflict && e.flush().is_err());
+    assert_eq!(e.draft, "Newest local");
+    assert_eq!(fs::read_to_string(&path)?, "Agent");
+    e.load_external()?;
+    assert_eq!(e.draft, "Agent");
+    assert!(!e.conflict && !e.external_pending());
+    Ok(())
+}
+
+#[test]
+fn switching_tabs_before_the_directory_scan_uses_the_accepted_chapter() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let chapter = Path::new("chapter.tex");
+    let main = dir.path().join("main.tex");
+    fs::write(&main, r"\documentclass{article}\input{chapter}")?;
+    fs::write(dir.path().join(chapter), "Outside")?;
+    let mut e = Editor::open(&main, &Gui::default())?;
+    // Keep the accepted snapshot independent of the directory watcher's timing.
+    e.compilation.external = Default::default();
+    e.compilation.external.local(chapter, "Before");
+    e.switch(chapter)?;
+    assert_eq!(e.draft, "Before");
+    assert_eq!(fs::read_to_string(dir.path().join(chapter))?, "Outside");
+    Ok(())
+}
+
+#[test]
+fn autosave_commits_the_same_typst_draft_after_a_windows_newline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("main.typ");
+    fs::write(&path, "One\r\nTwo")?;
+    let ctx = Gui::default();
+    let mut e = Editor::open(&path, &ctx)?;
+    e.draft.push_str("\nThree");
+    e.edited(true);
+    e.changed = Some(Instant::now() - Duration::from_millis(100));
+    e.preview_typst();
+    let draft = e.worker.revision();
+    assert!(draft > 0);
+    e.save()?;
+    assert_eq!(fs::read_to_string(path)?, "One\r\nTwo\r\nThree");
+    assert_eq!(e.worker.revision(), draft, "redundant build after autosave");
+    Ok(())
+}
+
+#[test]
+fn confirming_changes_does_not_accept_a_later_chapter_save() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("main.tex");
+    let chapter = Path::new("part.tex");
+    fs::write(&main, r"\documentclass{article}\input{part}")?;
+    fs::write(dir.path().join(chapter), "Before")?;
+    let mut e = Editor::open(&main, &Gui::default())?;
+    // Simulate a busy worker: its scan runs after the second external save.
+    e.compilation.external = Default::default();
+    let external = e.compilation.external.clone();
+    external.read(&e.root, &e.main, || {})?;
+    fs::write(dir.path().join(chapter), "First")?;
+    external.notice(chapter);
+    e.load_external()?;
+    fs::write(dir.path().join(chapter), "Second")?;
+    external.read(&e.root, &e.main, || {})?;
+    e.switch(chapter)?;
+    assert_eq!(e.draft, "First");
+    assert!(e.external_pending());
+    e.load_external()?;
+    assert_eq!(e.draft, "Second");
+    fs::remove_file(dir.path().join(chapter))?;
+    external.notice(chapter);
+    e.load_external()?;
+    assert_eq!(e.file, e.main);
+    assert!(!e.external_pending());
+    Ok(())
 }

@@ -1,4 +1,5 @@
 use super::Editor;
+use crate::i18n::Text;
 use crate::project::Inputs;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -8,24 +9,37 @@ use std::{
 };
 
 impl Editor {
+    // Cheap shared UI state. Re-read project inputs only when producing output.
+    pub fn proof_ready(&self) -> bool {
+        !self.pending
+            && !self.conflict
+            && !self.composing
+            && self.inline.is_none()
+            && self.error.is_none()
+            && self.pages() > 0
+            && self.edition.as_ref().is_none_or(|doc| !doc.provisional)
+            && !self.dirty()
+            && !self.external_pending()
+    }
+
     pub fn export(&self, path: &Path) -> Result<()> {
         ensure!(
             path.extension()
                 .is_some_and(|s| s.eq_ignore_ascii_case("pdf")),
-            "请选择 .pdf 文件"
+            Text::ChoosePdf.get()
         );
-        let doc = self.edition.as_ref().context("等待首次排版完成")?;
-        ensure!(
-            !self.dirty()
-                && !self.conflict
-                && !self.pending
-                && self.inline.is_none()
-                && self.error.is_none(),
-            "等待当前稿件完成排版后再导出"
-        );
+        ensure!(self.proof_ready(), Text::ExportAfterBuild.get());
+        if let Some(proof) = &self.typst.proof {
+            ensure!(
+                proof.matches(&self.current_inputs()?),
+                Text::ExportChanged.get()
+            );
+            return Self::copy_output(proof.pdf.path(), path);
+        }
+        let doc = self.edition.as_ref().context(Text::InitialBuild.get())?;
         ensure!(
             Inputs::read(&self.root, &self.main)? == *doc.inputs,
-            "工程已改变，等待最新排版后再导出"
+            Text::ExportChanged.get()
         );
         Self::copy_output(&doc.pdf, path)
     }
@@ -33,22 +47,19 @@ impl Editor {
         ensure!(
             path.extension()
                 .is_some_and(|s| s.eq_ignore_ascii_case("png")),
-            "请选择 .png 文件"
+            Text::ChoosePng.get()
         );
-        let doc = self.edition.as_ref().context("等待首次排版完成")?;
+        let doc = self.edition.as_ref().context(Text::InitialBuild.get())?;
         ensure!(
-            self.raster_ready
+            self.proof_ready()
+                && self.raster_ready
                 && self.texture.is_some()
-                && !self.dirty()
-                && !self.conflict
-                && !self.pending
-                && self.error.is_none()
-                && self.inline.is_none()
                 && self.current_inputs()? == *doc.inputs,
-            "等待当前页面完成排版后再导出"
+            Text::ExportAfterPage.get()
         );
-        let image = self.proof.as_ref().context("等待页面绘制完成")?;
-        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("无输出目录")?)?;
+        let image = self.proof.as_ref().context(Text::WaitForPage.get())?;
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(path.parent().context(Text::NoOutputFolder.get())?)?;
         let [w, h] = image.size;
         let [pw, ph] = doc.pages[self.page].size;
         let ppm =
@@ -75,7 +86,7 @@ impl Editor {
         ensure!(
             path.extension()
                 .is_some_and(|x| x.eq_ignore_ascii_case("pdf")),
-            "请选择 .pdf 文件"
+            Text::ChoosePdf.get()
         );
         let inputs = Arc::new(Inputs::read(root, main)?);
         let doc = crate::typeset::Compiler::new()?.compile(
@@ -86,12 +97,13 @@ impl Editor {
         )?;
         ensure!(
             Inputs::read(root, main)? == *inputs,
-            "正式稿在导出期间已更新，请重试"
+            Text::AcceptedChanged.get()
         );
         Self::copy_output(&doc.pdf, path)
     }
     fn copy_output(source: &Path, path: &Path) -> Result<()> {
-        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("无输出目录")?)?;
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(path.parent().context(Text::NoOutputFolder.get())?)?;
         std::io::copy(&mut fs::File::open(source)?, &mut tmp)?;
         tmp.persist(path)?;
         Ok(())

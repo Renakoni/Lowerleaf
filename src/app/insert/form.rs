@@ -1,4 +1,5 @@
 use super::{PaperInput, Target};
+use crate::i18n::{self, Text};
 use crate::{editor::Editor, tex::blocks::Context as BlockContext, typeset::mapping};
 use anyhow::{Result, ensure};
 use eframe::egui;
@@ -9,6 +10,7 @@ pub struct PaperForm {
     value: String,
     caption: String,
     reference: Vec<(String, String)>,
+    matches: Vec<usize>,
     first_frame: bool,
     pub error: Option<String>,
 }
@@ -29,7 +31,7 @@ impl PaperForm {
                         .plain()
                         && BlockContext::at(&target.source, target.range.end, body, chapter)
                             .plain(),
-                    "请选择完整的公式内容，选区不能截断 LaTeX 命令"
+                    Text::SelectMath.get()
                 );
             } else {
                 target.range = paragraph.end..paragraph.end;
@@ -49,6 +51,7 @@ impl PaperForm {
             } else {
                 String::new()
             },
+            matches: (0..refs.len()).collect(),
             reference: refs,
             first_frame: true,
             error: None,
@@ -58,7 +61,7 @@ impl PaperForm {
         let v = self.value.trim();
         Ok(match self.kind {
             PaperInput::Math | PaperInput::Display => {
-                ensure!(!v.is_empty(), "请输入公式");
+                ensure!(!v.is_empty(), Text::EnterMath.get());
                 (
                     if self.kind == PaperInput::Math {
                         format!(r"\({v}\)")
@@ -70,10 +73,7 @@ impl PaperForm {
             }
             PaperInput::Citation => {
                 let keys: Vec<_> = v.split(',').map(str::trim).collect();
-                ensure!(
-                    keys.iter().all(|k| valid_key(k)),
-                    "请输入引用键，多条文献用英文逗号分隔"
-                );
+                ensure!(keys.iter().all(|k| valid_key(k)), Text::EnterKeys.get());
                 (format!("\\cite{{{}}}", keys.join(",")), true)
             }
             PaperInput::Link => {
@@ -82,7 +82,7 @@ impl PaperForm {
                         || v.starts_with("http://")
                         || v.starts_with("mailto:"))
                         && !v.chars().any(|c| c.is_whitespace() || "{}\\^".contains(c)),
-                    "请输入有效的 HTTP、HTTPS 或 mailto 链接"
+                    Text::ValidLink.get()
                 );
                 let label = if self.caption.is_empty() {
                     mapping::escape_text(v)
@@ -105,7 +105,7 @@ impl PaperForm {
                 && ui.memory(|m| m.top_modal_layer() == Some(layer))
                 && std::mem::take(&mut self.first_frame);
             ui.set_width(440.);
-            ui.heading(format!("插入{}", self.kind.title()));
+            ui.heading(i18n::insert_title(self.kind.title()));
             let anchor = if matches!(self.kind, PaperInput::Citation) {
                 self.target.range.end
             } else {
@@ -116,20 +116,19 @@ impl PaperForm {
                 .filter(|b| *b == b'\n')
                 .count()
                 + 1;
-            ui.small(format!(
-                "{}  ·  {}  ·  第 {} 行",
+            ui.small(i18n::insert_at(
                 if self.kind == PaperInput::Display && self.target.range.is_empty() {
-                    "排版正文 · 段落之后"
+                    Text::AfterParagraph.get()
                 } else {
-                    "排版正文"
+                    Text::OnPage.get()
                 },
                 self.target.file.display(),
-                line
+                line,
             ));
             ui.separator();
             match self.kind {
                 PaperInput::Math | PaperInput::Display => {
-                    ui.label("LaTeX 公式");
+                    ui.label(Text::LaTeXMath.get());
                     let field = ui.add(
                         egui::TextEdit::multiline(&mut self.value)
                             .font(egui::TextStyle::Monospace)
@@ -142,44 +141,52 @@ impl PaperForm {
                 }
                 PaperInput::Citation => {
                     let field = ui.add(
-                        egui::TextEdit::singleline(&mut self.value).hint_text("搜索或输入引用键"),
+                        egui::TextEdit::singleline(&mut self.value)
+                            .hint_text(Text::SearchCitations.get()),
                     );
                     if focus {
                         field.request_focus();
                     }
-                    let query = self.value.to_lowercase();
-                    egui::ScrollArea::vertical()
-                        .max_height(180.)
-                        .show(ui, |ui| {
-                            for (key, label) in self
-                                .reference
-                                .iter()
-                                .filter(|(k, s)| {
-                                    k.to_lowercase().contains(&query)
-                                        || s.to_lowercase().contains(&query)
-                                })
-                                .take(100)
-                            {
-                                if ui
-                                    .selectable_label(
-                                        self.value == *key,
-                                        format!("{key}   {label}"),
-                                    )
-                                    .clicked()
-                                {
+                    if field.changed() {
+                        let query = self.value.to_lowercase();
+                        self.matches.clear();
+                        self.matches
+                            .extend(self.reference.iter().enumerate().filter_map(|(i, (k, s))| {
+                                (query.is_empty()
+                                    || k.to_lowercase().contains(&query)
+                                    || s.to_lowercase().contains(&query))
+                                .then_some(i)
+                            }));
+                    }
+                    let height = ui.spacing().interact_size.y.max(
+                        ui.text_style_height(&egui::TextStyle::Button)
+                            + 2. * ui.spacing().button_padding.y,
+                    );
+                    egui::ScrollArea::vertical().max_height(180.).show_rows(
+                        ui,
+                        height,
+                        self.matches.len(),
+                        |ui, rows| {
+                            for &i in &self.matches[rows] {
+                                let (key, label) = &self.reference[i];
+                                let text = format!("{key}   {label}");
+                                let item =
+                                    egui::Button::selectable(self.value == *key, text.as_str());
+                                if ui.add(item.truncate()).on_hover_text(text).clicked() {
                                     self.value = key.clone();
                                     submit = true;
                                 }
                             }
-                        });
+                        },
+                    );
                 }
                 PaperInput::Link => {
-                    ui.label("链接地址");
+                    ui.label(Text::LinkUrl.get());
                     let field = ui.text_edit_singleline(&mut self.value);
                     if focus {
                         field.request_focus();
                     }
-                    ui.label("显示文字");
+                    ui.label(Text::LinkCaption.get());
                     ui.text_edit_singleline(&mut self.caption);
                 }
             }
@@ -188,8 +195,8 @@ impl PaperForm {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                submit |= ui.button("插入").clicked();
-                close = ui.button("取消").clicked();
+                submit |= ui.button(Text::Insert.get()).clicked();
+                close = ui.button(Text::Cancel.get()).clicked();
             });
             if matches!(self.kind, PaperInput::Citation | PaperInput::Link)
                 && !e.composing

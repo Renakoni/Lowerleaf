@@ -1,3 +1,4 @@
+use crate::i18n::{self, Text};
 use crate::{
     editor::Editor,
     project::git::{self, History},
@@ -47,7 +48,7 @@ impl Versions {
         let result = match self.task.as_ref()?.try_recv() {
             Ok(v) => v,
             Err(mpsc::TryRecvError::Empty) => return None,
-            Err(_) => Err(anyhow::anyhow!("Git 任务已停止")),
+            Err(_) => Err(anyhow::anyhow!(Text::GitStopped.get())),
         };
         self.task = None;
         match result {
@@ -55,7 +56,7 @@ impl Versions {
             Ok(Reply::Changed) => {
                 self.loaded = None;
                 self.diff = None;
-                self.note = "操作已完成".into();
+                self.note = Text::Completed.get().into();
             }
             Ok(Reply::Diff(hash, text, before)) => self.diff = Some((hash, text, before)),
             Ok(Reply::Cloned(p)) => {
@@ -77,26 +78,26 @@ impl Versions {
             let modal = egui::Modal::new("clone-project".into()).show(ctx, |ui| {
                 ui.set_width(430.);
                 ui.heading(if self.connect {
-                    "连接 Git 远端"
+                    Text::ConnectGit.get()
                 } else {
-                    "从 Git 克隆工程"
+                    Text::CloneTitle.get()
                 });
-                ui.label("HTTPS 仓库地址");
+                ui.label(Text::RepoUrl.get());
                 ui.text_edit_singleline(&mut self.url);
-                ui.small("Overleaf 工程可使用其 Git 地址和系统 Git 已保存的凭据。");
+                ui.small(Text::OverleafGit.get());
                 if !self.note.is_empty() {
                     ui.label(&self.note);
                 }
                 ui.horizontal(|ui| {
                     if self.connect {
-                        connect = ui.button("连接为 origin").clicked();
-                    } else if ui.button("选择保存位置…").clicked() {
+                        connect = ui.button(Text::ConnectOrigin.get()).clicked();
+                    } else if ui.button(Text::ChooseLocation.get()).clicked() {
                         target = rfd::FileDialog::new()
-                            .set_title("将工程克隆到新文件夹")
+                            .set_title(Text::CloneToFolder.get())
                             .set_file_name("manuscript")
                             .save_file();
                     }
-                    if ui.button("取消").clicked() {
+                    if ui.button(Text::Cancel.get()).clicked() {
                         self.clone_form = false;
                     }
                 });
@@ -121,7 +122,7 @@ impl Versions {
                         Ok(Reply::Changed)
                     });
                 } else if let Some(path) = target {
-                    ensure!(!path.exists(), "请选择尚不存在的文件夹");
+                    ensure!(!path.exists(), Text::ChooseNewFolder.get());
                     self.spawn(ctx, move || {
                         git::clone(&url, &path)?;
                         Ok(Reply::Cloned(path))
@@ -136,12 +137,12 @@ impl Versions {
             let modal = egui::Modal::new("revision-diff".into()).show(ctx, |ui| {
                 ui.set_width(ctx.screen_rect().width().min(700.) - 68.);
                 ui.heading(format!("{} · {}", e.file.display(), &hash[..8]));
-                ui.label("所选版本与当前文件的差异");
+                ui.label(Text::DiffTitle.get());
                 egui::ScrollArea::both()
                     .max_height(ctx.screen_rect().height() * 0.46)
                     .show(ui, |ui| {
                         ui.monospace(if text.is_empty() {
-                            "文件内容相同"
+                            Text::SameFile.get()
                         } else {
                             text
                         });
@@ -150,25 +151,22 @@ impl Versions {
                     restore = ui
                         .add_enabled(
                             !text.is_empty() && !e.conflict,
-                            egui::Button::new("用此版本替换当前文件"),
+                            egui::Button::new(Text::RestoreRevision.get()),
                         )
                         .clicked();
-                    close = ui.button("关闭").clicked();
+                    close = ui.button(Text::Close.get()).clicked();
                 });
             });
             if restore {
                 e.flush()?;
-                ensure!(
-                    &e.base == before && e.current_text(&e.file)? == *before,
-                    "文件已更新，请重新查看差异"
-                );
+                ensure!(&e.base == before, Text::RecheckDiff.get());
                 let mut old = git::file_at(&e.root, &e.file, &hash)?;
                 if before.contains("\r\n") && !before.replace("\r\n", "").contains('\n') {
                     old = old.replace("\r\n", "\n").replace('\n', "\r\n");
                 }
                 e.write_text(&e.file.clone(), before, &old)?;
                 e.reload()?;
-                self.note = "已恢复到所选版本".into();
+                self.note = Text::RestoredRevision.get().into();
             }
             if close || restore || modal.should_close() {
                 self.diff = None;
@@ -178,7 +176,7 @@ impl Versions {
             egui::Modal::new("git-working".into()).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("正在执行 Git 操作…");
+                    ui.label(Text::GitRunning.get());
                 });
             });
         }
@@ -197,7 +195,7 @@ impl Versions {
             let (r, f) = (root.clone(), file.clone());
             self.spawn(&ctx, move || Ok(Reply::List(git::history(&r, &f)?)));
         }
-        ui.strong("版本历史");
+        ui.strong(Text::History.get());
         ui.small(e.file.display().to_string());
         ui.separator();
         if !self.note.is_empty() {
@@ -208,15 +206,12 @@ impl Versions {
         }
         if !self.data.repo {
             ui.label(if e.untitled.is_some() {
-                "保存工程后即可建立版本历史。"
+                Text::SaveForHistory.get()
             } else {
-                "此工程目录还没有 Git 仓库。"
+                Text::NoRepository.get()
             });
             if ui
-                .add_enabled(
-                    e.untitled.is_none(),
-                    egui::Button::new("在此目录初始化 Git"),
-                )
+                .add_enabled(e.untitled.is_none(), egui::Button::new(Text::InitGit.get()))
                 .on_hover_text(root.display().to_string())
                 .clicked()
             {
@@ -226,26 +221,26 @@ impl Versions {
                     Ok(Reply::Changed)
                 });
             }
-            if ui.button("从 Git 克隆…").clicked() {
+            if ui.button(Text::CloneMenu.get()).clicked() {
                 self.clone_form();
             }
             return Ok(());
         }
-        ui.label(format!("分支  {}", self.data.branch));
-        if !self.data.remote && ui.button("连接远端…").clicked() {
+        ui.label(i18n::branch(&self.data.branch));
+        if !self.data.remote && ui.button(Text::ConnectRemote.get()).clicked() {
             self.clone_form = true;
             self.connect = true;
             self.note.clear();
         }
 
-        ui.add(egui::TextEdit::singleline(&mut self.message).hint_text("版本说明"));
+        ui.add(egui::TextEdit::singleline(&mut self.message).hint_text(Text::CommitMessage.get()));
         if ui
             .add_enabled(
                 !self.message.trim().is_empty() && !e.conflict,
                 egui::Button::new(if e.reviewing {
-                    "提交当前文件和审阅意见"
+                    Text::CommitReview.get()
                 } else {
-                    "提交当前文件"
+                    Text::CommitFile.get()
                 }),
             )
             .clicked()
@@ -272,13 +267,13 @@ impl Versions {
             });
         }
         ui.horizontal_wrapped(|ui| {
-            for (label, pull) in [("拉取", true), ("推送", false)] {
+            for (label, pull) in [(Text::Pull.get(), true), (Text::Push.get(), false)] {
                 if ui
                     .add_enabled(
                         self.data.remote && !self.busy() && !e.conflict,
                         egui::Button::new(label),
                     )
-                    .on_hover_text("使用当前分支跟踪的 Git 远端")
+                    .on_hover_text(Text::Upstream.get())
                     .clicked()
                 {
                     if let Err(err) = e.flush() {
@@ -293,14 +288,14 @@ impl Versions {
                     });
                 }
             }
-            if ui.button("刷新").clicked() {
+            if ui.button(Text::Refresh.get()).clicked() {
                 self.loaded = None;
             }
         });
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
             if self.data.commits.is_empty() {
-                ui.small("当前文件还没有提交记录。");
+                ui.small(Text::NoCommits.get());
             }
             let mut selected = None;
             for rev in &self.data.commits {

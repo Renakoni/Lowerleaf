@@ -20,7 +20,242 @@ pub(in crate::typeset) struct LineContext {
     pub overflow_edge: Option<f32>,
 }
 
+// Direct children of a shipped vertical box, in scaled points. A paragraph
+// may continue on another sheet with the same source endpoint but a new x.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::typeset) struct Row {
+    // SyncTeX source tag and line. A single column can contain several files.
+    pub end: (usize, usize),
+    pub y: i32,
+    pub height: i32,
+    pub depth: i32,
+}
+
+pub(in crate::typeset) struct Column {
+    pub x: i32,
+    pub width: i32,
+    pub padding: i32,
+    pub top: i32,
+    pub height: i32,
+    pub rows: Vec<Row>,
+    pub nested: Vec<(i32, [f32; 4])>,
+}
+
 impl Edition {
+    pub(crate) fn continues_on_next_page(&self, page: usize) -> bool {
+        let Some(boxes) = self.sync.boxes.get(&(page + 1)) else {
+            return false;
+        };
+        let Some((row, (y, height))) = boxes
+            .iter()
+            .filter(|b| b.height > 0 && !b.narrow)
+            .filter_map(|b| Some((b, b.column?)))
+            .max_by_key(|(b, (_, h))| (*h, b.x as i32, b.y))
+        else {
+            return false;
+        };
+        let bottom = if self.driver == "-lualatex" {
+            y + height
+        } else {
+            y
+        };
+        bottom - row.y <= row.height + row.depth && !self.forced_break((row.tag, row.line))
+    }
+
+    pub(in crate::typeset) fn forced_break(&self, (tag, end): (usize, usize)) -> bool {
+        let Some((_, file)) = self.sync.aliases.get(&tag) else {
+            return true;
+        };
+        self.inputs
+            .texts
+            .get(file)
+            .and_then(|text| {
+                text.lines()
+                    .skip(end.saturating_sub(1))
+                    .map(|s| s.split('%').next().unwrap_or_default().trim())
+                    .find(|s| !s.is_empty())
+            })
+            .is_some_and(|s| {
+                [
+                    r"\newpage",
+                    r"\clearpage",
+                    r"\cleardoublepage",
+                    r"\pagebreak",
+                    r"\columnbreak",
+                ]
+                .iter()
+                .any(|cmd| s.contains(cmd))
+            })
+    }
+
+    // Pick a size for a private warm-up glyph. Only real edits decide
+    // which paragraph metrics and glyphs may appear on the page.
+    pub(in crate::typeset) fn body_sample(&self) -> Option<(i32, i32)> {
+        let mut counts = HashMap::new();
+        for lines in self.sync.boxes.values() {
+            let rows = lines
+                .iter()
+                .filter(|b| !b.narrow && b.height > 0 && b.column.is_some());
+            for (a, b) in rows.clone().zip(rows.skip(1)) {
+                if a.tag == b.tag
+                    && a.line == b.line
+                    && a.column == b.column
+                    && a.x == b.x
+                    && a.height == b.height
+                    && self.sync.aliases.contains_key(&a.tag)
+                {
+                    let em = a.body_em(self.driver);
+                    let leading = b.y - a.y;
+                    if em > 0 && leading >= em {
+                        *counts.entry((em, leading)).or_insert(0usize) += 1;
+                    }
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|&(size, hits)| (hits, size))
+            .map(|(size, _)| size)
+    }
+
+    pub(in crate::typeset) fn cjk_body(
+        &self,
+        page: usize,
+        file: &Path,
+        end: usize,
+    ) -> Option<(i32, i32)> {
+        let rows = self.draft_rows(page, file, end, false)?;
+        let mut row = *rows.first()?;
+        // A fraction on the opening line can enlarge the LuaTeX box.
+        // Prefer a repeated height and depth in the same paragraph.
+        if self.driver == "-lualatex"
+            && let Some(pair) = rows
+                .windows(2)
+                .find(|p| p[0].height == p[1].height && p[0].depth == p[1].depth && p[0].y < p[1].y)
+        {
+            row = pair[0];
+        }
+        let em = row.body_em(self.driver);
+        // Prefer two consecutive lines of one paragraph. Section titles
+        // and lists often have a different set of vertical skips.
+        let boxes =
+            self.sync.boxes.get(&(page + 1))?.iter().filter(|b| {
+                !b.narrow && b.column.is_some() && b.column == row.column && b.x == row.x
+            });
+        let leading = boxes
+            .clone()
+            .zip(boxes.skip(1))
+            .filter(|(a, b)| a.height == row.height && b.height == row.height && b.y - a.y >= em)
+            .min_by_key(|(a, b)| (a.line != b.line, (row.y - b.y).abs()))
+            .map(|(a, b)| b.y - a.y)?;
+        Some((em, leading))
+    }
+
+    pub(in crate::typeset) fn text_columns(
+        &self,
+        page: usize,
+        width: i32,
+        end: Option<(usize, usize)>,
+    ) -> Option<Vec<Column>> {
+        let boxes = self.sync.boxes.get(&(page + 1))?;
+        let matches = |b: &LineBox| {
+            !b.narrow
+                && b.width == width
+                && b.height > 0
+                && b.column.is_some()
+                && self.sync.aliases.contains_key(&b.tag)
+        };
+        let endpoint = |b: &LineBox| {
+            let key = (b.tag, b.line);
+            self.sync.input_ends.get(&key).copied().unwrap_or(key)
+        };
+        let anchor = boxes
+            .iter()
+            .filter(|b| matches(b) && end.is_none_or(|n| n == endpoint(b)))
+            .max_by_key(|b| {
+                (
+                    b.column
+                        .map(|(_, h)| (self.vertical.has(page, width, h), h)),
+                    -(b.x as i32),
+                )
+            })?;
+        let (y, height) = anchor.column?;
+        let mut starts: Vec<_> = boxes
+            .iter()
+            .filter(|b| !b.narrow && b.column == anchor.column && b.width == width)
+            .map(|b| b.x as i32)
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let padding = starts
+            .windows(2)
+            .map(|w| (w[1] - w[0] - width) / 2)
+            .min()
+            .unwrap_or(width);
+        if padding < 0 {
+            return None;
+        }
+        // LuaTeX records the top of a vbox, pdfTeX and XeTeX its baseline.
+        let top = if self.driver == "-lualatex" {
+            y
+        } else {
+            y.checked_sub(height)?
+        };
+        starts
+            .into_iter()
+            .filter(|&x| x >= anchor.x as i32)
+            .map(|x| {
+                let rows = boxes
+                    .iter()
+                    .filter(|b| {
+                        b.direct
+                            && b.column == anchor.column
+                            && (b.x as i32 == x && b.width == width
+                                || b.narrow
+                                    && b.x >= x as f32
+                                    && b.x + b.width as f32 <= (x + width) as f32)
+                    })
+                    // Keep a display's own baseline and skip its empty introduction.
+                    .filter(|b| b.height != 0 || b.depth != 0)
+                    .map(|b| {
+                        (matches(b) || b.narrow).then_some(Row {
+                            end: endpoint(b),
+                            y: b.y,
+                            height: b.height,
+                            depth: b.depth,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                if rows.windows(2).any(|w| {
+                    w[0].y >= w[1].y || w[0].end.0 == w[1].end.0 && w[0].end.1 > w[1].end.1
+                }) {
+                    return None;
+                }
+                let nested = boxes
+                    .iter()
+                    .filter(|b| {
+                        (b.height > 0 || b.depth > 0)
+                            && b.width < width
+                            && b.x >= x as f32
+                            && b.x + b.width as f32 <= x as f32 + width as f32
+                            && b.y >= top
+                            && b.y <= top + height
+                    })
+                    .map(|b| (b.y, b.bounds()))
+                    .collect();
+                Some(Column {
+                    x,
+                    width,
+                    padding,
+                    top,
+                    height,
+                    rows,
+                    nested,
+                })
+            })
+            .collect()
+    }
+
     // Keep the exact scaled points, before the page offset is added.
     // Equal-width columns with different origins are ambiguous.
     pub(in crate::typeset) fn column_x(&self, page: usize, width: i32) -> Option<i64> {
@@ -36,12 +271,66 @@ impl Edition {
     }
 
     pub fn contains_source_line(&self, page: usize, file: &Path, line: usize) -> bool {
-        self.sync.page_lines.get(&(page + 1)).is_some_and(|lines| {
-            self.sync
-                .aliases
-                .iter()
-                .any(|(tag, (_, path))| path == file && lines.contains(&(*tag, line)))
+        self.source_tag(page, file, line).is_some()
+    }
+
+    // A contents list or bibliography can displace the page being read.
+    // Follow an unchanged line of prose only when it identifies one sheet.
+    pub(crate) fn page_after_first_pass(&self, page: usize, next: &Self) -> Option<usize> {
+        let (file, line, _) = self
+            .sync
+            .page_lines
+            .get(&(page + 1))?
+            .iter()
+            .filter_map(|&(tag, line)| {
+                let file = &self.sync.aliases.get(&tag)?.1;
+                let old = self.inputs.texts.get(file)?;
+                let new = next.inputs.texts.get(file)?;
+                let text = old[mapping::line_range(old, line)?].trim();
+                (text.starts_with(char::is_alphabetic)
+                    && text == new[mapping::line_range(new, line)?].trim())
+                .then_some((file, line, text.len()))
+            })
+            .max_by_key(|&(_, _, len)| len)?;
+        if next.contains_source_line(page, file, line) {
+            return None;
+        }
+        let mut pages = (0..next.pages.len()).filter(|&p| next.contains_source_line(p, file, line));
+        let moved = pages.next()?;
+        pages.next().is_none().then_some(moved)
+    }
+
+    pub(in crate::typeset) fn source_tag(
+        &self,
+        page: usize,
+        file: &Path,
+        line: usize,
+    ) -> Option<usize> {
+        let lines = self.sync.page_lines.get(&(page + 1))?;
+        self.sync.aliases.iter().find_map(|(&tag, (_, path))| {
+            (path == file && lines.contains(&(tag, line))).then_some(tag)
         })
+    }
+
+    // A float may move a source line. These are hints, not proof of placement.
+    fn source_lines(&self, page: usize, file: &Path) -> impl Iterator<Item = usize> {
+        self.sync
+            .page_lines
+            .get(&(page + 1))
+            .into_iter()
+            .flatten()
+            .filter_map(move |(tag, line)| (self.sync.aliases.get(tag)?.1 == file).then_some(*line))
+    }
+
+    pub(super) fn page_start(&self, page: usize, file: &Path) -> Option<usize> {
+        let line = self.source_lines(page, file).min()?;
+        Some(mapping::line_range(self.inputs.texts.get(file)?, line)?.start)
+    }
+
+    pub(crate) fn page_source(&self, page: usize, file: &Path) -> Option<std::ops::Range<usize>> {
+        let end = self.source_lines(page, file).max()?;
+        let last = mapping::line_range(self.inputs.texts.get(file)?, end)?;
+        Some(self.page_start(page, file)?..last.end)
     }
 
     // Keep the parent of a candidate line through the last shipout. A
@@ -59,17 +348,17 @@ impl Edition {
     pub(in crate::typeset) fn last_space(&self, y: f32, lua: bool) -> Option<i32> {
         let mut rows = self
             .end_rows()
-            .filter(|(b, _)| b.height > 0 && (b.y / 65781.76 - y).abs() < 0.15);
+            .filter(|(b, _)| b.height > 0 && (b.y as f32 / 65781.76 - y).abs() < 0.15);
         let (row, column) = rows.next()?;
         if rows.next().is_some() {
             return None;
         }
-        let height = column.height as f32;
+        let height = column.height;
         let top = if lua { column.y } else { column.y - height };
-        if row.y - (row.height as f32) + 4. < top || row.y > top + height + 4. {
+        if row.y - row.height + 4 < top || row.y > top + height + 4 {
             return None;
         }
-        let room = top + height - row.y - row.depth as f32 - 18. * 65781.76;
+        let room = (top + height - row.y - row.depth) as f32 - 18. * 65781.76;
         (room > 0.).then_some(room as i32)
     }
 
@@ -83,7 +372,7 @@ impl Edition {
         if rows.next().is_some() || row.y <= column.y || row.indent >= row.width {
             return None;
         }
-        let room = column.y + column.height as f32 - row.y - 18. * 65781.76;
+        let room = (column.y + column.height - row.y) as f32 - 18. * 65781.76;
         if room <= 0. {
             return None;
         }
@@ -94,7 +383,10 @@ impl Edition {
         };
         Some((
             shape,
-            [(row.x + row.indent as f32) / 65781.76, row.y / 65781.76],
+            [
+                (row.x + row.indent as f32) / 65781.76,
+                row.y as f32 / 65781.76,
+            ],
             room as i32,
         ))
     }
@@ -130,6 +422,60 @@ impl Edition {
                 && (2. * b.x + b.width as f32 - center).abs() * BP < 0.1
         })?;
         Some(((first.width, first.indent), eq.bounds()))
+    }
+
+    // A display can end the paragraph before the empty separator line.
+    // Include only the formula box, never its nested script boxes.
+    pub(in crate::typeset) fn display_paragraph(
+        &self,
+        page: usize,
+        file: &Path,
+        lines: Range<usize>,
+    ) -> Option<(LineContext, usize, [f32; 4], usize)> {
+        let boxes = self.sync.boxes.get(&(page + 1))?;
+        let mut rows = boxes.iter().filter(|b| {
+            b.direct
+                && b.column.is_some()
+                && (lines.start..=lines.end).contains(&b.line)
+                && self
+                    .sync
+                    .aliases
+                    .get(&b.tag)
+                    .is_some_and(|(_, p)| p == file)
+        });
+        let first = rows.next()?;
+        if first.narrow || first.height == 0 {
+            return None;
+        }
+        let mut last = first;
+        let mut count = 1;
+        let mut display = false;
+        for row in rows.filter(|b| b.column == first.column) {
+            if row.y <= last.y || row.tag != first.tag {
+                return None;
+            }
+            if row.narrow {
+                let dx = 2. * (row.x - first.x) + (row.width - first.width) as f32;
+                if display || dx.abs() > 0.1 * 65781.76 {
+                    return None;
+                }
+                display = true;
+            } else if row.x != first.x || row.width != first.width || row.indent != 0 {
+                return None;
+            }
+            count += 1;
+            last = row;
+        }
+        let mut area = first.bounds();
+        area[3] = last.bounds()[3];
+        display.then(|| {
+            (
+                LineContext::between(boxes, first, last),
+                count,
+                area,
+                last.line,
+            )
+        })
     }
 
     // A tabular sits in a line box with the same baseline, height and
@@ -198,7 +544,7 @@ impl Edition {
                     .aliases
                     .get(&b.tag)
                     .is_some_and(|(_, p)| p == file)
-                || (b.y * BP - y).abs() >= 0.15
+                || (b.y as f32 * BP - y).abs() >= 0.15
                 || b.x * BP >= bounds[0] - 1.
             {
                 continue;
@@ -256,12 +602,15 @@ impl Edition {
                 // share a baseline. Only the inner lines end at the closing tag.
                 b.height > 0
                     && minipage_end.is_none_or(|end| b.line == end)
-                    && (b.y * BP - row[0][1]).abs() < 0.15
+                    && (b.y as f32 * BP - row[0][1]).abs() < 0.15
                     && (b.x * BP) <= row[0][0] + 2.
-                    && [Some(&b.tag), self.sync.input_ends.get(&(b.tag, b.line))]
-                        .into_iter()
-                        .flatten()
-                        .any(|tag| self.sync.aliases.get(tag).is_some_and(|(_, p)| accepts(p)))
+                    && [
+                        Some(&b.tag),
+                        self.sync.input_ends.get(&(b.tag, b.line)).map(|p| &p.0),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|tag| self.sync.aliases.get(tag).is_some_and(|(_, p)| accepts(p)))
             });
             let right = |b: &LineBox| (b.x + b.width as f32) * BP;
             let mut fitted = candidates
@@ -397,13 +746,13 @@ impl Edition {
         };
         if let [a, b, c, ..] = rows.as_slice()
             && twins(a, b)
-            && c.y > b.y + b.depth as f32 + c.height as f32
+            && c.y > b.y + b.depth + c.height
         {
             rows.drain(..2);
         }
         if let [.., a, b, c] = rows.as_slice()
             && twins(b, c)
-            && a.y + a.depth as f32 + (b.height as f32) < b.y
+            && a.y + a.depth + b.height < b.y
         {
             rows.truncate(rows.len() - 2);
         }
@@ -419,21 +768,26 @@ impl Edition {
     ) -> Option<Fragment> {
         let boxes = self.sync.boxes.get(&(page + 1))?;
         let rows = self.draft_rows(page, file, end, across)?;
+        Fragment::from_rows(boxes, &rows)
+    }
+
+    pub(in crate::typeset) fn column_break(
+        &self,
+        page: usize,
+        file: &Path,
+        end: usize,
+    ) -> Option<(Fragment, Fragment)> {
+        let boxes = self.sync.boxes.get(&(page + 1))?;
+        let rows = self.draft_rows(page, file, end, true)?;
         let first = *rows.first()?;
-        if rows
-            .windows(2)
-            .any(|w| w[1].x != first.x || w[1].y <= w[0].y || w[1].indent != 0)
-        {
+        let cut = rows.iter().position(|b| b.x != first.x)?;
+        if rows[cut].x < first.x + first.width as f32 || rows[cut].column? != first.column? {
             return None;
         }
-        let last = *rows.last()?;
-        let mut area = first.bounds();
-        area[3] = last.bounds()[3];
-        Some(Fragment {
-            shape: LineContext::between(boxes, first, last),
-            area,
-            rows: rows.into_iter().map(|b| (b.height, b.depth, b.y)).collect(),
-        })
+        Some((
+            Fragment::from_rows(boxes, &rows[..cut])?,
+            Fragment::from_rows(boxes, &rows[cut..])?,
+        ))
     }
 
     pub(in crate::typeset) fn math_lines(
@@ -453,6 +807,29 @@ pub(in crate::typeset) struct Fragment {
     pub rows: Vec<(i32, i32, f32)>,
 }
 
+impl Fragment {
+    fn from_rows(boxes: &[LineBox], rows: &[&LineBox]) -> Option<Self> {
+        let first = *rows.first()?;
+        if rows
+            .windows(2)
+            .any(|w| w[1].x != first.x || w[1].y <= w[0].y || w[1].indent != 0)
+        {
+            return None;
+        }
+        let last = *rows.last()?;
+        let mut area = first.bounds();
+        area[3] = last.bounds()[3];
+        Some(Fragment {
+            shape: LineContext::between(boxes, first, last),
+            area,
+            rows: rows
+                .iter()
+                .map(|b| (b.height, b.depth, b.y as f32))
+                .collect(),
+        })
+    }
+}
+
 impl LineContext {
     fn between(boxes: &[LineBox], first: &LineBox, last: &LineBox) -> Self {
         let column = boxes.iter().filter(|b| {
@@ -460,10 +837,10 @@ impl LineContext {
         });
         let above = column
             .clone()
-            .filter(|b| b.y + b.depth as f32 <= first.y - first.height as f32 + 4.)
+            .filter(|b| b.y + b.depth <= first.y - first.height + 4)
             .max_by_key(|b| (b.y as i64 + b.depth as i64, b.width));
         let below = column
-            .filter(|b| b.y - b.height as f32 >= last.y + last.depth as f32 - 4.)
+            .filter(|b| b.y - b.height >= last.y + last.depth - 4)
             .min_by_key(|b| (b.y as i64 - b.height as i64, -b.width));
         Self {
             width: first.width,
@@ -476,25 +853,127 @@ impl LineContext {
 }
 
 impl Edition {
-    pub fn hit(&self, page: usize, index: usize) -> Result<Hit> {
-        let p = self.pages.get(page).context("页面已更新")?;
-        let word = p.words.get(index).context("选区已更新")?;
-        let [x, y, r, b] = word.bounds;
-        let target = format!(
-            "{}:{:.3}:{:.3}:proof.pdf",
-            page + 1,
-            (x + r) / 2.,
-            (y + b) / 2.
-        );
+    pub fn locate_word(
+        &self,
+        file: &Path,
+        line: usize,
+        page: usize,
+        index: usize,
+    ) -> Option<Range<usize>> {
+        let text = self.inputs.texts.get(file)?;
+        mapping::locate(text, line, self.pages.get(page)?, index)
+            .or_else(|| self.paragraph_word(file, line, page, index))
+    }
+
+    // TeX tags the outer rows with the paragraph end. Reconstruct the
+    // reading order across sheets, excluding headers, footers and floats.
+    fn paragraph_word(
+        &self,
+        file: &Path,
+        line: usize,
+        page: usize,
+        index: usize,
+    ) -> Option<Range<usize>> {
+        let text = self.inputs.texts.get(file)?;
+        let span = mapping::line_range(text, line)?;
+        // Read the endpoint from the clicked row. A paragraph can finish
+        // with an environment command instead of a blank source line.
+        let word = self.pages.get(page)?.words.get(index)?;
+        let mut ends = self
+            .sync
+            .boxes
+            .get(&(page + 1))?
+            .iter()
+            .filter(|row| {
+                row.height > 0
+                    && !row.inline
+                    && row.line >= line
+                    && row.contains(word)
+                    && !graphics_line(text, row.line)
+                    && self
+                        .sync
+                        .aliases
+                        .get(&row.tag)
+                        .is_some_and(|(_, p)| p == file)
+            })
+            .map(|row| row.line);
+        let end = ends.next()?;
+        if ends.any(|other| other != end) {
+            return None;
+        }
+        let mut first = page;
+        while first > 0 && self.draft_rows(first - 1, file, end, true).is_some() {
+            first -= 1;
+        }
+        let mut words = Vec::new();
+        let mut target = None;
+        let mut row_id = 0;
+        for sheet in first..self.pages.len() {
+            let Some(rows) = self.draft_rows(sheet, file, end, true) else {
+                break;
+            };
+            for row in rows {
+                for (i, w) in self.pages[sheet].words.iter().enumerate() {
+                    if !row.contains(w) {
+                        continue;
+                    }
+                    if sheet == page && i == index && target.replace(words.len()).is_some() {
+                        return None;
+                    }
+                    words.push(mapping::Word {
+                        block: 0,
+                        row: row_id,
+                        ..w.clone()
+                    });
+                }
+                row_id += 1;
+            }
+        }
+        mapping::locate_in_block(text, span, &words, target?)
+    }
+
+    // A reading-position jump can use a line (including a graphic) without
+    // claiming that the user may replace its bytes.
+    pub fn reading_hit(&self, page: usize, center: [f32; 2]) -> Option<Hit> {
+        self.candidates(page, center, None)
+            .ok()?
+            .into_iter()
+            .find_map(|mut h| {
+                if !self.contains_source_line(page, &h.file, h.line) {
+                    return None;
+                }
+                let line = mapping::line_range(&self.inputs.texts[&h.file], h.line)?;
+                let code = self.inputs.texts[&h.file][line.clone()].trim();
+                if code.is_empty() || code.starts_with(r"\end{") {
+                    return None;
+                }
+                h.range = Some(line);
+                Some(h)
+            })
+    }
+
+    fn query_sync(&self, _request: std::fmt::Arguments<'_>, args: &[&str]) -> Result<Vec<u8>> {
+        #[cfg(windows)]
+        if let Some(data) = self.navigator.query(&self.dir, _request.to_string()) {
+            return Ok(data);
+        }
         let out = command("synctex")
-            .args(["edit", "-o"])
-            .arg(target)
+            .args(args)
             .current_dir(self.dir.path())
             .output()?;
         ensure!(out.status.success(), "SyncTeX 无法定位该位置");
+        Ok(out.stdout)
+    }
+
+    fn candidates(&self, page: usize, [x, y]: [f32; 2], word: Option<usize>) -> Result<Vec<Hit>> {
+        let target = format!("{}:{x:.3}:{y:.3}:proof.pdf", page + 1);
+        let out = self.query_sync(
+            format_args!("E {} {x:.3} {y:.3}", page + 1),
+            &["edit", "-o", &target],
+        )?;
         let mut input = None;
         let mut places = Vec::new();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
+        for line in String::from_utf8_lossy(&out).lines() {
             if let Some(s) = line.strip_prefix("Input:") {
                 input = Some(PathBuf::from(s.trim()));
             }
@@ -521,7 +1000,7 @@ impl Edition {
                 } else {
                     n
                 };
-                let range = mapping::locate(text, n, p, index);
+                let range = word.and_then(|i| self.locate_word(rel, n, page, i));
                 if !places.iter().any(|h: &Hit| h.file == *rel && h.line == n) {
                     places.push(Hit {
                         file: rel.into(),
@@ -533,16 +1012,24 @@ impl Edition {
             }
         }
         ensure!(!places.is_empty(), "此位置未绑定工程内的 UTF-8 源文件");
+        Ok(places)
+    }
+
+    pub fn hit(&self, page: usize, index: usize) -> Result<Hit> {
+        let p = self.pages.get(page).context("页面已更新")?;
+        let word = p.words.get(index).context("选区已更新")?;
+        let [x, y, r, b] = word.bounds;
+        let mut places = self.candidates(page, [(x + r) / 2., (y + b) / 2.], Some(index))?;
         let mut hit = places.remove(0);
         // SyncTeX often also returns a neighbouring physical line. Require the top hit's
         // forward box to contain the word and withhold edits if another viable line overlaps.
         if hit.range.is_some() {
             let center = [(x + r) / 2., (y + b) / 2.];
-            if !self.forward_contains(&hit, page, center)? {
+            if !self.forward_contains(&hit, page, index, center)? {
                 hit.range = None;
             }
             for other in places.iter().filter(|other| other.range.is_some()) {
-                if self.forward_contains(other, page, center)? {
+                if self.forward_contains(other, page, index, center)? {
                     hit.range = None;
                     break;
                 }
@@ -550,43 +1037,29 @@ impl Edition {
         }
         // Output routines can attribute a whole column to the end of the
         // document or a float. Recover only from these structural hits.
-        else if matches!(
-            mapping::line_range(&self.inputs.texts[&hit.file], hit.line)
-                .map(|r| self.inputs.texts[&hit.file][r].trim()),
-            Some(
-                r"\end{document}"
-                    | r"\end{table}"
-                    | r"\end{figure}"
-                    | r"\end{table*}"
-                    | r"\end{figure*}"
-                    | r"\clearpage"
-                    | r"\newpage"
-                    | r"\twocolumn"
-                    | r"\onecolumn"
+        else if graphics_line(&self.inputs.texts[&hit.file], hit.line)
+            || matches!(
+                mapping::line_range(&self.inputs.texts[&hit.file], hit.line)
+                    .map(|r| self.inputs.texts[&hit.file][r].trim()),
+                Some(
+                    r"\end{document}"
+                        | r"\end{table}"
+                        | r"\end{figure}"
+                        | r"\end{table*}"
+                        | r"\end{figure*}"
+                        | r"\clearpage"
+                        | r"\newpage"
+                        | r"\twocolumn"
+                        | r"\onecolumn"
+                )
             )
-        ) {
+        {
             let mut verified = None;
             for &(tag, line) in self.sync.page_lines.get(&(page + 1)).into_iter().flatten() {
                 let Some((alias, file)) = self.sync.aliases.get(&tag) else {
                     continue;
                 };
-                let source = &self.inputs.texts[file];
-                let Some(span) = mapping::line_range(source, line) else {
-                    continue;
-                };
-                let literal = source[span].trim();
-                if literal.contains(['\\', '{', '}', '$', '%', '~', '&', '#', '^', '_'])
-                    || !literal.contains(&mapping::printed(&word.text))
-                {
-                    continue;
-                }
-                let needle: String = literal.split_whitespace().collect();
-                if !mapping::paragraph_words(&p.words, &needle)
-                    .is_some_and(|(indices, _)| indices.binary_search(&index).is_ok())
-                {
-                    continue;
-                }
-                let Some(range) = mapping::locate(source, line, p, index) else {
+                let Some(range) = self.locate_word(file, line, page, index) else {
                     continue;
                 };
                 let candidate = Hit {
@@ -595,7 +1068,7 @@ impl Edition {
                     range: Some(range),
                     alias: alias.clone(),
                 };
-                if self.forward_contains(&candidate, page, [(x + r) / 2., (y + b) / 2.])? {
+                if self.forward_contains(&candidate, page, index, [(x + r) / 2., (y + b) / 2.])? {
                     if verified.is_some() {
                         return Ok(hit);
                     }
@@ -657,20 +1130,21 @@ impl Edition {
         Ok(candidates)
     }
     pub(super) fn forward_boxes(&self, line: usize, alias: &str) -> Result<Vec<(usize, [f32; 4])>> {
-        let out = command("synctex")
-            .args([
+        let tag = alias.trim_start_matches('F').trim_start_matches('_');
+        let out = self.query_sync(
+            format_args!("V {tag} {line}"),
+            &[
                 "view",
                 "-i",
                 &format!("{line}:0:{alias}"),
                 "-o",
                 "proof.pdf",
-            ])
-            .current_dir(self.dir.path())
-            .output()?;
+            ],
+        )?;
         let mut hits = Vec::new();
         let mut page = 0usize;
         let mut b = [f32::NAN; 4];
-        for l in String::from_utf8_lossy(&out.stdout).lines() {
+        for l in String::from_utf8_lossy(&out).lines() {
             let Some((key, value)) = l.split_once(':') else {
                 continue;
             };
@@ -688,18 +1162,39 @@ impl Edition {
         }
         Ok(hits)
     }
-    fn forward_contains(&self, hit: &Hit, page: usize, point: [f32; 2]) -> Result<bool> {
-        Ok(self
-            .forward_boxes(hit.line, &hit.alias)?
-            .iter()
-            .any(|(p, [x, y, r, b])| {
-                *p == page
-                    && point[0] >= x - 1.
-                    && point[0] <= r + 1.
-                    && point[1] >= y - 1.
-                    && point[1] <= b + 1.
-            }))
+    fn forward_contains(
+        &self,
+        hit: &Hit,
+        page: usize,
+        index: usize,
+        point: [f32; 2],
+    ) -> Result<bool> {
+        let boxes = self.forward_boxes(hit.line, &hit.alias)?;
+        // synctex view may omit a continuation with just one word. Require
+        // the original SyncTeX row AND a full, unambiguous paragraph match.
+        if !boxes.is_empty() && boxes.iter().all(|(p, _)| *p != page) {
+            return Ok(hit.range.is_some()
+                && self.paragraph_word(&hit.file, hit.line, page, index) == hit.range);
+        }
+        Ok(boxes.iter().any(|(p, [x, y, r, b])| {
+            *p == page
+                && point[0] >= x - 1.
+                && point[0] <= r + 1.
+                && point[1] >= y - 1.
+                && point[1] <= b + 1.
+        }))
     }
+}
+
+// Imported PDF forms can have a SyncTeX box much larger than their
+// scaled image, covering unrelated paragraphs and taking the first hit.
+fn graphics_line(text: &str, line: usize) -> bool {
+    mapping::line_range(text, line).is_some_and(|span| {
+        text[span]
+            .trim_start()
+            .strip_prefix(r"\includegraphics")
+            .is_some_and(|s| s.starts_with(['[', '{', '*']))
+    })
 }
 
 pub struct Hit {
@@ -717,7 +1212,7 @@ pub(super) struct SyncIndex {
     page_lines: HashMap<usize, BTreeSet<(usize, usize)>>,
     boxes: HashMap<usize, Vec<LineBox>>,
     end_rows: Vec<(usize, LineBox)>,
-    input_ends: HashMap<(usize, usize), usize>,
+    input_ends: HashMap<(usize, usize), (usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -726,21 +1221,49 @@ struct LineBox {
     line: usize,
     raw: i32,
     inline: bool,
+    direct: bool,
+    narrow: bool,
     x: f32,
-    y: f32,
+    y: i32,
     width: i32,
     indent: i32,
+    advance: i32,
     height: i32,
     depth: i32,
+    column: Option<(i32, i32)>,
 }
 
 impl LineBox {
+    fn body_em(&self, driver: &str) -> i32 {
+        // A XeTeX line can be shorter than a square CJK advance.
+        // Its first kern ends after the character and its adjusted gap.
+        if driver == "-xelatex" && self.advance > 0 {
+            self.advance
+        } else {
+            self.height + self.depth
+        }
+    }
+
+    fn advance_before_kern(&self, position: &[u8]) -> Option<i32> {
+        let (at, gap) = std::str::from_utf8(position).ok()?.trim().split_once(':')?;
+        let x = at.split_once(',')?.0.parse::<i32>().ok()?;
+        x.checked_sub(gap.parse().ok()?)?
+            .checked_sub(self.raw)?
+            .checked_sub(self.indent)
+    }
+
+    fn contains(&self, word: &mapping::Word) -> bool {
+        let [l, t, r, b] = self.bounds();
+        let [x, y, u, v] = word.bounds;
+        (l..r).contains(&((x + u) * 0.5)) && (t..b).contains(&((y + v) * 0.5))
+    }
+
     fn bounds(&self) -> [f32; 4] {
         [
             self.x,
-            self.y - self.height as f32,
+            (self.y - self.height) as f32,
             self.x + self.width as f32,
-            self.y + self.depth as f32,
+            (self.y + self.depth) as f32,
         ]
         .map(|v| v / 65781.76)
     }
@@ -763,14 +1286,18 @@ fn line_box(line: &[u8], offset: [f32; 2]) -> Option<LineBox> {
     }
     let raw: i32 = x.parse().ok()?;
     Some(LineBox {
+        column: None,
+        narrow: false,
         raw,
         inline: false,
+        direct: false,
         tag,
         line: number,
         x: raw as f32 + offset[0],
-        y: y.parse::<f32>().ok()? + offset[1],
+        y: y.parse::<i32>().ok()?.checked_add(offset[1] as i32)?,
         width,
         indent: 0,
+        advance: 0,
         height,
         depth,
     })
@@ -792,8 +1319,34 @@ fn ends_input(row: &LineBox, parent: &str, file: &Path) -> bool {
         && lines
             .next()
             .is_some_and(|line| matches!(line.trim(), "" | r"\par"))
-        && parent.matches(r"\input").count() == 1
-        && !parent.contains(r"\include{")
+}
+
+fn sync_source(raw: &[u8], mirror: &Path, inputs: &Inputs) -> Option<PathBuf> {
+    let resolve = |name: &str| {
+        // Skip packages and fonts before touching the filesystem.
+        if !crate::project::is_tex(Path::new(name)) {
+            return None;
+        }
+        let abs = mirror.join(name).canonicalize().ok()?;
+        let rel = abs.strip_prefix(mirror).ok()?;
+        inputs
+            .texts
+            .get_key_value(rel)
+            .map(|(path, _)| path.clone())
+    };
+    let utf8 = std::str::from_utf8(raw).ok();
+    let file = utf8.and_then(resolve);
+    // XeTeX can record Windows code page bytes even for a UTF-8 document.
+    // If both readings name different inputs, do not guess where to edit.
+    #[cfg(windows)]
+    if !raw.is_ascii()
+        && let Some(name) = crate::platform::windows::system_text(raw)
+        && utf8 != Some(&name)
+        && let Some(local) = resolve(&name)
+    {
+        return (file.is_none() || file.as_ref() == Some(&local)).then_some(local);
+    }
+    file
 }
 
 pub(super) fn sync_index(
@@ -805,7 +1358,7 @@ pub(super) fn sync_index(
     let mut data = if src.is_file() {
         fs::read(src)?
     } else {
-        // latexmk may reuse a cached build produced with -synctex=1.
+        // A cached build may have been produced with -synctex=1.
         let mut bytes = Vec::new();
         let compressed = fs::File::open(src.with_extension("synctex.gz"))?;
         flate2::read::GzDecoder::new(compressed).read_to_end(&mut bytes)?;
@@ -840,7 +1393,7 @@ pub(super) fn sync_index(
         } else if line.starts_with(b")") {
             open_rows.pop();
         } else if line.starts_with(b"[") && page.is_some() {
-            columns.push(line_box(line, offset));
+            columns.push((line_box(line, offset), open_rows.len()));
         } else if line.starts_with(b"]") {
             columns.pop();
         } else if let Some(page) = page
@@ -855,6 +1408,15 @@ pub(super) fn sync_index(
             && let Some(n) = decimal(&line[comma + 1..comma + 1 + end])
         {
             page_lines.entry(page).or_default().insert((tag, n));
+            if line[0] == b'k'
+                && let Some(&Some(i)) = open_rows.last()
+                && let Some(row) = boxes.get_mut(&page).and_then(|rows| rows.get_mut(i))
+                && row.advance == 0
+            {
+                row.advance = row
+                    .advance_before_kern(&line[comma + end + 2..])
+                    .unwrap_or_default();
+            }
         }
         if let Some(page) = page
             && matches!(line.first(), Some(b'(' | b'h'))
@@ -863,13 +1425,19 @@ pub(super) fn sync_index(
         {
             let rows = boxes.entry(page).or_default();
             if line[0] == b'(' {
-                if let Some(Some(v)) = columns.last()
-                    && v.x == b.x
-                    && v.width == b.width
-                {
-                    end_rows.push((rows.len(), *v));
+                if let Some((Some(v), depth)) = columns.last() {
+                    b.direct = open_rows.len() == depth + 1;
+                    if v.x == b.x && v.width == b.width {
+                        b.column = Some((v.y, v.height));
+                        end_rows.push((rows.len(), *v));
+                    } else if b.width < v.width && open_rows.len() == depth + 1 {
+                        // A centred display is a direct child of the vbox.
+                        // Its own scripts are descendants of its hbox.
+                        b.column = Some((v.y, v.height));
+                        b.narrow = true;
+                    }
                 }
-                // LuaTeX-ja puts half-width punctuation in a nested hbox.
+                // LuaTeX-ja can box half-width punctuation and full-width glyphs.
                 // Exempt only a direct child with the same endpoint and baseline.
                 if let Some(&Some(i)) = open_rows.iter().rev().nth(1) {
                     let parent = &rows[i];
@@ -881,7 +1449,7 @@ pub(super) fn sync_index(
                             parent.height,
                             parent.depth,
                         )
-                        && b.width < b.height
+                        && (b.width < b.height || b.width == b.height + b.depth)
                         && b.width < parent.width
                         && b.raw >= parent.raw
                         && i64::from(b.raw) + i64::from(b.width)
@@ -895,7 +1463,6 @@ pub(super) fn sync_index(
                     && (r.tag == b.tag
                         || (b.height == 0
                             && b.depth == 0
-                            && inputs.texts.len() == 2
                             && ends_input(
                                 r,
                                 &inputs.texts[&aliases[&r.tag].1],
@@ -905,7 +1472,10 @@ pub(super) fn sync_index(
             {
                 let r = &mut rows[i];
                 if b.tag != r.tag {
-                    input_ends.insert((r.tag, r.line), b.tag);
+                    // TeX ended the child's paragraph on a blank line in
+                    // its caller. Use the virtual next source line at EOF.
+                    let end = inputs.texts[&aliases[&b.tag].1].lines().count() + 1;
+                    input_ends.insert((r.tag, r.line), (b.tag, end));
                 }
                 r.indent = b.width;
             }
@@ -920,23 +1490,14 @@ pub(super) fn sync_index(
         let (tag, tail) = rest.split_at_mut(colon);
         let raw = &mut tail[1..];
         let len = raw.len() - usize::from(raw.ends_with(b"\r"));
-        let Ok(path) = std::str::from_utf8(&raw[..len]) else {
+        let Some(rel) = sync_source(&raw[..len], mirror, inputs) else {
             continue;
         };
-        let Ok(abs) = mirror.join(path).canonicalize() else {
-            continue;
-        };
-        let Ok(rel) = abs.strip_prefix(mirror) else {
-            continue;
-        };
-        if !crate::project::is_tex(rel) || !inputs.texts.contains_key(rel) {
-            continue;
-        }
         let tag = std::str::from_utf8(tag)?;
         let alias = format!("F{tag:_>width$}", width = len.saturating_sub(1));
         ensure!(alias.len() == len, "SyncTeX 来源记录太短");
         raw[..len].copy_from_slice(alias.as_bytes());
-        aliases.insert(tag.parse()?, (alias, rel.to_path_buf()));
+        aliases.insert(tag.parse()?, (alias, rel));
     }
     fs::write(dest, data)?;
     Ok((
@@ -1019,4 +1580,79 @@ impl Edition {
         let append = |head: &str| format!(r"{head}\{kind}{{{number}}}{mark}");
         Some((append(prefix), append(changed)))
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn ambiguous_synctex_names_never_choose_an_edit_target() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mirror = dir.path().canonicalize()?;
+    let name = "é.tex";
+    fs::write(mirror.join(name), "first")?;
+    let inputs = Inputs::read(&mirror, Path::new(name))?;
+    let resolve = |inputs| sync_source(name.as_bytes(), &mirror, inputs);
+    assert_eq!(resolve(&inputs).as_deref(), Some(Path::new(name)));
+    if let Some(other) = crate::platform::windows::system_text(name.as_bytes())
+        && other != name
+    {
+        fs::write(mirror.join(other), "second")?;
+        let both = Inputs::read(&mirror, Path::new(name))?;
+        assert!(resolve(&both).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires TeX Live and XeLaTeX"]
+fn xetex_maps_a_paragraph_in_a_chinese_filename() -> Result<()> {
+    use crate::typeset::compiler::Compiler;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let dir = tempfile::tempdir()?;
+    let main = Path::new("行星轨道.tex");
+    let source = r"% !TeX program = xelatex
+\documentclass[fontset=fandol]{ctexart}
+\begin{document}
+行星靠近太阳时，公转速度会逐渐加快。
+\end{document}";
+    fs::write(dir.path().join(main), source)?;
+    let inputs = Arc::new(Inputs::read(dir.path(), main)?);
+    let doc = Compiler::new()?.compile(dir.path(), main, inputs, &AtomicBool::new(false))?;
+    let index = doc.pages[0]
+        .words
+        .iter()
+        .position(|word| word.text.contains("行星"))
+        .context("text")?;
+    let hit = doc.hit(0, index)?;
+    assert_eq!(hit.file, main);
+    let range = hit.range.context("editable text")?;
+    assert!(source[range].contains("行星"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires TeX Live and LuaLaTeX"]
+fn an_inline_fraction_does_not_change_the_cjk_body_size() -> Result<()> {
+    use crate::typeset::compiler::Compiler;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let dir = tempfile::tempdir()?;
+    let main = Path::new("main.tex");
+    let prose = "接下来比较同一段内几行正文的高度和行距。".repeat(7);
+    let source = format!(
+        r"% !TeX program = lualatex
+\documentclass[UTF8,zihao=5,fontset=fandol]{{ctexbook}}
+\begin{{document}}
+普通正文。{prose}
+
+第一行有分式$\frac{{a}}{{b}}$。{prose}
+
+\end{{document}}"
+    );
+    fs::write(dir.path().join(main), source)?;
+    let inputs = Arc::new(Inputs::read(dir.path(), main)?);
+    let doc = Compiler::new()?.compile(dir.path(), main, inputs, &AtomicBool::new(false))?;
+    let plain = doc.cjk_body(0, main, 5).context("plain paragraph")?;
+    assert_eq!(doc.cjk_body(0, main, 7), Some(plain));
+    Ok(())
 }

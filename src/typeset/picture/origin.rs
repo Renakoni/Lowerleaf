@@ -4,12 +4,80 @@ use anyhow::{Context, Result, ensure};
 use lopdf::{Document, ObjectId};
 use std::{collections::HashSet, path::Path};
 
-// Keep the previous 48 MiB work bound for two 24 MiB image planes.
-const MAX_OBJECTS: usize = 2;
-
 pub(super) enum Target {
     Direct(Vec<ObjectId>),
     Xe(Vec<usize>),
+}
+
+// pdftex.def and luatex.def log object numbers, not /Im... resource names.
+fn logged_images(log: &str) -> impl Iterator<Item = (&str, Option<ObjectId>)> {
+    fn object(info: &str) -> Option<ObjectId> {
+        let (id, rest) = info.split_once(", ")?;
+        let (size, _) = rest.split_once('>')?;
+        if !size.ends_with("pt") || !size.contains("pt x ") {
+            return None;
+        }
+        Some((id.parse().ok()?, 0))
+    }
+    log.split('<').skip(1).filter_map(|entry| {
+        let (name, info) = entry.split_once(", id=")?;
+        Some((name, object(info)))
+    })
+}
+
+// Matching the old pixels alone cannot prove that new samples will pass
+// unchanged. A gamma curve can preserve both endpoints. pdfTeX fixes
+// this flag once for the whole PDF.
+fn applies_gamma(log: &str, inputs: &super::Inputs) -> bool {
+    if let Some((_, why)) = log.split_once("PNG copy skipped because:") {
+        return why
+            .split('>')
+            .next()
+            .unwrap_or_default()
+            .contains(" apply gamma");
+    }
+    // Older engines and logs can lack the copy diagnostic.
+    !log.contains("(PNG copy)") && inputs.texts.values().any(|s| s.contains("imageapplygamma"))
+}
+
+#[test]
+fn a_png_copy_diagnostic_takes_precedence_over_the_source() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = Path::new("main.tex");
+    std::fs::write(dir.path().join(main), r"\pdfimageapplygamma=0")?;
+    let inputs = super::Inputs::read(dir.path(), main)?;
+    assert!(!applies_gamma("<plot.png (PNG copy)>", &inputs));
+    assert!(!applies_gamma(
+        "<plot.png *** PNG copy skipped because: colortype gamma> apply gamma",
+        &inputs
+    ));
+    assert!(applies_gamma(
+        "<plot.png *** PNG copy skipped because: !png_copy colortype apply gamma>",
+        &inputs
+    ));
+    Ok(())
+}
+
+pub(in crate::typeset) fn bind_images(
+    record: &Path,
+    files: &mut std::collections::BTreeMap<std::path::PathBuf, Option<ObjectId>>,
+    inputs: &super::Inputs,
+) {
+    let Some(raw) = super::bounded(record) else {
+        return;
+    };
+    let log = String::from_utf8_lossy(&raw).replace(['\r', '\n'], "");
+    if applies_gamma(&log, inputs) {
+        return;
+    }
+    let mut seen = HashSet::new();
+    for (name, id) in logged_images(&log) {
+        let path = Path::new(name);
+        let path = path.strip_prefix(".").unwrap_or(path);
+        if let Some(slot) = files.get_mut(path) {
+            *slot = if seen.insert(path) { id } else { None };
+        }
+    }
 }
 
 impl Target {
@@ -25,27 +93,17 @@ impl Target {
         if record.extension()? == "xdv" {
             return resources(&raw, same).map(Self::Xe);
         }
-        // pdftex.def and luatex.def log object numbers. These are not the
-        // numbers in the /Im... resource names. Account for wrapped lines.
         let log = String::from_utf8_lossy(&raw).replace(['\r', '\n'], "");
-        let mut ids = Vec::new();
-        for entry in log.split('<').skip(1) {
-            let Some((name, info)) = entry.split_once(", id=") else {
-                continue;
-            };
-            if !same(name)? {
-                continue;
-            }
-            let (id, rest) = info.split_once(", ")?;
-            let (size, _) = rest.split_once('>')?;
-            if !size.ends_with("pt") || !size.contains("pt x ") {
-                return None;
-            }
-            ids.push((id.parse().ok()?, 0));
+        if file.extension()?.eq_ignore_ascii_case("png") && applies_gamma(&log, inputs) {
+            return None;
         }
-        (1..=MAX_OBJECTS)
-            .contains(&ids.len())
-            .then_some(Self::Direct(ids))
+        let mut ids = Vec::new();
+        for (name, id) in logged_images(&log) {
+            if same(name)? {
+                ids.push(id?);
+            }
+        }
+        (!ids.is_empty()).then_some(Self::Direct(ids))
     }
 
     pub(super) fn images(&self, doc: &Document, page: usize) -> Result<Vec<ObjectId>> {
@@ -192,7 +250,7 @@ fn resources(mut bytes: &[u8], same: impl Fn(&str) -> Option<bool>) -> Option<Ve
                 take(&mut bytes, op - 242 + 12)?;
                 num(&mut bytes, 1)? + num(&mut bytes, 1)?
             }
-            248 => return (1..=MAX_OBJECTS).contains(&ids.len()).then_some(ids),
+            248 => return (!ids.is_empty()).then_some(ids),
             252 => {
                 take(&mut bytes, 8)?;
                 let flags = num(&mut bytes, 2)?;

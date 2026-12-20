@@ -53,8 +53,13 @@ fn rendered_words_patch_only_their_utf8_source_in_an_included_chapter() -> Resul
             hit.line,
             page.words
         );
-        let (words, bytes, offset) =
-            mapping::editable_run(original, hit.line, page, i, hit.range.unwrap());
+        let (words, bytes, offset) = mapping::editable_run(
+            original,
+            |j| doc.locate_word(relative, hit.line, 0, j),
+            page,
+            i,
+            hit.range.unwrap(),
+        );
         if original[..pos].ends_with('{') {
             assert_eq!(&original[bytes], "amber");
             assert_eq!(words, i..i + 1);
@@ -266,4 +271,119 @@ fn streaming_boxes_preserve_empty_pages_unicode_and_local_row_numbers() -> Resul
     }
     assert!(mapping::pages(xml.trim_end_matches("</html>\n").as_bytes()).is_err());
     Ok(())
+}
+
+#[test]
+fn split_paragraph_keeps_each_repeated_word_on_its_own_page() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let file = Path::new("main.tex");
+    let text = format!(
+        "\\documentclass{{article}}\n\\setlength{{\\textheight}}{{95pt}}\n\\begin{{document}}\n{}End.\n\\end{{document}}\n",
+        "A plain line of text and more words. ".repeat(45)
+    );
+    fs::write(tmp.path().join(file), &text)?;
+    let inputs = Arc::new(Inputs::read(tmp.path(), file)?);
+    let doc = Compiler::new()?.compile(tmp.path(), file, inputs, &AtomicBool::new(false))?;
+    assert!(doc.pages.len() >= 3);
+    let mut expected = text.match_indices("plain");
+    for (page, data) in doc.pages.iter().enumerate() {
+        for (i, w) in data
+            .words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.text == "plain")
+        {
+            let (start, _) = expected.next().unwrap();
+            assert_eq!(
+                doc.locate_word(file, 4, page, i),
+                Some(start..start + w.text.len()),
+                "page {page}"
+            );
+        }
+        let i = data.words.iter().rposition(|w| w.text == "plain").unwrap();
+        let hit = doc.hit(page, i)?;
+        assert_eq!(hit.range, doc.locate_word(file, 4, page, i));
+    }
+    assert!(expected.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn inline_dimensions_cannot_be_overwritten_from_the_proof() {
+    let page = mapping::Page {
+        paint: Default::default(),
+        size: [100., 100.],
+        words: ["width", "20", "×", "30", "pixels"]
+            .map(|s| mapping::Word {
+                text: s.into(),
+                bounds: [0.; 4],
+                block: 0,
+                row: 0,
+            })
+            .into(),
+    };
+    let text = r"width $20 \times 30$ pixels";
+    assert_eq!(mapping::locate(text, 1, &page, 0), Some(0..5));
+    assert_eq!(
+        mapping::locate(text, 1, &page, 4),
+        Some(text.len() - 6..text.len())
+    );
+    for i in 1..4 {
+        assert_eq!(mapping::locate(text, 1, &page, i), None);
+    }
+}
+
+#[test]
+fn proof_prose_never_edits_formula_reference_or_generated_label() {
+    let page = mapping::Page {
+        size: [200., 200.],
+        paint: Default::default(),
+        words: [
+            "Figure", "1:", "Measured", "response", "x", "depends", "on", "Figure", "2", "alone.",
+        ]
+        .map(|w| mapping::Word {
+            text: w.into(),
+            bounds: [0.; 4],
+            block: 0,
+            row: 0,
+        })
+        .into(),
+    };
+    let source = r" \caption{Measured response $x$ depends on Figure~\ref{result} alone.}";
+    for i in [0, 1, 4, 8] {
+        assert_eq!(mapping::locate(source, 1, &page, i), None);
+    }
+    for i in [2, 3, 5, 6, 7, 9] {
+        let range = mapping::locate(source, 1, &page, i).unwrap();
+        assert_eq!(source[range], page.words[i].text);
+    }
+    for text in [
+        r"Measured response $x",
+        r"Measured response $x$ \unknown{}",
+        r"Measured response $x$ Measured response",
+    ] {
+        assert_eq!(mapping::locate(text, 1, &page, 2), None);
+    }
+}
+
+#[test]
+fn discretionary_hyphen_has_no_source_byte() {
+    let page = mapping::Page {
+        size: [100., 100.],
+        paint: Default::default(),
+        words: ["inter-", "action"]
+            .into_iter()
+            .enumerate()
+            .map(|(row, word)| mapping::Word {
+                text: word.into(),
+                bounds: [0.; 4],
+                block: 0,
+                row,
+            })
+            .collect(),
+    };
+    for (text, split) in [("interaction", 5), ("inter-action", 6)] {
+        assert_eq!(mapping::locate(text, 1, &page, 0), Some(0..split));
+        assert_eq!(mapping::locate(text, 1, &page, 1), Some(split..text.len()));
+    }
 }

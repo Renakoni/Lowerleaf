@@ -1,3 +1,4 @@
+use crate::i18n::{self, Text};
 use crate::{editor::Editor, platform::command, project::Inputs};
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
@@ -39,9 +40,9 @@ impl Convert {
         let ext = format.extension();
         let mut picker = rfd::FileDialog::new()
             .set_title(if e.reviewing {
-                "导出已接受稿"
+                Text::ConvertAcceptedTitle.get()
             } else {
-                "导出文稿"
+                Text::ConvertTitle.get()
             })
             .set_file_name(
                 e.main
@@ -60,7 +61,7 @@ impl Convert {
         ensure!(
             dest.extension()
                 .is_some_and(|x| x.eq_ignore_ascii_case(ext)),
-            "请选择 .{ext} 文件"
+            i18n::choose_extension(ext)
         );
         e.flush()?;
         let root = e.root.clone();
@@ -79,12 +80,12 @@ impl Convert {
                 e.status = result?;
                 Ok(true)
             }
-            Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("转换进程已停止"),
+            Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!(Text::ConversionStopped.get()),
             Err(mpsc::TryRecvError::Empty) => {
                 egui::Modal::new("convert".into()).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("正在导出文稿…");
+                        ui.label(Text::Exporting.get());
                     });
                 });
                 Ok(false)
@@ -96,13 +97,10 @@ fn run(root: &Path, main: &Path, dest: &Path, format: Format) -> Result<String> 
     let inputs = Inputs::read(root, main)?;
     let stage = tempfile::tempdir()?;
     inputs.mirror(root, stage.path(), None)?;
-    ensure!(
-        Inputs::read(root, main)? == inputs,
-        "导出时工程已更新，请重试"
-    );
+    ensure!(Inputs::read(root, main)? == inputs, Text::RetryExport.get());
     let mut tmp = tempfile::Builder::new()
         .suffix(&format!(".{}", format.extension()))
-        .tempfile_in(dest.parent().context("缺少输出目录")?)?;
+        .tempfile_in(dest.parent().context(Text::OutputMissing.get())?)?;
     let mut cmd = command("pandoc");
     cmd.current_dir(stage.path()).args([
         "--from=latex",
@@ -120,7 +118,7 @@ fn run(root: &Path, main: &Path, dest: &Path, format: Format) -> Result<String> 
         .arg("--")
         .arg(main)
         .output()
-        .context("无法启动 Pandoc，请安装后重试")?;
+        .context(Text::PandocMissing.get())?;
     ensure!(
         out.status.success(),
         "{}",
@@ -129,13 +127,12 @@ fn run(root: &Path, main: &Path, dest: &Path, format: Format) -> Result<String> 
     tmp.as_file_mut().sync_all()?;
     tmp.persist(dest)?;
     let warning = String::from_utf8_lossy(&out.stderr);
-    Ok(format!(
-        "已导出 {}{}",
+    Ok(i18n::export_done(
         dest.display(),
         warning
             .lines()
             .next()
             .map(|s| format!(" · {s}"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
     ))
 }

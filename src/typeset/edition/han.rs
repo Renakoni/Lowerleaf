@@ -19,29 +19,112 @@ fn han(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c)
 }
 
-pub(crate) fn change(before: &str, after: &str) -> Option<Change> {
-    if before.len() != after.len() || before.len() > 1024 * 1024 {
-        return None;
+#[test]
+fn equal_han_slots_can_span_a_longer_phrase_or_source() {
+    let before = "今年观测设备记录山区降水。";
+    let after = "今年山区降水由观测站记录。";
+    assert!(change(before, after).is_some());
+    assert!(change(before, "今年观测设备记录山区降水量。").is_none());
+    let tail = format!("\n%{}\n", "x".repeat(1024 * 1024));
+    assert!(change(&(before.to_owned() + &tail), &(after.to_owned() + &tail)).is_some());
+}
+
+#[test]
+fn an_inactive_line_can_have_a_visible_twin() {
+    for skip in ["", r"%\fi", r"\\fi", r"\final", r"\iftrue\fi"] {
+        let before = format!("\\iffalse {skip}\n河西观测站记录轻云覆盖山顶。\\fi\\Visible\n");
+        assert!(change(&before, &before.replace('轻', "白")).is_none());
     }
+}
+
+#[test]
+fn a_closed_condition_does_not_hide_later_prose() {
+    let before = "\\iftrue\\relax\\else\\iffalse X\\fi\\fi\n河西观测站记录轻云覆盖山顶。";
+    assert!(change(before, &before.replace('轻', "白")).is_some());
+}
+
+#[test]
+fn a_hidden_literal_and_a_macro_can_share_a_source_line() {
+    for (start, finish) in [
+        (r"\makeatletter\iffalse\fi@test", r"\fi"),
+        (r"\iffalse\Inactive\fi", r"\Close"),
+        (r"\Inactive", r"\Close"),
+    ] {
+        let before = format!("{start}\n河西观测站记录轻云覆盖山顶。{finish}\\Visible\n");
+        assert!(change(&before, &before.replace('轻', "白")).is_none());
+    }
+}
+
+#[test]
+fn a_command_can_consume_the_next_line_as_an_argument() {
+    for start in [
+        "\\Consume\n",
+        "\\relax\\Consume% comment\n",
+        "\\Consume \n% note\n",
+        "\\Consume\n\n",
+        "\\iffalse\n",
+    ] {
+        let before = format!("{start}河西观测站记录轻云覆盖山顶。\n");
+        assert!(change(&before, &before.replace('轻', "白")).is_none());
+    }
+}
+
+#[test]
+fn macro_expansion_can_supply_the_character_between_two_anchors() {
+    let source = "\\section{示例}\n河西观测站记录轻云覆盖山顶。";
+    let c = change(source, &source.replace('轻', "白")).unwrap();
+    assert!(!c.competing_source(source, true));
+    assert!(!c.competing_source("河西观测站记录乌云覆盖山顶。", false));
+    for other in [
+        r"\def\Visible{河西观测站记录轻{}云覆盖山顶。}",
+        r"\def\Visible{河西观测站记录\Sky{}云覆盖山顶。}",
+    ] {
+        assert!(c.competing_source(other, false));
+        assert!(c.competing_source(&format!("{source}\n{other}"), true));
+    }
+}
+
+pub(crate) fn change(before: &str, after: &str) -> Option<Change> {
     let (old, new) = mapping::changed_bytes(before, after);
     let word = &after[new];
+    let prior = &before[old.clone()];
+    // This path replaces existing glyph slots. Insertion, deletion and
+    // punctuation still need native line breaking.
     if word.is_empty()
-        || word.len() > 24
-        || word.len() != old.len()
-        || !word.chars().chain(before[old.clone()].chars()).all(han)
+        || word.chars().count() != prior.chars().count()
+        || !word.chars().chain(prior.chars()).all(han)
     {
         return None;
     }
     let at = &before[..old.start];
-    // A skipped line can share its SyncTeX position with a printed macro.
-    // Do not try to evaluate conditionals in the source of a draft.
-    if at
+    // SyncTeX identifies a source line, not a particular expansion. Even a
+    // skipped literal can share it with a macro printing the same words.
+    // A control word can scan an argument across a newline or even \par.
+    // A closing \fi does not take an argument.
+    let (earlier, line) = at.rsplit_once('\n').unwrap_or(("", at));
+    let previous = earlier
         .lines()
-        .any(|s| !s.trim_start().starts_with('%') && (s.contains(r"\if") || s.contains(r"\If")))
+        .rev()
+        .map(|s| s.split('%').next().unwrap().trim_end())
+        .find(|s| !s.is_empty());
+    if let Some((_, word)) = previous.and_then(|s| s.rsplit_once('\\'))
+        && word != "fi"
+        && !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, '@' | '_' | ':'))
     {
         return None;
     }
-    let prefix = at.rsplit('\n').next()?.trim_start();
+    let suffix = before[old.end..].split('\n').next()?;
+    if suffix.contains("^^")
+        || crate::tex::tokens(suffix)
+            .take_while(|(_, t, _)| *t != "%")
+            .any(|(_, t, _)| t == "\\")
+    {
+        return None;
+    }
+    let prefix = line.trim_start();
     // A direct caption argument or plain prose on this line. Never change
     // a command name, an optional argument, a comment or a math expression.
     let lead = prefix
@@ -322,6 +405,26 @@ fn substitute(pdf: &Document, page: ObjectId, change: &Change, stop: &AtomicBool
 }
 
 impl Change {
+    // A macro can print the same phrase with the changed part supplied
+    // through a command or a group. Look for both unchanged sides even
+    // when the phrase itself is not contiguous in the other source.
+    fn competing_source(&self, source: &str, same_file: bool) -> bool {
+        if !same_file && source.contains(&self.context) {
+            return true;
+        }
+        let (left, rest) = self.context.split_at(3 * self.skip);
+        let right = &rest[self.text.len()..];
+        !left.is_empty()
+            && !right.is_empty()
+            && source.lines().enumerate().any(|(i, line)| {
+                (!same_file || i + 1 != self.line)
+                    && line.split_once(left).is_some_and(|(_, tail)| {
+                        tail.split_once(right)
+                            .is_some_and(|(gap, _)| gap.contains(['\\', '{', '}']))
+                    })
+            })
+    }
+
     pub(crate) fn render(
         &self,
         doc: &Edition,
@@ -331,16 +434,15 @@ impl Change {
         stop: &AtomicBool,
     ) -> Result<eframe::egui::ColorImage> {
         ensure!(
-            doc.pages.len() <= 256
-                && doc.pdf.metadata()?.len() <= 16 * 1024 * 1024
-                && (doc.contains_source_line(n, file, self.line)
-                    || self.paragraph_end && doc.contains_source_line(n, file, self.line + 1)),
+            doc.contains_source_line(n, file, self.line)
+                || self.paragraph_end && doc.contains_source_line(n, file, self.line + 1),
             "source position"
         );
         ensure!(
-            !doc.inputs.texts.iter().any(|(path, s)| path != file
-                && crate::project::is_tex(path)
-                && s.contains(&self.context)),
+            !doc.inputs
+                .texts
+                .iter()
+                .any(|(path, s)| self.competing_source(s, path == file)),
             "source context"
         );
         let page = &doc.pages[n];
@@ -351,6 +453,16 @@ impl Change {
             "paper context"
         );
         ensure!(!stop.load(Ordering::Relaxed));
+        let dir = tempdir()?;
+        #[cfg(windows)]
+        {
+            use crate::platform::windows::{available_memory, free_space};
+            // lopdf keeps the original bytes and the parsed objects. Leave
+            // room for the next TeX job and the temporary PDF on disk.
+            let bytes = doc.pdf.metadata()?.len();
+            ensure!(available_memory().is_none_or(|n| n.saturating_sub(doc.tex_peak) / 2 >= bytes));
+            ensure!(free_space(dir.path()).is_none_or(|n| n / 2 >= bytes));
+        }
         let mut job = lopdf::IncrementalDocument::load(&doc.pdf)?;
         ensure!(!stop.load(Ordering::Relaxed));
         let pdf = job.get_prev_documents();
@@ -359,7 +471,6 @@ impl Change {
         ensure!(streams.len() == 1);
         let sheet = substitute(pdf, page, self, stop)?;
         ensure!(!stop.load(Ordering::Relaxed));
-        let dir = tempdir()?;
         let path = dir.path().join("preview.pdf");
         // The re-encoded original for a banked font stays identical
         // across successive edits of this page. A new edition, another
@@ -381,7 +492,11 @@ impl Change {
                     lopdf::Stream::new(Dictionary::new(), original).into(),
                 );
             }
-            job.clone().save(&path)?;
+            // Saving can change the trailer. Only duplicate the incremental
+            // update, not the original file and all its image streams.
+            let update = job.new_document.clone();
+            job.save(&path)?;
+            job.new_document = update;
             let restored = Edition::raster_pdf(&path, n, stop)?;
             ensure!(
                 restored.size == base.size && restored.pixels == base.pixels,

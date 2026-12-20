@@ -2,6 +2,9 @@
 
 mod app;
 mod editor;
+mod i18n;
+#[cfg(windows)]
+use i18n::Text;
 mod platform;
 mod project;
 mod tex;
@@ -12,12 +15,35 @@ mod compile_acceptance;
 #[cfg(test)]
 mod mapping_tests;
 
+#[cfg(windows)]
+fn software(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
+    options.renderer = eframe::Renderer::Wgpu;
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+        adapters
+            .iter()
+            .find(|adapter| {
+                adapter.get_info().device_type == wgpu::DeviceType::Cpu
+                    && surface.is_none_or(|s| adapter.is_surface_supported(s))
+            })
+            .cloned()
+            .ok_or_else(|| Text::NoSoftwareDevice.get().to_owned())
+    }));
+    options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::CreateNew(setup);
+    options
+}
+
 fn main() -> eframe::Result<()> {
+    // The window and graphics context can start while TeX Live locates the fonts.
+    std::thread::spawn(app::fonts);
     let file = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     let icon = image::load_from_memory(include_bytes!("../assets/lowerleaf.ico"))
         .expect("bundled icon")
         .into_rgba8();
     let options = eframe::NativeOptions {
+        // With both backends enabled, eframe defaults to wgpu.
+        renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1400., 840.])
             .with_icon(eframe::egui::IconData {
@@ -29,9 +55,28 @@ fn main() -> eframe::Result<()> {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native(
-        "Lowerleaf",
-        options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, file)))),
-    )
+    let prefs = app::Preferences::load();
+    let run = |options| {
+        let launch = app::App::launch(file.clone(), prefs.clone());
+        eframe::run_native(
+            "Lowerleaf",
+            options,
+            Box::new(move |cc| Ok(Box::new(launch(cc)))),
+        )
+    };
+    #[cfg(windows)]
+    if !prefs.hardware_acceleration {
+        let result = run(software(options.clone()));
+        if !matches!(result, Err(eframe::Error::Wgpu(_)))
+            || rfd::MessageDialog::new()
+                .set_title("Lowerleaf")
+                .set_description(Text::HardwarePrompt.get())
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                != rfd::MessageDialogResult::Yes
+        {
+            return result;
+        }
+    }
+    run(options)
 }

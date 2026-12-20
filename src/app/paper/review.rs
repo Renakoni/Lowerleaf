@@ -1,5 +1,6 @@
 //! Screen-only space between slices of the proposed PDF. Source hits always use the
 //! unmodified page, and original excerpts come from the separately typeset accepted PDF.
+use crate::i18n::{self, Text};
 use crate::{
     app::editing::View,
     editor::Editor,
@@ -25,10 +26,18 @@ pub struct Sheet<'a> {
 const RED: Color32 = Color32::from_rgb(160, 65, 68);
 const GREEN: Color32 = Color32::from_rgb(38, 111, 76);
 impl<'a> Sheet<'a> {
+    pub(super) fn plain(page: usize, scale: f32) -> Self {
+        Self {
+            insets: Vec::new(),
+            scale,
+            page,
+        }
+    }
+
     pub fn new(ui: &egui::Ui, doc: &'a Edition, e: &Editor, page: usize, width: f32) -> Self {
         let scale = width / doc.pages[page].size[0];
         let mut insets = Vec::new();
-        if e.reviewing {
+        if e.show_review_marks(page) {
             for mark in &doc.review_marks {
                 if !e.revisions.pending.contains(&mark.change) {
                     continue;
@@ -44,7 +53,7 @@ impl<'a> Sheet<'a> {
                         || mark.old.iter().any(|p| doc.excerpt_failed(p.page))))
                 .then(|| {
                     ui.painter().layout(
-                        format!("原稿源码  {}", mark.change.old.trim_end()),
+                        i18n::original_source(mark.change.old.trim_end()),
                         egui::FontId::monospace(13.),
                         RED,
                         (width - left - 12.).max(40.),
@@ -158,13 +167,13 @@ impl<'a> Sheet<'a> {
                         ui.colored_label(
                             if c.old.is_empty() { GREEN } else { RED },
                             if c.old.is_empty() {
-                                "+ 新增"
+                                Text::Added.get()
                             } else if c.new.is_empty() {
-                                "− 删除"
+                                Text::Deleted.get()
                             } else if inset.first {
-                                "− 原段"
+                                Text::Original.get()
                             } else {
-                                "修订续页"
+                                Text::Continued.get()
                             },
                         );
                         let valid = !e.composing && !e.conflict && !e.pending && !e.dirty();
@@ -198,7 +207,7 @@ impl<'a> Sheet<'a> {
                             ui.painter().text(
                                 target.left_top(),
                                 egui::Align2::LEFT_TOP,
-                                "正在绘制原段…",
+                                Text::DrawingOriginal.get(),
                                 egui::FontId::proportional(12.),
                                 RED,
                             );
@@ -291,7 +300,7 @@ pub(super) fn unplaced_changes(
             continue;
         }
         ui.push_id(&c.id, |ui| {
-            ui.collapsing(format!("源码修订 · {}", c.file.display()), |ui| {
+            ui.collapsing(i18n::revision(c.file.display()), |ui| {
                 if !c.old.is_empty() {
                     ui.monospace(format!("− {}", c.old.trim_end()));
                 }
@@ -303,7 +312,7 @@ pub(super) fn unplaced_changes(
                 {
                     decision = Some((c.clone(), accept));
                 }
-                if ui.small_button("在源码中查看").clicked() {
+                if ui.small_button(Text::ViewSource.get()).clicked() {
                     jump = Some(c.clone());
                 }
             })

@@ -1,8 +1,9 @@
 use super::{
     App, Info, Next,
-    menus::{CTRL, Command, MENUS, menu_commands},
+    menus::{MENUS, menu_commands},
 };
 use crate::app::editing::active_widget_id;
+use crate::i18n::{self, Text};
 use crate::project::draft::Template;
 use eframe::egui::{self, Context as Gui, RichText};
 
@@ -45,8 +46,15 @@ impl App {
                 self.eps = None;
             }
             if let Some(settings) = &mut self.settings {
+                let prior = e.main.clone();
                 match settings.show(ctx, e, &mut self.prefs, &mut self.zoom) {
-                    Ok(true) => self.settings = None,
+                    Ok(true) => {
+                        self.settings = None;
+                        if prior != e.main {
+                            self.groups.reveal(&e.file, &e.main);
+                            self.view = super::editing::View::Split;
+                        }
+                    }
                     Ok(false) => {}
                     Err(err) => settings.error = Some(err.to_string()),
                 }
@@ -57,58 +65,53 @@ impl App {
                     ui.set_width(380.);
                     match info {
                         Info::Properties(engine) => {
-                            ui.heading("文件属性");
+                            ui.heading(Text::Properties.get());
                             egui::Grid::new("file-properties")
                                 .spacing(egui::vec2(16., 7.))
                                 .show(ui, |ui| {
-                                    ui.label("文件");
+                                    ui.label(Text::File.get());
                                     ui.label(e.file.display().to_string());
                                     ui.end_row();
-                                    ui.label("工程位置");
+                                    ui.label(Text::ProjectLocation.get());
                                     if e.untitled.is_some() {
-                                        ui.label("尚未保存");
+                                        ui.label(Text::Unsaved.get());
                                     } else {
                                         ui.label(crate::project::display_path(&e.root));
                                     }
                                     ui.end_row();
-                                    ui.label("编译主文件");
+                                    ui.label(Text::MainFile.get());
                                     ui.label(e.main.display().to_string());
                                     ui.end_row();
-                                    ui.label("排版引擎");
+                                    ui.label(Text::Typesetter.get());
                                     ui.label(*engine);
                                     ui.end_row();
-                                    ui.label("当前文本");
-                                    ui.label(format!("UTF-8 · {} 字节", e.draft.len()));
+                                    ui.label(Text::DraftSize.get());
+                                    ui.label(i18n::bytes(e.draft.len()));
                                     ui.end_row();
                                 });
                         }
                         Info::Count(p, w, h) => {
-                            ui.heading("字数统计");
-                            ui.label(format!("{p} 页    {h} 个汉字    {w} 个其他词项"));
-                            ui.small("按最新排版 PDF 的可见文字统计，含标题、页码和参考文献。");
+                            ui.heading(Text::Count.get());
+                            ui.label(i18n::word_count(p, h, w));
+                            ui.small(Text::CountHint.get());
                         }
                         Info::Shortcuts => {
-                            ui.heading("键盘快捷键");
+                            ui.heading(Text::Shortcuts.get());
                             egui::ScrollArea::vertical()
                                 .max_height(ctx.screen_rect().height() * 0.55)
                                 .show(ui, |ui| {
-                                    for &(name, items) in MENUS {
-                                        ui.strong(name);
+                                    for &(name, _, items) in MENUS {
+                                        ui.strong(name.get());
                                         for i in menu_commands(items) {
-                                            if let Some((m, k)) = i.2.or(match i.1 {
-                                                Command::Text(k) => Some((CTRL, k)),
-                                                _ => None,
-                                            }) {
+                                            if let Some(shortcut) = i.shortcut_text(ctx) {
                                                 ui.horizontal(|ui| {
-                                                    ui.label(i.0);
+                                                    ui.label(i.0.get());
                                                     ui.with_layout(
                                                         egui::Layout::right_to_left(
                                                             egui::Align::Center,
                                                         ),
                                                         |ui| {
-                                                            ui.monospace(ctx.format_shortcut(
-                                                                &egui::KeyboardShortcut::new(m, k),
-                                                            ));
+                                                            ui.monospace(shortcut);
                                                         },
                                                     );
                                                 });
@@ -119,7 +122,7 @@ impl App {
                                 });
                         }
                     }
-                    close = ui.button("关闭").clicked();
+                    close = ui.button(Text::Close.get()).clicked();
                 });
                 if close || modal.should_close() {
                     self.info = None;
@@ -138,18 +141,31 @@ impl App {
             let modal = dialog(ctx, "templates").show(ctx, |ui| {
                 ui.set_width(420.);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("从模板新建").size(22.).strong());
+                    ui.label(RichText::new(Text::Gallery.get()).size(22.).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("关闭").clicked() {
+                        if ui.button(Text::Close.get()).clicked() {
                             self.gallery = false;
                         }
                     });
                 });
                 ui.add_space(12.);
                 for (t, label, info) in [
-                    (Template::Blank, "空白文稿", "直接开始写正文"),
-                    (Template::Article, "学术文章", "标题、摘要与章节"),
-                    (Template::Notes, "研究笔记", "研究问题与观察记录"),
+                    (
+                        Template::Blank,
+                        Text::BlankDocument.get(),
+                        Text::BlankHint.get(),
+                    ),
+                    (
+                        Template::Typst,
+                        Text::TypstArticle.get(),
+                        Text::TypstHint.get(),
+                    ),
+                    (
+                        Template::Article,
+                        Text::Article.get(),
+                        Text::ArticleHint.get(),
+                    ),
+                    (Template::Notes, Text::Notes.get(), Text::NotesHint.get()),
                 ] {
                     if ui
                         .add_sized(
@@ -165,11 +181,15 @@ impl App {
                 }
                 ui.add_space(8.);
                 ui.separator();
-                ui.label("从 Overleaf 下载的源文件 ZIP 可直接作为本地模板。");
+                ui.label(Text::ZipHint.get());
                 ui.horizontal(|ui| {
-                    import = ui.button("导入模板 ZIP…").clicked();
-                    ui.hyperlink_to("模板库 ↗", "https://www.overleaf.com/latex/templates");
-                    ui.hyperlink_to("登录 Overleaf ↗", "https://www.overleaf.com/login");
+                    import = ui.button(Text::ImportTemplate.get()).clicked();
+                    ui.hyperlink_to("Typst Universe ↗", "https://typst.app/universe/");
+                    ui.hyperlink_to(
+                        Text::TemplateGallery.get(),
+                        "https://www.overleaf.com/latex/templates",
+                    );
+                    ui.hyperlink_to(Text::SignInOverleaf.get(), "https://www.overleaf.com/login");
                 });
             });
             if modal.should_close() {
@@ -180,7 +200,7 @@ impl App {
             }
             if import {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("模板 ZIP", &["zip"])
+                    .add_filter(Text::TemplateZip.get(), &["zip"])
                     .pick_file()
                 {
                     self.gallery = false;
@@ -197,23 +217,25 @@ impl App {
             let mut decision = None;
             let modal = dialog(ctx, "unsaved").show(ctx, |ui| {
                 ui.set_width(330.);
-                ui.heading("保存这份未命名稿件？");
-                ui.label("保存后可以从磁盘继续编辑。");
+                ui.heading(Text::SaveQuestion.get());
+                ui.label(Text::SaveHint.get());
                 ui.add_space(9.);
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("保存…").color(egui::Color32::WHITE))
-                                .fill(crate::app::theme::GREEN),
+                            egui::Button::new(
+                                RichText::new(Text::SaveDialog.get()).color(egui::Color32::WHITE),
+                            )
+                            .fill(crate::app::theme::GREEN),
                         )
                         .clicked()
                     {
                         decision = Some(true);
                     }
-                    if ui.button("放弃草稿").clicked() {
+                    if ui.button(Text::Discard.get()).clicked() {
                         decision = Some(false);
                     }
-                    if ui.button("取消").clicked() {
+                    if ui.button(Text::Cancel.get()).clicked() {
                         self.next = None;
                         self.focus = true;
                     }
@@ -237,7 +259,7 @@ impl App {
         }
         if let Some(e) = &self.editor {
             let name = if e.untitled.is_some() {
-                "未命名".to_owned()
+                Text::Untitled.get().to_owned()
             } else {
                 e.main.display().to_string()
             };

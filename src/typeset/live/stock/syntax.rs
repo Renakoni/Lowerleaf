@@ -25,7 +25,7 @@ fn double_struck(c: char) -> Option<char> {
 
 // The order follows the OML letters in LaTeX's fontmath.ltx, starting at 0B.
 // The last two columns are what pdftotext reads from classic and Unicode math.
-const LETTERS: &[(&str, char, char)] = &[
+pub(super) const LETTERS: &[(&str, char, char)] = &[
     ("alpha", 'α', '𝛼'),
     ("beta", 'β', '𝛽'),
     ("gamma", 'γ', '𝛾'),
@@ -57,7 +57,14 @@ enum Level {
     Script,
 }
 
-fn group(input: &str) -> Option<(&str, &str)> {
+pub(super) fn token(s: &str) -> Option<(&str, &str)> {
+    let n = s.strip_prefix('\\').map_or(0, |cmd| {
+        cmd.bytes().take_while(u8::is_ascii_alphabetic).count()
+    });
+    s.split_at_checked(n + 1)
+}
+
+pub(super) fn group(input: &str) -> Option<(&str, &str)> {
     let rest = input.trim_start().strip_prefix('{')?;
     let mut depth = 0;
     for (i, b) in rest.bytes().enumerate() {
@@ -164,7 +171,7 @@ impl Alphabet {
                 let (body, tail) = if let Some(group) = next.strip_prefix('{') {
                     group.split_once('}')?
                 } else {
-                    (next.get(..1)?, next.get(1..)?)
+                    token(next)?
                 };
                 self.formula(body, Level::Script, output)?;
                 rest = tail;
@@ -218,6 +225,73 @@ impl Alphabet {
         Some(prefix)
     }
 
+    // The original ink matcher handles inline material. A newly inserted
+    // display also needs its own line and the text on both sides.
+    pub(in crate::typeset::live) fn paragraph(self, text: &str) -> Option<()> {
+        if let Some((before, rest)) = text.split_once(r"\[") {
+            let (body, after) = rest.split_once(r"\]")?;
+            self.visible(before)?;
+            self.formula(body, Level::Outer, &mut String::new())?;
+            self.visible(after)?;
+        } else {
+            self.visible(text)?;
+        }
+        Some(())
+    }
+
+    // Keep the unchanged suffix out of an unfinished formula. Only
+    // the private preview uses this completion, never the editor buffer.
+    pub(in crate::typeset::live) fn typing_math(self, text: &str, cursor: usize) -> Option<String> {
+        let (prefix, mut rest) = text.split_at_checked(cursor)?;
+        let (open, close) = [("$", "$"), (r"\(", r"\)"), (r"\[", r"\]")]
+            .into_iter()
+            .max_by_key(|(open, _)| prefix.rfind(open))?;
+        let (left, body) = prefix.rsplit_once(open)?;
+        if left.ends_with(['$', '\\']) || body.contains(['\n', '\r', '%']) {
+            return None;
+        }
+        let mut part = body.trim_end();
+        if let Some((start, command)) = part.rsplit_once('\\')
+            && command.bytes().all(|c| c.is_ascii_alphabetic())
+            && self
+                .formula(part, Level::Outer, &mut String::new())
+                .is_none()
+        {
+            part = start;
+        }
+        let part = part
+            .strip_suffix("{}")
+            .unwrap_or(part)
+            .trim_end_matches('{');
+        let part = part.strip_suffix(['_', '^']).unwrap_or(part);
+        let mut trial = String::from(left);
+        if !part.is_empty() {
+            trial.push_str(open);
+            trial.push_str(part);
+            let open = part
+                .matches('{')
+                .count()
+                .checked_sub(part.matches('}').count())?;
+            trial.extend(std::iter::repeat_n('}', open));
+            // The editor may have paired the braces and the math delimiter.
+            let tail = rest.trim_start_matches('}');
+            if rest.len() - tail.len() == open && tail.starts_with(close) {
+                rest = tail;
+            }
+            // A thin space lets TeX place the numerator and fraction bar
+            // without showing a made-up denominator in the draft.
+            if let Some((_, args)) = trial.rsplit_once(r"\frac")
+                && group(args).is_some_and(|(_, tail)| tail.is_empty())
+            {
+                trial.push_str(r"{\,}");
+            }
+            trial.push_str(close);
+        }
+        trial.push_str(rest.strip_prefix(close).unwrap_or(rest));
+        self.paragraph(&trial)?;
+        Some(trial)
+    }
+
     pub(in crate::typeset::live) fn visible(self, mut text: &str) -> Option<Cow<'_, str>> {
         let plain = |s: &str| !s.contains(['\\', '{', '}', '$', '%', '&', '#', '_', '^']);
         // Match the printed punctuation. The worker receives the original
@@ -250,6 +324,10 @@ impl Alphabet {
                 if rest.starts_with('$') {
                     return None;
                 }
+                self.formula(body, Level::Outer, &mut printed)?;
+                text = rest;
+            } else if let Some(run) = cmd.strip_prefix(r"\(") {
+                let (body, rest) = run.split_once(r"\)")?;
                 self.formula(body, Level::Outer, &mut printed)?;
                 text = rest;
             } else if let Some(c @ (b'%' | b'#' | b'&' | b'_' | b'$')) =
@@ -326,5 +404,136 @@ impl Alphabet {
             printed = typeset(&printed);
         }
         Some(printed.into())
+    }
+}
+
+#[test]
+fn show_the_numerator_before_the_denominator_is_typed() {
+    let alphabet = Alphabet::default();
+    let preview = |s: &str| {
+        let (a, b) = s.split_once('|').unwrap();
+        alphabet.typing_math(&format!("{a}{b} next $y$."), a.len())
+    };
+    for s in [
+        r"Pass $x+\frac{a_i|",
+        r"Pass $x+\frac{a_i}|",
+        r"Pass $x+\frac{a_i}{|",
+        r"Pass $x+\frac{a_i|}$",
+        r"Pass $x+\frac{a_i}{}|$",
+    ] {
+        assert_eq!(
+            preview(s).as_deref(),
+            Some(r"Pass $x+\frac{a_i}{\,}$ next $y$."),
+            "{s}"
+        );
+    }
+    assert_eq!(
+        preview(r"Pass \(\frac{x^{2|}}\)").as_deref(),
+        Some(r"Pass \(\frac{x^{2}}{\,}\) next $y$.")
+    );
+    for s in [
+        r"Pass $\frac{\input{foo}|}$",
+        r"Pass $\frac{a|}}$",
+        r"Pass $\frac{a}{b}|}$",
+    ] {
+        assert!(preview(s).is_none(), "{s}");
+    }
+}
+
+#[test]
+fn a_new_display_keeps_both_halves_of_the_paragraph() {
+    let alphabet = Alphabet::default();
+    for (before, after, expected) in [
+        (r"Text \[x_", " next.", r"Text \[x\] next."),
+        (
+            r"Text \[x_i+\frac{a",
+            r"}\] next.",
+            r"Text \[x_i+\frac{a}{\,}\] next.",
+        ),
+        (
+            r"Text \[x+\sqrt{y",
+            " next $z$.",
+            r"Text \[x+\sqrt{y}\] next $z$.",
+        ),
+        (r"Text \[", r"\] next.", "Text  next."),
+    ] {
+        assert_eq!(
+            alphabet
+                .typing_math(&format!("{before}{after}"), before.len())
+                .as_deref(),
+            Some(expected)
+        );
+    }
+    for before in [r"Text \[\input{foo}", r"Text \[a^^41", r"Text \[x\]\[y"] {
+        assert!(alphabet.typing_math(before, before.len()).is_none());
+    }
+}
+
+#[test]
+fn unbraced_scripts_consume_one_known_symbol() {
+    let alphabet = Alphabet::default();
+    for (a, b) in [
+        (r"$x_\alpha+y$", r"$x_{\alpha}+y$"),
+        (r"$e^\theta_i$", r"$e^{\theta}_i$"),
+    ] {
+        assert_eq!(alphabet.visible(a).unwrap(), alphabet.visible(b).unwrap());
+    }
+    for text in [
+        r"$x_\alphaz$",
+        r"$x_\input{file}$",
+        r"$x^\frac{1}{2}$",
+        r"$x_\$",
+        r"$x^^41$",
+    ] {
+        assert!(alphabet.visible(text).is_none(), "{text}");
+    }
+}
+
+#[test]
+fn incomplete_math_does_not_swallow_the_text_after_the_edit() {
+    let alphabet = Alphabet::default();
+    let try_at = |prefix: &str| alphabet.typing_math(&format!("{prefix} next $y$."), prefix.len());
+    assert_eq!(try_at("Pass $").as_deref(), Some("Pass  next $y$."));
+    for s in [
+        "Pass $x",
+        "Pass $x_",
+        "Pass $x^",
+        "Pass $x_{",
+        r"Pass $x\alp",
+    ] {
+        assert_eq!(try_at(s).as_deref(), Some("Pass $x$ next $y$."));
+    }
+    assert_eq!(
+        try_at("Pass $x_{i").as_deref(),
+        Some("Pass $x_{i}$ next $y$.")
+    );
+    assert_eq!(
+        try_at(r"Pass $\alpha").as_deref(),
+        Some(r"Pass $\alpha$ next $y$.")
+    );
+    assert_eq!(
+        alphabet.typing_math("Pass $$ next", 6).as_deref(),
+        Some("Pass  next")
+    );
+    assert_eq!(
+        alphabet.typing_math("Pass $x_{}$ next", 10).as_deref(),
+        Some("Pass $x$ next")
+    );
+    assert_eq!(
+        alphabet.typing_math(r"Pass \(x_\) next", 9).as_deref(),
+        Some(r"Pass \(x\) next")
+    );
+    assert_eq!(
+        alphabet.visible(r"Pass \(x_i\)"),
+        alphabet.visible("Pass $x_i$")
+    );
+    for s in [
+        r"Pass \$",
+        "Pass $$",
+        "Pass $x\ntext",
+        r"Pass $\input{test}",
+        r"Pass $x^^",
+    ] {
+        assert!(try_at(s).is_none(), "{s}");
     }
 }

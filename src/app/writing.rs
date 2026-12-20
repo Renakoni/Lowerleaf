@@ -1,3 +1,4 @@
+use crate::i18n::Text;
 use crate::{
     editor::Editor,
     tex::{
@@ -41,6 +42,65 @@ pub enum WidgetLayout<'a> {
     Paper(FontId),
     Source(&'a mut dyn FnMut(&Ui, &dyn egui::TextBuffer, f32) -> std::sync::Arc<egui::Galley>),
 }
+// TextEdit uses the working buffer and its undoer for IME candidates. Keep
+// both private until the IME commits, including across a long autosave gap.
+#[derive(Clone, Default)]
+pub(super) struct Candidate {
+    saved: egui::text_edit::TextEditState,
+    pub text: String,
+}
+
+pub(super) fn candidate(ui: &Ui, id: Id, composing: bool, original: &str) -> Option<Candidate> {
+    use egui::{Event, ImeEvent};
+    let previous = ui.data_mut(|d| d.remove_temp::<Candidate>(id));
+    let focused = ui.memory(|m| m.has_focus(id));
+    let load = || egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    if focused && composing {
+        return Some(previous.unwrap_or_else(|| {
+            let saved = load();
+            let mut temporary = egui::text_edit::TextEditState::default();
+            temporary.cursor = saved.cursor;
+            temporary.store(ui.ctx(), id);
+            Candidate {
+                saved,
+                text: original.replace("\r\n", "\n"),
+            }
+        }));
+    }
+    if let Some(previous) = previous {
+        previous.saved.store(ui.ctx(), id);
+    }
+    if focused
+        && ui.input_mut(|i| {
+            // An empty preedit can precede the first candidate or cancel the
+            // last one. Let only a commit replace the original selection.
+            i.events
+                .retain(|ev| !matches!(ev, Event::Ime(ImeEvent::Preedit(_))));
+            // TextEdit checks each commit against the caret at Enabled. Two
+            // commits delivered in one frame have different starting positions.
+            let count = i.events.len();
+            for at in (0..count).rev() {
+                if matches!(i.events[at], Event::Ime(ImeEvent::Commit(_))) {
+                    i.events.insert(at, Event::Ime(ImeEvent::Enabled));
+                }
+            }
+            i.events.len() != count
+        })
+    {
+        let mut state = load();
+        if let Some(cursor) = state.cursor.char_range() {
+            let mut undo = state.undoer();
+            undo.add_undo(&(cursor, original.replace("\r\n", "\n")));
+            state.set_undoer(undo);
+            state.store(ui.ctx(), id);
+        }
+    }
+    None
+}
+
+pub(super) fn cut_or_paste(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Cut) || matches!(event, egui::Event::Paste(s) if !s.is_empty())
+}
 pub fn widget(
     ui: &mut Ui,
     text: &mut String,
@@ -80,6 +140,17 @@ pub fn widget(
                 .push(egui::Event::Text(format!("{left}{selected}{right}")))
         });
     }
+    // A cut or paste must not absorb typing on either side of it, even
+    // when the writer never pauses long enough for TextEdit to checkpoint.
+    let clipboard = interactive
+        && ui.input(|i| i.events.iter().any(cut_or_paste))
+        && ui.memory(|m| m.has_focus(id));
+    let before = clipboard.then(|| {
+        let selection = TextEdit::load_state(ui.ctx(), id)
+            .and_then(|s| s.cursor.char_range())
+            .unwrap_or_else(|| CCursorRange::one(CCursor::new(text.chars().count())));
+        (selection, text.clone())
+    });
     let mut buffer = Buffer(std::mem::take(text));
     let editor = TextEdit::multiline(&mut buffer)
         .id(id)
@@ -114,7 +185,7 @@ pub fn widget(
                 ui.fonts(|f| f.layout_job(job))
             };
             editor
-                .hint_text("开始写作…")
+                .hint_text(Text::StartWriting.get())
                 .font(font.clone())
                 .margin(egui::Margin::ZERO)
                 .layouter(&mut layout)
@@ -126,6 +197,15 @@ pub fn widget(
             .show(ui),
     };
     *text = buffer.0;
+    if let Some(before) = before
+        && out.response.changed()
+        && let Some(after) = out.cursor_range
+    {
+        let mut undo = out.state.undoer();
+        undo.add_undo(&before);
+        undo.add_undo(&(after, text.clone()));
+        out.state.set_undoer(undo);
+    }
     if let Some(r) = inner {
         out.state.cursor.set_char_range(Some(CCursorRange::two(
             CCursor::new(r.start),
@@ -185,7 +265,6 @@ pub fn edit_block(ui: &mut Ui, e: &mut Editor, range: Range<usize>, field: Block
     let ctx = Context::at(&e.draft, range.start, body, chapter);
     let blocks = Blocks::new(&e.draft[range.clone()], ctx);
     let (original, offsets) = displayed(&blocks.text);
-    let mut text = original.clone();
     if let Some(at) = caret {
         let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
         state
@@ -196,6 +275,10 @@ pub fn edit_block(ui: &mut Ui, e: &mut Editor, range: Range<usize>, field: Block
     if focus {
         ui.memory_mut(|m| m.request_focus(id));
     }
+    let mut candidate = candidate(ui, id, e.composing, &original);
+    let mut text = candidate
+        .as_mut()
+        .map_or_else(|| original.clone(), |c| std::mem::take(&mut c.text));
     let focused = ui.memory(|m| m.has_focus(id));
     let ime =
         e.composing || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
@@ -259,6 +342,11 @@ pub fn edit_block(ui: &mut Ui, e: &mut Editor, range: Range<usize>, field: Block
         format,
         true,
     );
+    if let Some(mut c) = candidate {
+        c.text = text;
+        ui.data_mut(|d| d.insert_temp(id, c));
+        return range.end;
+    }
     changed |= out.response.changed();
     if !changed {
         return range.end;

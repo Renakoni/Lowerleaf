@@ -1,4 +1,5 @@
 use super::{navigator::Navigator, settings::engine_name};
+use crate::i18n::Text;
 use crate::{editor::Editor, project, typeset::log::Level};
 use eframe::egui::{self, Align2, FontId, Rect, RichText, Ui, vec2};
 
@@ -7,6 +8,7 @@ mod logs;
 #[derive(Default)]
 pub(super) struct Tools {
     pub open: bool,
+    pub jump: Option<(std::path::PathBuf, usize)>,
     logs: bool,
     filter: Option<Level>,
 }
@@ -25,8 +27,10 @@ impl Tools {
             ui.spacing_mut().item_spacing.x = 0.;
             ui.spacing_mut().button_padding.x = 3.;
             let tabs = (width - 30.).clamp(0., 138.);
-            for (logs, label, w) in [(false, "工程信息", tabs * 0.6), (true, "日志", tabs * 0.4)]
-            {
+            for (logs, label, w) in [
+                (false, Text::ProjectInfo.get(), tabs * 0.6),
+                (true, Text::Logs.get(), tabs * 0.4),
+            ] {
                 let active = self.logs == logs;
                 let text = if active {
                     RichText::new(label).strong()
@@ -51,7 +55,7 @@ impl Tools {
                         [30., 30.],
                         egui::Button::new(RichText::new("×").size(18.)).frame(false),
                     )
-                    .on_hover_text("关闭工具")
+                    .on_hover_text(Text::CloseTools.get())
                     .clicked()
                 {
                     self.open = false;
@@ -83,20 +87,25 @@ fn summary(ui: &mut Ui, e: &Editor, nav: &mut Navigator) {
     let [headings, figures, tables, equations] = nav.structure(e);
     let source = e.inputs.as_ref();
     let values = [
-        ("汉字", counts.map(|n| n.1)),
-        ("其他词项", counts.map(|n| n.0)),
-        ("页数", e.edition.as_ref().map(|doc| doc.pages.len())),
-        ("章节标题", source.map(|_| headings)),
-        ("插图", source.map(|_| figures)),
-        ("表格", source.map(|_| tables)),
-        ("行间公式", source.map(|_| equations)),
+        (Text::HanCount.get(), counts.map(|n| n.1)),
+        (Text::OtherWords.get(), counts.map(|n| n.0)),
+        (Text::Pages.get(), (e.pages() > 0).then(|| e.pages())),
+        (Text::Headings.get(), source.map(|_| headings)),
+        (Text::Figures.get(), source.map(|_| figures)),
+        (Text::Table.get(), source.map(|_| tables)),
+        (Text::Equations.get(), source.map(|_| equations)),
         (
-            "TeX 文件",
-            source.map(|s| s.texts.keys().filter(|p| project::is_tex(p)).count()),
+            Text::SourceFiles.get(),
+            source.map(|s| {
+                s.texts
+                    .keys()
+                    .filter(|p| project::is_tex(p) || project::is_typst(p))
+                    .count()
+            }),
         ),
-        ("工程文件", source.map(|s| s.paths().count())),
+        (Text::ProjectFiles.get(), source.map(|s| s.paths().count())),
     ];
-    ui.label(RichText::new("文稿统计").size(17.).strong());
+    ui.label(RichText::new(Text::Statistics.get()).size(17.).strong());
     ui.add_space(6.);
     let width = ui.available_width();
     let columns = if width >= 388. {
@@ -135,14 +144,16 @@ fn summary(ui: &mut Ui, e: &Editor, nav: &mut Navigator) {
         ui.add_space(gap - ui.spacing().item_spacing.y);
     }
     if e.pending || e.error.is_some() || e.dirty() {
-        ui.weak(if counts.is_some() {
-            "字数与页数来自上次成功排版。"
+        ui.weak(if e.is_typst() {
+            Text::LastPageCount.get()
+        } else if counts.is_some() {
+            Text::LastCounts.get()
         } else {
-            "字数与页数待排版完成后更新。"
+            Text::WaitingCounts.get()
         });
     }
     ui.add_space(14.);
-    ui.label(RichText::new("工程").size(17.).strong());
+    ui.label(RichText::new(Text::Project.get()).size(17.).strong());
     ui.add_space(4.);
     let engine = if source.is_none() {
         "—"
@@ -154,12 +165,12 @@ fn summary(ui: &mut Ui, e: &Editor, nav: &mut Navigator) {
             .map_or("—", |s| engine_name(e, s))
     };
     for (name, value) in [
-        ("编译主文件", e.main.display().to_string()),
-        ("排版引擎", engine.to_owned()),
+        (Text::MainFile.get(), e.main.display().to_string()),
+        (Text::Typesetter.get(), engine.to_owned()),
         (
-            "工程位置",
+            Text::ProjectLocation.get(),
             if e.untitled.is_some() {
-                "尚未保存".to_owned()
+                Text::Unsaved.get().to_owned()
             } else {
                 project::display_path(&e.root)
             },

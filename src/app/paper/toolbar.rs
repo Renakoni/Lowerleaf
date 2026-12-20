@@ -1,16 +1,32 @@
-use crate::app::{preferences::Zoom, theme::GREEN, toolbar::Icon};
+use crate::app::{menus, preferences::Zoom, toolbar::Icon};
 use crate::editor::Editor;
+use crate::i18n::Text;
 use anyhow::Result;
 use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Ui, vec2};
 
-const SURFACE: Color32 = Color32::from_rgb(250, 251, 248);
-const INK: Color32 = Color32::from_rgb(43, 53, 48);
-const DIVIDER: Color32 = Color32::from_rgb(213, 220, 214);
+pub(super) const SURFACE: Color32 = Color32::from_rgb(250, 251, 248);
+pub(super) const INK: Color32 = Color32::from_rgb(43, 53, 48);
+pub(super) const DIVIDER: Color32 = Color32::from_rgb(213, 220, 214);
 
-fn page_control(ui: &mut Ui, page: &mut usize, pages: usize, can_nav: bool) {
+fn page_control(ui: &mut Ui, page: &mut usize, e: &Editor) {
+    let pages = e.pages();
+    if pages == 0 && (e.first_page.is_some() || e.opening_sizes().is_some()) {
+        let status = if e.first_page.is_some() {
+            Text::FirstPreview.get()
+        } else {
+            Text::UpdatingPreview.get()
+        };
+        ui.add_sized(
+            [100., 20.],
+            egui::Label::new(RichText::new(status).size(13.).color(INK)),
+        )
+        .on_hover_text(Text::FirstHint.get());
+        return;
+    }
+    let can_nav = pages > 1 && !e.composing && !e.conflict;
     let next = ui
         .add_enabled_ui(can_nav && *page < pages, |ui| {
-            Icon::Next.button(ui, "", "下一页", false)
+            Icon::Next.button(ui, "", Text::NextPage.get(), false)
         })
         .inner
         .clicked();
@@ -42,7 +58,7 @@ fn page_control(ui: &mut Ui, page: &mut usize, pages: usize, can_nav: bool) {
                     }
                 }),
         )
-        .on_hover_text("拖动或点击输入页码");
+        .on_hover_text(Text::PageNumber.get());
     ui.painter().hline(
         number.rect.x_range(),
         number.rect.bottom(),
@@ -50,7 +66,7 @@ fn page_control(ui: &mut Ui, page: &mut usize, pages: usize, can_nav: bool) {
     );
     if ui
         .add_enabled_ui(can_nav && *page > 1, |ui| {
-            Icon::Previous.button(ui, "", "上一页", false)
+            Icon::Previous.button(ui, "", Text::PreviousPage.get(), false)
         })
         .inner
         .clicked()
@@ -66,12 +82,14 @@ pub(in crate::app) fn proof_toolbar(
     e: &mut Editor,
     zoom: &mut Zoom,
     can_export: bool,
-) -> Result<bool> {
+    can_present: bool,
+) -> Result<Option<menus::Command>> {
     let mut page = e.reading_page + 1;
-    let pages = e.edition.as_ref().map_or(0, |doc| doc.pages.len());
-    let can_nav = pages > 1 && !e.composing && !e.conflict;
-    let mut refresh = false;
-    let mut export = false;
+    let pages = e.pages();
+    let mut back = false;
+    let mut sync = false;
+    let mut command = None;
+    let mut refresh = None;
     let viewport = ui.available_size();
     let bar = egui::Frame::new()
         .fill(SURFACE)
@@ -87,66 +105,87 @@ pub(in crate::app) fn proof_toolbar(
             ui.spacing_mut().button_padding = vec2(4., 1.);
             ui.spacing_mut().item_spacing.x = 2.;
             let width = ui.available_width();
-            let compact = width < 380.;
-            let two_rows = width < 290.;
-            let actions = |ui: &mut Ui, export: &mut bool, zoom: &mut Zoom| {
+            let compact = width < 500.;
+            let two_rows = width < 350.;
+            let three_rows = width < 222.;
+            let mut actions = |ui: &mut Ui, zoom: &mut Zoom| {
                 let name = if e.reviewing {
-                    "导出已接受稿 PDF"
+                    Text::ExportAccepted.get()
                 } else {
-                    "导出 PDF"
+                    Text::ExportPdfButton.get()
                 };
-                *export = ui
+                if ui
                     .add_enabled_ui(can_export, |ui| Icon::Download.button(ui, "", name, false))
                     .inner
-                    .clicked();
+                    .clicked()
+                {
+                    command = Some(menus::Command::Export);
+                }
                 ui.separator();
-                let available = viewport - vec2(0., if two_rows { 44. } else { 24. });
-                super::zoom::control(ui, zoom, e, available, compact);
+                let available = viewport
+                    - vec2(
+                        0.,
+                        if three_rows {
+                            64.
+                        } else if two_rows {
+                            44.
+                        } else {
+                            24.
+                        },
+                    );
+                if super::zoom::control(ui, zoom, e, available, can_present) {
+                    command = Some(menus::Command::Present);
+                }
             };
             ui.allocate_ui_with_layout(
                 vec2(width, 20.),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    let (icon, state, accent) = if e.error.is_some() || e.conflict {
-                        (Icon::Retry, "重新排版", Color32::from_rgb(148, 74, 35))
-                    } else if e.pending || e.dirty() || pages == 0 {
-                        (Icon::Working, "排版中", INK)
-                    } else {
-                        (Icon::Check, "已排版", GREEN)
-                    };
-                    refresh = ui
-                        .scope(|ui| {
-                            let widgets = &mut ui.visuals_mut().widgets;
-                            widgets.inactive.weak_bg_fill = SURFACE;
-                            widgets.inactive.bg_stroke = Stroke::new(1.0_f32, DIVIDER);
-                            widgets.inactive.fg_stroke.color = accent;
-                            widgets.inactive.corner_radius = 15.into();
-                            widgets.hovered.corner_radius = 15.into();
-                            widgets.active.corner_radius = 15.into();
-                            icon.button(
-                                ui,
-                                if compact { "" } else { state },
-                                &format!("{state} · 重新排版 (Ctrl+Enter)"),
-                                false,
-                            )
+                    refresh = super::compile_menu::status(ui, e);
+                    back = ui
+                        .add_enabled_ui(!e.paper_back.is_empty() && !e.composing, |ui| {
+                            Icon::Back.button(ui, "", &menus::BACK.tooltip(ui.ctx()), false)
                         })
+                        .inner
+                        .clicked();
+                    sync = ui
+                        .add_enabled_ui(
+                            pages > 0 && !e.composing && (!e.is_typst() || e.can_navigate_typst()),
+                            |ui| {
+                                Icon::Locate.button(
+                                    ui,
+                                    "",
+                                    &menus::REVERSE.tooltip(ui.ctx()),
+                                    false,
+                                )
+                            },
+                        )
                         .inner
                         .clicked();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if !two_rows {
-                            actions(ui, &mut export, zoom);
+                            actions(ui, zoom);
                             ui.add_space(if compact { 2. } else { 12. });
                         }
-                        page_control(ui, &mut page, pages, can_nav);
+                        if !three_rows {
+                            page_control(ui, &mut page, e);
+                        }
                     });
                 },
             );
+            if three_rows {
+                ui.allocate_ui_with_layout(
+                    vec2(width, 20.),
+                    Layout::right_to_left(Align::Center),
+                    |ui| page_control(ui, &mut page, e),
+                );
+            }
             if two_rows {
                 ui.allocate_ui_with_layout(
                     vec2(width, 20.),
                     Layout::right_to_left(Align::Center),
                     |ui| {
-                        actions(ui, &mut export, zoom);
+                        actions(ui, zoom);
                     },
                 );
             }
@@ -156,11 +195,13 @@ pub(in crate::app) fn proof_toolbar(
         bar.response.rect.bottom(),
         Stroke::new(1.0_f32, DIVIDER),
     );
-    if refresh {
-        e.refresh()?;
+    if back {
+        e.back_to_reading()?;
+        return Ok(None);
     }
+    e.sync_source |= sync;
     if pages > 0 && page != e.reading_page + 1 {
         e.reveal_page(page - 1, None)?;
     }
-    Ok(export)
+    Ok(refresh.or(command))
 }

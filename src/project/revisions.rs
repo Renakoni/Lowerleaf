@@ -464,7 +464,13 @@ impl Revisions {
             .collect()
     }
     pub fn inputs(root: &Path, main: &Path, reviewing: bool) -> Result<Inputs> {
-        let mut inputs = Inputs::read(root, main)?;
+        Self::project_inputs(root, Inputs::read(root, main)?, reviewing)
+    }
+    pub(crate) fn project_inputs(
+        root: &Path,
+        mut inputs: Inputs,
+        reviewing: bool,
+    ) -> Result<Inputs> {
         if reviewing {
             let set = Self::load(root)?;
             for (file, text) in &mut inputs.texts {

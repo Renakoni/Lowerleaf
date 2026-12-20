@@ -9,16 +9,43 @@ use std::{sync::atomic::Ordering, time::Duration};
 enum Style {
     Apa,
     Acm,
-    Aas,
+    Article,
     Tufte,
 }
 
 pub(crate) struct Change {
-    style: Style,
     needle: String,
     line: usize,
+    float_end: usize,
     old: String,
     new: String,
+}
+
+#[test]
+fn class_options_do_not_decide_the_printed_caption() {
+    for (class, driver) in [
+        ("[sigconf,nonacm]{acmart}", "-pdf"),
+        ("[anonymous]{aastex701}", "-pdf"),
+        ("[a4paper]{tufte-handout}", "-pdf"),
+        ("[man,donotrepeattitle]{apa7}", "-lualatex"),
+        ("{localpaper}", "-pdf"),
+    ] {
+        let source = format!(
+            "\\documentclass{class}\n\\begin{{document}}\n\\begin{{figure}}\n\
+             \\caption{{Measurements at the eastern station.}}\n\\end{{figure}}"
+        );
+        assert!(change(&source, &source.replace("eastern", "western"), driver).is_some());
+    }
+}
+
+#[test]
+fn ordinary_captions_share_one_printer_even_with_a_local_class() {
+    for class in ["localpaper", "article", "aastex701"] {
+        let source = format!(r"\documentclass[a4paper]{{{class}}}");
+        let style = Style::hint(&source, "-pdf").expect("prepare a standard printer");
+        assert_eq!(style.prefix("1:"), r"\normalsize\noindent Figure 1: ");
+        assert_eq!(style.prefix("1."), r"\small\noindent{\bfseries Figure 1.} ");
+    }
 }
 
 fn plain(s: &str) -> bool {
@@ -51,33 +78,27 @@ fn url(s: &str) -> bool {
 }
 
 impl Style {
-    fn read(source: &str, driver: &str) -> Option<Self> {
+    // A class can suggest which printer to start during the full build.
+    // Only the caption on the actual page selects the layout.
+    fn hint(source: &str, driver: &str) -> Option<Self> {
         let class = source
             .lines()
             .map(|l| l.split('%').next().unwrap().trim())
-            .find(|s| s.starts_with(r"\documentclass"))?;
+            .find(|s| s.starts_with(r"\documentclass"))?
+            .rsplit_once('{')?
+            .1
+            .strip_suffix('}')?;
         match (driver, class) {
-            ("-lualatex", r"\documentclass[man]{apa7}") => Some(Self::Apa),
-            ("-pdf", r"\documentclass[sigconf]{acmart}") => Some(Self::Acm),
-            ("-pdf", r"\documentclass{tufte-handout}") => Some(Self::Tufte),
-            ("-pdf", cmd) if cmd.ends_with("{aastex701}") => {
-                let opts = cmd
-                    .strip_prefix(r"\documentclass")?
-                    .strip_suffix("{aastex701}")?;
-                (opts.is_empty()
-                    || opts
-                        .strip_prefix('[')?
-                        .strip_suffix(']')?
-                        .split(',')
-                        .all(|o| matches!(o.trim(), "linenumbers" | "trackchanges" | "twocolumn")))
-                .then_some(Self::Aas)
-            }
+            ("-lualatex", "apa7") => Some(Self::Apa),
+            ("-pdf", "acmart") => Some(Self::Acm),
+            ("-pdf", "tufte-handout") => Some(Self::Tufte),
+            ("-pdf", _) => Some(Self::Article),
             _ => None,
         }
     }
 
     // Links keep their printed characters only. Labels have no ink.
-    fn text(self, body: &str) -> Option<(String, String)> {
+    fn text(body: &str) -> Option<(String, String)> {
         if body.trim().is_empty() || body.lines().any(|s| s.trim().is_empty()) {
             return None;
         }
@@ -118,7 +139,7 @@ impl Style {
                 code.push_str(letter);
                 code.push('$');
                 rest = t;
-            } else if let Some(s) = rest.strip_prefix(r"\href").filter(|_| self == Self::Aas) {
+            } else if let Some(s) = rest.strip_prefix(r"\href") {
                 let (link, t) = tex_group(s, false)?;
                 let (arg, t) = tex_group(t, false)?;
                 if !url(link) || !plain(arg) {
@@ -127,7 +148,7 @@ impl Style {
                 view.push_str(arg);
                 code.push_str(&format!(r"\textcolor[cmyk]{{1,1,0,0}}{{{arg}}}"));
                 rest = t;
-            } else if let Some(s) = rest.strip_prefix(r"\url").filter(|_| self == Self::Acm) {
+            } else if let Some(s) = rest.strip_prefix(r"\url") {
                 let (arg, t) = tex_group(s, false)?;
                 if !url(arg) {
                     return None;
@@ -154,25 +175,21 @@ impl Style {
 }
 
 pub(crate) fn change(before: &str, after: &str, driver: &str) -> Option<Change> {
-    if before.len().max(after.len()) > 1024 * 1024 {
+    if !matches!(driver, "-pdf" | "-lualatex") {
         return None;
     }
     let (a, b) = mapping::changed_bytes(before, after);
     let start = before[..a.start].rfind(r"\caption{")?;
-    if a.end - start > 4096
-        || b.end - start > 4096
-        || !before[..start].rsplit('\n').next()?.trim().is_empty()
-        || !before[..start].contains(r"\begin{document}")
+    if !before[..start].rsplit('\n').next()?.trim().is_empty()
+        || (before.contains(r"\documentclass") && !before[..start].contains(r"\begin{document}"))
     {
         return None;
     }
-    let style = Style::read(before, driver)?;
     let at = start + r"\caption".len();
     let (old, tail) = tex_group(before.get(at..)?, false)?;
     let (new, end) = tex_group(after.get(at..)?, false)?;
     if tail != end
         || old.is_empty()
-        || old.len().max(new.len()) > 4096
         || before.matches(old).count() != 1
         || !fragment(&before[a])
         || !fragment(&after[b])
@@ -181,11 +198,12 @@ pub(crate) fn change(before: &str, after: &str, driver: &str) -> Option<Change> 
     }
     let prefix = &before[..start];
     let open = prefix.rfind(r"\begin{figure")?;
+    let rest = &tail[..tail.find(r"\end{figure")?];
     if !prefix[..open].rsplit('\n').next()?.trim().is_empty()
         || !(prefix[open..].starts_with(r"\begin{figure}")
             || prefix[open..].starts_with(r"\begin{figure*}"))
         || prefix[open..].contains(r"\end{figure")
-        || tail[..tail.find(r"\end{figure")?].contains(r"\begin{figure")
+        || rest.contains(r"\begin{figure")
     {
         return None;
     }
@@ -220,18 +238,15 @@ pub(crate) fn change(before: &str, after: &str, driver: &str) -> Option<Change> 
     {
         return None;
     }
-    // Tufte emits its margin caption at the end of the float.
-    let mut index = before.len() - tail.len();
-    if style == Style::Tufte {
-        index += tail.find(r"\end{figure")?;
-    }
+    let index = before.len() - tail.len();
     let line = 1 + before[..index].bytes().filter(|&b| b == b'\n').count();
-    let (old, needle) = style.text(old)?;
-    let (new, _) = style.text(new)?;
-    (old != new && needle.len() >= 4).then_some(Change {
-        style,
+    let float_end = line + rest.bytes().filter(|&b| b == b'\n').count();
+    let (old, needle) = Style::text(old)?;
+    let (new, _) = Style::text(new)?;
+    (old != new && !needle.is_empty()).then_some(Change {
         needle,
         line,
+        float_end,
         old,
         new,
     })
@@ -245,15 +260,23 @@ fn origin(
     page: usize,
     rows: &[[f32; 4]],
     deferred: bool,
-    source_line: usize,
-) -> Option<[i32; 3]> {
+    lines: [usize; 2],
+) -> Option<([i32; 3], usize)> {
+    use std::io::{BufRead, BufReader};
     let path = doc.dir.path().join("proof.synctex");
-    if path.metadata().ok()?.len() > 8 * 1024 * 1024 {
-        return None;
-    }
-    let sync = fs::read_to_string(path).ok()?;
+    let mut sync = BufReader::new(fs::File::open(path).ok()?);
     let mut tags = std::collections::BTreeSet::new();
-    for line in sync.lines() {
+    let start = format!("{{{}", page + 1);
+    let mut buffer = String::new();
+    loop {
+        buffer.clear();
+        if sync.read_line(&mut buffer).ok()? == 0 {
+            return None;
+        }
+        let line = buffer.trim_end();
+        if line == start {
+            break;
+        }
         if let Some(t) = line.strip_prefix("Input:") {
             let (key, path) = t.split_once(':')?;
             let key = key.parse::<usize>().ok()?;
@@ -275,22 +298,20 @@ fn origin(
         }
     }
     const BP: f32 = 65781.76;
-    let start = format!("{{{}", page + 1);
     let mut found = vec![None; rows.len()];
-    for record in sync
-        .lines()
-        .skip_while(|s| *s != start)
-        .take_while(|s| !s.starts_with('}'))
-    {
+    for record in sync.lines() {
+        let record = record.ok()?;
+        if record.starts_with('}') {
+            break;
+        }
         if !record.starts_with('(') {
             continue;
         }
         let mut fields = record[1..].split(':');
         let (id, line) = fields.next()?.split_once(',')?;
         let tag = id.parse::<usize>().ok()?;
-        if !tags.contains(&tag)
-            || (!deferred && line.split(',').next()?.parse::<usize>().ok()? != source_line)
-        {
+        let line = line.split(',').next()?.parse::<usize>().ok()?;
+        if !tags.contains(&tag) || (!deferred && !lines.contains(&line)) {
             continue;
         }
         let (x, y) = fields.next()?.split_once(',')?;
@@ -319,11 +340,37 @@ fn origin(
     found
         .iter()
         .all(|s| s.is_some_and(|(t, l, a, b, _)| (t, l, a, b) == (tag, line, x, w)))
-        .then_some([x, y, w])
+        .then_some(([x, y, w], line))
+}
+
+#[test]
+fn long_caption_can_change_at_the_end() {
+    let old = format!(
+        "\\begin{{figure}}\n\\caption{{{}end.}}\n\\end{{figure}}",
+        "sentence ".repeat(700)
+    );
+    assert!(change(&old, &old.replace("end.", "finish."), "-pdf").is_some());
+    assert!(change(&old, &old.replace("end.", r"\input{bad}"), "-pdf").is_none());
+}
+
+fn numbered(number: &str, deferred: bool) -> bool {
+    let digits = if deferred {
+        number
+    } else if let Some(id) = number.strip_suffix(['.', ':']) {
+        id
+    } else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl Change {
-    fn locate(&self, doc: &Edition, file: &Path, page: usize) -> Option<(String, [i32; 3], usize)> {
+    fn locate(
+        &self,
+        doc: &Edition,
+        file: &Path,
+        page: usize,
+    ) -> Option<(Style, String, [i32; 3], usize)> {
         let words = &doc.pages.get(page)?.words;
         let (matched, _) = mapping::paragraph_words(words, &self.needle)?;
         let i = *matched.first()?;
@@ -332,13 +379,8 @@ impl Change {
         if label.text != "Figure" || (label.row, label.block) != (number.row, number.block) {
             return None;
         }
-        let deferred = self.style == Style::Apa;
-        let id = match self.style {
-            Style::Apa => number.text.as_str(),
-            Style::Aas => number.text.strip_suffix('.')?,
-            _ => number.text.strip_suffix(':')?,
-        };
-        if id.is_empty() || id.len() > 6 || !id.bytes().all(|b| b.is_ascii_digit()) {
+        let deferred = doc.driver == "-lualatex";
+        if !numbered(&number.text, deferred) {
             return None;
         }
         let range = if deferred {
@@ -373,14 +415,28 @@ impl Change {
             }
             rows.push(bounds);
         }
-        if rows.len() > 24 || (rows.len() == 1) != deferred {
+        if (rows.len() == 1) != deferred {
             return None;
         }
-        Some((
-            id.into(),
-            origin(doc, file, page, &rows, deferred, self.line)?,
-            rows.len(),
-        ))
+        let (position, line) = origin(
+            doc,
+            file,
+            page,
+            &rows,
+            deferred,
+            [self.line, self.float_end],
+        )?;
+        let style = if deferred {
+            Style::Apa
+        } else if line != self.line {
+            // A margin caption is emitted when the float closes.
+            number.text.ends_with(':').then_some(Style::Tufte)?
+        } else if number.text.ends_with('.') || doc.roman_fonts.1 {
+            Style::Article
+        } else {
+            Style::Acm
+        };
+        Some((style, number.text.clone(), position, rows.len()))
     }
 }
 
@@ -392,18 +448,23 @@ impl Style {
                 r"\documentclass[12pt]{article}\usepackage{lmodern}\usepackage[T1]{fontenc}\AtBeginDocument{\pagewidth=8.5in\pageheight=11in}"
             }
             Self::Acm => r"\documentclass[sigconf]{acmart}",
-            Self::Aas => r"\documentclass{article}\usepackage{xcolor}",
+            Self::Article => r"\documentclass{article}\usepackage{xcolor}",
             Self::Tufte => r"\documentclass{tufte-handout}",
         }
     }
 
-    fn prefix(self, id: &str) -> String {
+    fn prefix(self, number: &str) -> String {
         match self {
             Self::Apa => r"\raggedright\itshape\noindent ".into(),
-            Self::Acm => format!(r"\normalsize\frenchspacing\bfseries\noindent Figure {id}: "),
-            Self::Aas => format!(r"\small\noindent{{\bfseries Figure {id}.}} "),
+            Self::Acm => format!(r"\normalsize\frenchspacing\bfseries\noindent Figure {number} "),
+            Self::Article if number.ends_with('.') => {
+                format!(r"\small\noindent{{\bfseries Figure {number}}} ")
+            }
+            Self::Article => format!(r"\normalsize\noindent Figure {number} "),
             Self::Tufte => {
-                format!(r"\@tufte@caption@font\@tufte@caption@justification\noindent Figure {id}: ")
+                format!(
+                    r"\@tufte@caption@font\@tufte@caption@justification\noindent Figure {number} "
+                )
             }
         }
     }
@@ -422,39 +483,64 @@ impl Change {
         stop: &Arc<AtomicBool>,
         warm: Warm,
     ) -> Result<ColorImage> {
-        ensure!(!doc.reads_file_details && doc.pages.len() <= 256 && !stop.load(Ordering::Relaxed));
-        let (id, [x, y, w], rows) = self.locate(doc, file, n).context("caption position")?;
-        let prefix = self.style.prefix(&id);
-        let mut source = String::new();
+        ensure!(!doc.reads_file_details && !stop.load(Ordering::Relaxed));
+        let (style, id, [x, y, w], rows) = self.locate(doc, file, n).context("caption position")?;
         for body in [&self.old, &self.new] {
-            source.push_str(&format!("\\LLone{{{x}}}{{{y}}}{{{w}}}{{{prefix}{body}}}\n"));
+            ensure!(style == Style::Article || !body.contains(r"\textcolor"));
+            ensure!(style == Style::Acm || !body.contains(r"\url"));
         }
-        let pair = warm.pair(self.style, source, rows, stop)?;
-        // These four formats have a US Letter page. Crop on integer pixel
-        // boundaries only, keeping a margin for accent and glyph overshoot.
-        ensure!(doc.pages[n].size == [612., 792.] && base.height() == Edition::RASTER_EDGE);
-        let to_pixel =
-            |sp: i64| (sp as f64 * base.height() as f64 / (65781.76 * 792.)).round() as usize;
-        let top = to_pixel(i64::from(y) - i64::from(pair.height)).saturating_sub(32);
-        let bottom = (to_pixel(i64::from(y) + i64::from(pair.depth)) + 32).min(base.height());
-        ensure!(top < bottom);
-        ensure!(!stop.load(Ordering::Relaxed));
-        let dir = tempdir()?;
-        let pdf = dir.path().join("render.pdf");
-        fs::write(&pdf, pair.pdf)?;
-        // Both pages use the same paper size and the same binary PPM header.
-        let mut cmd = command("pdftoppm");
-        cmd.args(["-f", "1", "-l", "2", "-scale-to"])
-            .arg(Edition::RASTER_EDGE.to_string())
-            .arg("-y")
-            .arg(top.to_string())
-            .arg("-H")
-            .arg((bottom - top).to_string())
-            .arg(pdf);
-        let data = capture(cmd, std::process::Stdio::null(), stop, 10, 20 * 1024 * 1024)?;
-        let (a, b) = data.split_at(data.len() / 2);
-        combine(base, top, &ppm(a)?, &ppm(b)?)
+        let size = doc.pages[n].size;
+        let fit = |prefix: &str| {
+            ensure!(!stop.load(Ordering::Relaxed));
+            let mut source = String::new();
+            for body in [&self.old, &self.new] {
+                source.push_str(&format!("\\LLone{{{x}}}{{{y}}}{{{w}}}{{{prefix}{body}}}\n"));
+            }
+            let pair = warm.pair(style, source, rows, size, stop)?;
+            paint(base, size, y, pair, stop)
+        };
+        let prefix = style.prefix(&id);
+        let result = fit(&prefix);
+        // The separator may use the label font or the following text font.
+        // The printed caption must match with the same choice for both texts.
+        if result.is_err()
+            && let Some(label) = prefix.strip_suffix("} ")
+        {
+            return fit(&format!("{label} }}"));
+        }
+        result
     }
+}
+
+fn paint(
+    base: &ColorImage,
+    size: [f32; 2],
+    y: i32,
+    pair: worker::Pair,
+    stop: &AtomicBool,
+) -> Result<ColorImage> {
+    // Crop on integer pixel boundaries, keeping a margin for overshoot.
+    let scale = Edition::RASTER_EDGE as f64 / f64::from(size[0].max(size[1]));
+    let to_pixel = |sp: i64| (sp as f64 * scale / 65781.76).round() as usize;
+    let top = to_pixel(i64::from(y) - i64::from(pair.height)).saturating_sub(32);
+    let bottom = (to_pixel(i64::from(y) + i64::from(pair.depth)) + 32).min(base.height());
+    ensure!(top < bottom);
+    ensure!(!stop.load(Ordering::Relaxed));
+    let dir = tempdir()?;
+    let pdf = dir.path().join("render.pdf");
+    fs::write(&pdf, pair.pdf)?;
+    // Both pages use the same paper size and the same binary PPM header.
+    let mut cmd = command("pdftoppm");
+    cmd.args(["-f", "1", "-l", "2", "-scale-to"])
+        .arg(Edition::RASTER_EDGE.to_string())
+        .arg("-y")
+        .arg(top.to_string())
+        .arg("-H")
+        .arg((bottom - top).to_string())
+        .arg(pdf);
+    let data = capture(cmd, std::process::Stdio::null(), stop, 10)?;
+    let (a, b) = data.split_at(data.len() / 2);
+    combine(base, top, &ppm(a)?, &ppm(b)?)
 }
 
 // Require exact reproduction inside a one-pixel border around all old and new ink.

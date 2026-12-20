@@ -8,6 +8,7 @@ pub(crate) fn sources(files: &str) -> Vec<PathBuf> {
         return Vec::new();
     };
     let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for line in files.lines().filter(|s| s.ends_with(".pfb")) {
         let Some(s) = line.strip_prefix("INPUT ") else {
             continue;
@@ -25,9 +26,8 @@ pub(crate) fn sources(files: &str) -> Vec<PathBuf> {
         {
             continue;
         }
-        let file = root.join(rel);
-        if result.len() < 64 && !result.contains(&file) {
-            result.push(file);
+        if seen.insert(rel) {
+            result.push(root.join(rel));
         }
     }
     result
@@ -96,10 +96,7 @@ pub(super) fn supply(
     let prior = pdf.get_object(id)?.as_stream()?.get_plain_content()?;
     let mut matched = None;
     for file in files {
-        if !file
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
-        {
+        if !file.is_file() {
             continue;
         }
         if let Ok(data) = fs::read(file)

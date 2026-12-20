@@ -52,10 +52,10 @@ impl Compiler {
             .into_iter()
             .filter(|s| !self.generated.iter().any(|(p, _, _)| p == s))
             .collect();
-        // Reserve capacity for the editor. Each conversion still has an
-        // independent working directory, child process and time limit.
-        let width = std::thread::available_parallelism()
-            .map_or(1, |n| n.get().saturating_sub(1).clamp(1, 3));
+        // Each conversion starts an independent Ghostscript process.
+        // Grow batches sublinearly even on machines with many cores.
+        let width = (sources.len().saturating_sub(1).isqrt() + 1)
+            .min(crate::platform::background_parallelism());
         let mut converted = Vec::new();
         for chunk in sources.chunks(width) {
             ensure!(
@@ -146,18 +146,27 @@ impl Compiler {
             Some(size) == inputs.asset_size(source) && inputs.asset_current(source, root)?,
             "插图已更新"
         );
+        Self::render_eps(&tmp, stop, current)?;
+        Ok((source.to_owned(), dest, tmp))
+    }
+
+    pub(crate) fn render_eps(
+        tmp: &TempDir,
+        stop: &AtomicBool,
+        current: &impl Fn() -> bool,
+    ) -> Result<()> {
         let mut cmd = command("epstopdf");
         cmd.current_dir(tmp.path()).env_remove("GS_OPTIONS").args([
             "--restricted",
             "--outfile=figure.pdf",
             "figure.eps",
         ]);
-        check_progress(cmd, stop, 45, current)
+        check_progress(cmd, stop, 45, None, current)
             .context("EPS 转换失败，请检查 epstopdf 与 Ghostscript")?;
         ensure!(
             fs::metadata(tmp.path().join("figure.pdf"))?.len() > 0,
             "没有生成 PDF 插图"
         );
-        Ok((source.to_owned(), dest, tmp))
+        Ok(())
     }
 }

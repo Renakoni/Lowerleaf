@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 pub(super) struct Xdv {
     classic: HashMap<(u32, u8), Option<i64>>,
-    fonts: Fonts,
+    pub(super) fonts: Fonts,
     loaded: HashMap<u32, (String, f32)>,
 }
 

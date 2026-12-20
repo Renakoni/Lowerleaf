@@ -30,11 +30,44 @@ pub struct ReviewMark {
     pub new: Vec<Passage>,
 }
 
+// A revision can cover an entire float even if just one argument changed.
+// Keep that revision intact and narrow the crops only if both PDFs agree.
+fn edited_group(before: &str, after: &str) -> Option<[Range<usize>; 2]> {
+    let (a, b) = mapping::changed_bytes(before, after);
+    let open = before[..a.start].rfind('{')?;
+    let (old, tail) = crate::tex::tex_group(&before[open..], false)?;
+    let (new, rest) = crate::tex::tex_group(&after[open..], false)?;
+    let start = open + 1;
+    (tail == rest && a.end <= start + old.len() && b.end <= start + new.len())
+        .then_some([start..start + old.len(), start..start + new.len()])
+}
+
+#[test]
+fn a_crop_must_include_every_edit() {
+    let old = "\\place{img}{实验\n  Before.}\\label{x}";
+    let new = "\\place{img}{实验\n  After.}\\label{x}";
+    let [a, b] = edited_group(old, new).unwrap();
+    assert_eq!(&old[a], "实验\n  Before.");
+    assert_eq!(&new[b], "实验\n  After.");
+    assert!(edited_group(old, &new.replace("img", "other")).is_none());
+    assert!(edited_group(old, &new.replace("{x}", "{y}")).is_none());
+}
+
 impl Edition {
     /// Capture native typeset regions, including math, under the SyncTeX identity
     /// for this file. A uniquely matched literal paragraph also includes soft wraps.
-    fn passages(&self, file: &Path, span: Range<usize>, changed: &[Range<usize>]) -> Vec<Passage> {
+    fn passages(
+        &self,
+        file: &Path,
+        span: Range<usize>,
+        changed: &[Range<usize>],
+        focus: Option<Range<usize>>,
+    ) -> Vec<Passage> {
         let source = &self.inputs.texts[file];
+        let base = span.start;
+        let span = focus
+            .as_ref()
+            .map_or(span, |r| base + r.start..base + r.end);
         let text = source[span.clone()].trim_end();
         if let Some(body) = source.find(r"\begin{document}")
             && span.end <= body
@@ -82,7 +115,10 @@ impl Edition {
                 .then(|| mapping::paragraph_words(&page.words, &needle))
                 .flatten()
                 .filter(|(_, r)| boxes.iter().any(|b| touches(*b, *r)));
-            let mut rect = matched.map(|(_, b)| b).unwrap_or_else(|| {
+            if focus.is_some() && matched.is_none() {
+                continue;
+            }
+            let mut rect = matched.as_ref().map(|(_, b)| *b).unwrap_or_else(|| {
                 boxes
                     .into_iter()
                     .reduce(|a, b| {
@@ -105,20 +141,33 @@ impl Edition {
                 continue;
             }
             let mut emphasis = Vec::new();
-            for (i, w) in page
-                .words
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| touches(w.bounds, rect))
+            let edited = |r: Range<usize>| {
+                changed
+                    .iter()
+                    .any(|c| base + c.start < r.end && base + c.end > r.start)
+            };
+            if let Some((ids, _)) = matched
+                && let Some(line) = mapping::SourceLine::new(source, span.clone())
             {
-                if (first..=last).any(|n| {
-                    mapping::locate(source, n, page, i).is_some_and(|r| {
-                        changed
-                            .iter()
-                            .any(|c| span.start + c.start < r.end && span.start + c.end > r.start)
-                    })
-                }) {
-                    emphasis.push(w.bounds);
+                let first = ids[0];
+                let words = &page.words[first..=*ids.last().unwrap()];
+                line.visit(words, |i, r| {
+                    if edited(r) {
+                        emphasis.push(words[i].bounds);
+                    }
+                });
+            } else {
+                for (i, w) in page
+                    .words
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| touches(w.bounds, rect))
+                {
+                    if (first..=last)
+                        .any(|n| mapping::locate(source, n, page, i).is_some_and(edited))
+                    {
+                        emphasis.push(w.bounds);
+                    }
                 }
             }
             result.push(Passage {
@@ -158,11 +207,19 @@ impl Edition {
                 delta += change.new.len() as isize - change.old.len() as isize;
                 let old_range = old_start..old_start + change.old.len();
                 let [removed, added] = revisions::word_changes(&change.old, &change.new);
-                let old = original
-                    .as_ref()
-                    .filter(|_| !old_range.is_empty())
-                    .map_or_else(Vec::new, |doc| doc.passages(file, old_range, &removed));
-                let new = self.passages(file, span.clone(), &added);
+                let prior = original.as_ref().filter(|_| !old_range.is_empty());
+                let focused = prior.and_then(|doc| {
+                    let [a, b] = edited_group(&change.old, &change.new)?;
+                    let old = doc.passages(file, old_range.clone(), &removed, Some(a));
+                    let new = self.passages(file, span.clone(), &added, Some(b));
+                    (old.len() == 1 && new.len() == 1).then_some((old, new))
+                });
+                let (old, new) = focused.unwrap_or_else(|| {
+                    let old = prior.map_or_else(Vec::new, |doc| {
+                        doc.passages(file, old_range, &removed, None)
+                    });
+                    (old, self.passages(file, span.clone(), &added, None))
+                });
                 self.review_marks.push(ReviewMark {
                     change: change.clone(),
                     line: proposed[..span.start].matches('\n').count() + 1,
