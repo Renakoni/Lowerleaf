@@ -560,6 +560,12 @@ impl Inputs {
 
     pub(crate) fn copy_asset(source: &Path, target: &Path) -> Result<()> {
         fs::copy(source, target)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The private copy must remain writable even for a read-only input.
+            fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
+        }
         #[cfg(windows)]
         {
             // A read-only attachment must still be replaceable in our private mirror.
@@ -633,6 +639,27 @@ impl Inputs {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn read_only_figures_can_be_updated_in_the_mirror() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    let mirror = tempfile::tempdir()?;
+    let main = Path::new("main.tex");
+    fs::write(root.path().join(main), "Text")?;
+    let figure = root.path().join("图.png");
+    fs::write(&figure, "old")?;
+    fs::set_permissions(&figure, fs::Permissions::from_mode(0o444))?;
+    let old = Inputs::read(root.path(), main)?;
+    old.mirror(root.path(), mirror.path(), None)?;
+    assert!(figure.metadata()?.permissions().readonly());
+    fs::remove_file(&figure)?;
+    fs::write(&figure, "updated")?;
+    Inputs::read(root.path(), main)?.mirror(root.path(), mirror.path(), Some(&old))?;
+    assert_eq!(fs::read(mirror.path().join("图.png"))?, b"updated");
+    Ok(())
+}
+
+#[test]
 fn mirror_follows_a_folder_replaced_by_a_source_file() -> Result<()> {
     let project = tempfile::tempdir()?;
     let mirror = tempfile::tempdir()?;
@@ -691,10 +718,17 @@ fn long_graphics_options_and_incomplete_commands() -> Result<()> {
 }
 
 pub fn save(path: &Path, previous: &str, next: &str) -> Result<()> {
+    let permissions = fs::metadata(path)?.permissions();
+    // A writable directory permits renaming over a read-only source on Linux.
+    #[cfg(target_os = "linux")]
+    ensure!(
+        !permissions.readonly() && rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_ok(),
+        crate::i18n::Text::ReadOnlySource.get()
+    );
     let mut temp = NamedTempFile::new_in(path.parent().context("缺少工程目录")?)?;
     temp.write_all(next.as_bytes())?;
     temp.as_file().sync_all()?;
-    fs::set_permissions(temp.path(), fs::metadata(path)?.permissions())?;
+    fs::set_permissions(temp.path(), permissions)?;
     ensure!(
         fs::read(path)? == previous.as_bytes(),
         "磁盘内容已改变，已保留你的草稿"
@@ -708,4 +742,21 @@ pub fn save(path: &Path, previous: &str, next: &str) -> Result<()> {
         temp.persist(path)?;
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn saving_in_a_writable_directory_respects_source_permissions() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("章节.tex");
+    fs::write(&path, "before")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+    assert!(save(&path, "before", "after").is_err());
+    assert_eq!(fs::read_to_string(&path)?, "before");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+    save(&path, "before", "after")?;
+    assert_eq!(fs::read_to_string(&path)?, "after");
+    assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o640);
+    Ok(())
 }

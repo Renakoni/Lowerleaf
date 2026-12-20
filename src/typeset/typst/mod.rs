@@ -20,7 +20,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) struct Proof {
@@ -61,9 +61,15 @@ struct Draft {
     page: Option<View>,
 }
 
+#[derive(Clone, Default)]
+struct Submission {
+    draft: Option<Draft>,
+    finish_after: Option<Instant>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Client {
-    draft: Arc<Mutex<Option<Draft>>>,
+    submission: Arc<Mutex<Submission>>,
     requests: mpsc::Sender<(u64, Request)>,
     wake: mpsc::SyncSender<()>,
     download: Arc<AtomicBool>,
@@ -71,19 +77,27 @@ pub(crate) struct Client {
 }
 impl Client {
     pub fn draft(&self, file: &Path, text: String, page: Option<View>) {
-        *self.draft.lock().unwrap() = Some(Draft {
-            file: file.into(),
-            text,
-            page,
-        });
+        *self.submission.lock().unwrap() = Submission {
+            draft: Some(Draft {
+                file: file.into(),
+                text,
+                page,
+            }),
+            finish_after: None,
+        };
     }
-    pub fn committed(&self, file: &Path, text: &str) -> bool {
-        let mut draft = self.draft.lock().unwrap();
-        if draft
+    pub fn committed(&self, file: &Path, text: &str, automatic: bool) -> bool {
+        let mut submission = self.submission.lock().unwrap();
+        if submission
+            .draft
             .as_ref()
             .is_some_and(|d| d.file == file && d.text == text)
         {
-            *draft = None;
+            submission.draft = None;
+            // Finish owns the same pipe as live edits. After autosave let
+            // resumed typing supersede the PDF job without delaying the write.
+            submission.finish_after = (cfg!(target_os = "linux") && automatic)
+                .then(|| Instant::now() + Duration::from_millis(100));
             let _ = self.wake.try_send(());
             true
         } else {
@@ -91,7 +105,7 @@ impl Client {
         }
     }
     pub fn clear(&self) {
-        *self.draft.lock().unwrap() = None
+        *self.submission.lock().unwrap() = Submission::default()
     }
     pub fn allow_downloads(&self) {
         self.download.store(true, Ordering::Release);
@@ -258,7 +272,7 @@ impl Scheduler {
     pub fn start(self, wake: mpsc::SyncSender<()>) -> Client {
         let (requests, commands) = mpsc::channel();
         let client = Client {
-            draft: Default::default(),
+            submission: Default::default(),
             requests,
             wake,
             download: Default::default(),
@@ -282,11 +296,21 @@ impl Scheduler {
         while !self.stop.load(Ordering::Acquire) {
             let rev = self.revision.load(Ordering::Acquire);
             let force = last_revision != Some(rev);
+            let Submission {
+                draft,
+                finish_after,
+            } = client.submission.lock().unwrap().clone();
+            let finish = pending && draft.is_none() && !force;
+            if finish
+                && let Some(left) =
+                    finish_after.and_then(|t| t.checked_duration_since(Instant::now()))
+                && self.rx.recv_timeout(left).is_ok()
+            {
+                continue;
+            }
             let result = (|| -> Result<()> {
                 let scan = self.schedule.disk_changed.swap(false, Ordering::AcqRel)
                     || last_check.elapsed() >= Duration::from_millis(450);
-                let draft = client.draft.lock().unwrap().clone();
-                let finish = pending && draft.is_none() && !force;
                 // Continue a burst from the last accepted snapshot. Disk
                 // notifications, the periodic scan and saving all re-read it.
                 let next =

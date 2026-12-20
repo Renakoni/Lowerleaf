@@ -225,15 +225,14 @@ pub(super) fn inline_input(
         ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), color))
     };
     let text = candidate.as_mut().map_or(&mut edit.text, |c| &mut c.text);
-    let out = egui::TextEdit::singleline(text)
-        .id(id)
+    let editor = egui::TextEdit::singleline(text)
         .font(font.clone())
         .layouter(&mut layout)
         .frame(edit.docked)
         .margin(egui::Margin::ZERO)
         .return_key(None)
-        .desired_width(width)
-        .show(ui);
+        .desired_width(width);
+    let out = crate::app::writing::show_editor(ui, id, opening.is_some(), editor);
 
     if let Some(c) = candidate {
         ui.data_mut(|d| d.insert_temp(id, c));

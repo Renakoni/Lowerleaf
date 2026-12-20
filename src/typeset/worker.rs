@@ -718,7 +718,8 @@ impl Drop for Worker {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
+#[cfg_attr(target_os = "linux", ignore = "requires pdfLaTeX and Poppler")]
 #[test]
 fn a_failed_save_keeps_its_diagnostics_but_not_its_auxiliary_files() -> anyhow::Result<()> {
     use std::fs;
@@ -728,7 +729,7 @@ fn a_failed_save_keeps_its_diagnostics_but_not_its_auxiliary_files() -> anyhow::
     let document = |body: &str| {
         r"% !TeX program = pdflatex
 \documentclass{article}
-\usepackage{graphicx}
+\usepackage{graphicx,epstopdf}
 \begin{document}
 \InputIfFileExists{section.aux}{}{}
 @body@
@@ -808,7 +809,8 @@ fn a_failed_save_keeps_its_diagnostics_but_not_its_auxiliary_files() -> anyhow::
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
+#[cfg_attr(target_os = "linux", ignore = "requires pdfLaTeX and Poppler")]
 #[test]
 fn typing_during_a_build_then_returning_to_the_saved_text() -> anyhow::Result<()> {
     use std::fs;

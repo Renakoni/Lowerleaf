@@ -1,7 +1,8 @@
 fn main() {
+    // Without a declared input Cargo also watches unrelated files on Linux.
+    println!("cargo:rerun-if-changed=assets/lowerleaf.ico");
     #[cfg(windows)]
     {
-        println!("cargo:rerun-if-changed=assets/lowerleaf.ico");
         winresource::WindowsResource::new()
             .set_icon("assets/lowerleaf.ico")
             .set("ProductName", "Lowerleaf")

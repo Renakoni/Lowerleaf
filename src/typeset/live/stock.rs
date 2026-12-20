@@ -338,6 +338,7 @@ fn ctex_option(s: &str) -> bool {
         s,
         "UTF8"
             | "fontset=fandol"
+            | "fontset=yinshui"
             | "fontset=windows"
             | "scheme=plain"
             | "scheme=chinese"
@@ -698,7 +699,7 @@ pub(super) fn start(
     root: &Path,
     main: &Path,
     ctx: egui::Context,
-    inherited_lm: bool,
+    doc: Option<&Edition>,
 ) -> Option<Live> {
     let source = &inputs.texts[main];
     let driver = inputs.driver(main);
@@ -716,6 +717,17 @@ pub(super) fn start(
             return Profile::with_driver("\\documentclass{article}\n\\begin{document}", driver);
         }
         let mut p = Profile::cjk_base(inputs, main, driver).or_else(|| {
+            // Unknown classes may use another CJK font set than the installed
+            // ctex default. Wait for the recorder before starting this worker.
+            #[cfg(target_os = "linux")]
+            if driver != "-pdf"
+                && let Some(set) = doc?.cjk_fontset
+            {
+                return Profile::with_driver(
+                    &format!("\\documentclass[UTF8,fontset={set}]{{ctexart}}\n\\begin{{document}}"),
+                    driver,
+                );
+            }
             Profile::with_driver("\\documentclass[UTF8]{ctexart}\n\\begin{document}", driver)
         })?;
         p.infer = true;
@@ -738,7 +750,7 @@ pub(super) fn start(
             }
         }
     }
-    if inherited_lm {
+    if doc.is_some_and(|doc| doc.roman_fonts == (true, false)) {
         if profile.exe != "pdflatex" && !profile.header.contains(r"\usepackage[T1]{fontenc}") {
             profile.header.push_str("\\usepackage[T1]{fontenc}\n");
         }

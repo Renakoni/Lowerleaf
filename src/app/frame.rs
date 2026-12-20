@@ -952,6 +952,14 @@ impl eframe::App for App {
         self.activity_bar(ctx);
         self.document_panes(ctx, allow_page_transition);
         self.dialogs(ctx);
+        // egui-winit sends the whole widget rectangle to the input method.
+        // For a multiline editor the candidate window belongs at the caret.
+        #[cfg(target_os = "linux")]
+        ctx.output_mut(|out| {
+            if let Some(ime) = &mut out.ime {
+                ime.rect = ime.cursor_rect;
+            }
+        });
     }
 }
 

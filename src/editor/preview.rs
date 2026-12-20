@@ -637,6 +637,16 @@ impl Editor {
                     live,
                 )
             });
+        // A deferred native pass cannot replace the rejected paragraph
+        // until save. Restore the proof now, keeping any saved page.
+        if target.is_none()
+            && let Some(pending) = &self.session.renderer.han
+            && pending.deferred()
+            && let Some((_, _, patch)) = &self.session.prior_image
+            && !patch.saved
+        {
+            self.session.prior_image = None;
+        }
         // Undo on this page need not wait for a pending native pass just
         // because an edit elsewhere in the same file is still unsaved.
         if checking
@@ -714,17 +724,18 @@ impl Editor {
         }
         self.raster(doc);
     }
-    fn start_live(&mut self, inputs: &project::Inputs, ctx: &Gui) {
+    fn start_live(&mut self, inputs: &project::Inputs, ctx: &Gui, doc: Option<&Edition>) {
         if self.automatic() && !self.reviewing && !self.live_attempted {
-            self.live_attempted = true;
-            self.live = live::Live::start(&self.root, &self.main, inputs, ctx.clone());
+            self.live = live::Live::start(&self.root, &self.main, inputs, ctx.clone(), doc);
+            self.live_attempted =
+                !cfg!(target_os = "linux") || self.live.is_some() || doc.is_some();
             if self.live.is_some() {
                 self.live_texts = inputs.texts.clone();
             }
         }
     }
     fn attach_live(&mut self, doc: &Arc<Edition>, ctx: &Gui) {
-        self.start_live(&doc.inputs, ctx);
+        self.start_live(&doc.inputs, ctx, Some(doc));
         if let Some(live) = &mut self.session.live {
             live.match_fonts(doc, &self.root, &self.session.main, ctx);
         }
@@ -975,7 +986,7 @@ impl Editor {
                     // A stock worker only needs a fixed profile. Warm its fonts during
                     // the initial full build, without loading a second copy of the project.
                     if !self.live_attempted {
-                        self.start_live(&inputs, ctx);
+                        self.start_live(&inputs, ctx, None);
                     }
                     if self.live.is_some() {
                         for (file, text) in &inputs.texts {
@@ -2483,6 +2494,32 @@ First\newpage Original\newpage Third\newpage Fourth\newpage Last
         let repaired = display(&mut e)?;
         assert_ne!(first.size, repaired.size);
         assert_eq!(repaired.pixels[0], margin);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_paragraph_releases_the_previous_edit_before_save() -> Result<()> {
+        use std::time::{Duration, Instant};
+        let (_tmp, ctx, mut e) = review_source(
+            "% !TeX program = pdflatex\n\\documentclass{book}\n\\begin{document}\nAmber ink stays stable on paper.\n\\end{document}\n",
+        )?;
+        e.set_review(false)?;
+        e.edition.as_ref().unwrap().inspect_paint(0);
+        e.draft = e.base.replace("stable", "clear");
+        e.edited(true);
+        let start = Instant::now();
+        while e.live_image.is_none() {
+            e.poll_live(&ctx);
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(10),
+                "missing paragraph"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        e.present_preview(&ctx);
+        e.draft = e.base.replace("stable", r"\unknown{stable}");
+        e.edited(true);
+        assert!(e.prior_image.is_none() && e.live_image.is_none());
         Ok(())
     }
 

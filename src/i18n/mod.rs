@@ -268,6 +268,7 @@ labels! {
     TrustFiles => "仅转换可信文件", "Convert only files you trust";
     Conflict => "文件冲突，草稿已保留", "File conflict. Your draft is intact.";
     SaveDraftAs => "草稿另存为…", "Save draft as…";
+    ReadOnlySource => "源文件只读，请将草稿另存为新文件。", "This file is read-only. Save the draft under a new name.";
     RenameDraft => "请选择不同的文件名，保留外部修改。", "Choose a different name to keep the changes on disk.";
     UseDisk => "采用磁盘版本", "Use disk version";
     ExternalChanges => "检测到外部更改", "External changes detected";
@@ -664,6 +665,7 @@ labels! {
     DecimalEngine => "文档类按小数字号生成传统数学字体名，优先选择 pdfLaTeX。", "pdfLaTeX works best with this class’s legacy math font naming.";
     TraditionalEngine => "按传统 T1 字体编码优先选择 pdfLaTeX。", "pdfLaTeX is preferred for T1 encoding.";
     DefaultEngine => "主文件未指定引擎，默认使用 LuaLaTeX。", "No compiler specified. Using LuaLaTeX.";
+    TypstEngineMissing => "找不到 Typst 引擎，请检查 engine/bin 目录或运行 cargo build --locked --workspace --release。", "Typst worker missing. Check engine/bin or run cargo build --locked --workspace --release.";
 
     // Dialog details
     SettingsFolderMissing => "找不到用户设置目录", "Could not find the settings folder";

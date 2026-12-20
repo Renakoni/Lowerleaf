@@ -44,6 +44,12 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         // With both backends enabled, eframe defaults to wgpu.
         renderer: eframe::Renderer::Glow,
+        // On Wayland a blocking buffer swap can stall the next input or preview
+        // until the compositor's next frame. Keep X11's normal swap interval.
+        #[cfg(target_os = "linux")]
+        vsync: !["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|s| !s.is_empty())),
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1400., 840.])
             .with_icon(eframe::egui::IconData {

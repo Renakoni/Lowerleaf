@@ -33,7 +33,7 @@ pub(super) fn executable() -> Result<PathBuf> {
             return Ok(built);
         }
     }
-    anyhow::bail!("找不到 Typst 引擎，请检查 engine/bin 目录或运行 scripts/build-typst.ps1")
+    anyhow::bail!(crate::i18n::Text::TypstEngineMissing.get())
 }
 
 pub(super) struct Pipe {
@@ -46,7 +46,7 @@ pub(super) struct Pipe {
 impl Pipe {
     pub fn start(root: &Path, main: &Path, process: ChildSlot) -> Result<Self> {
         let binary = executable()?;
-        let mut child = crate::platform::command(binary.to_str().context("引擎路径编码无效")?)
+        let mut child = crate::platform::command(binary)
             .arg(root)
             .arg(main)
             .stdin(Stdio::piped())

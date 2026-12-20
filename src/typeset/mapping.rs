@@ -52,7 +52,7 @@ fn invalid_xml(c: char) -> bool {
 
 // Reuse the native word stream on reopening. Position and text come
 // from the same verified PDF. Paint and hit targets are rebuilt.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn save_words(pages: &[Page], elapsed: std::time::Duration, key: [u8; 32]) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     let mut data = Vec::new();
@@ -81,7 +81,7 @@ pub(super) fn save_words(pages: &[Page], elapsed: std::time::Duration, key: [u8;
     data
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn saved_words(data: &[u8], key: [u8; 32]) -> Option<(Vec<Page>, std::time::Duration)> {
     use sha2::{Digest, Sha256};
     let (payload, expected) = data.split_last_chunk::<32>()?;
@@ -97,7 +97,7 @@ pub(super) fn saved_words(data: &[u8], key: [u8; 32]) -> Option<(Vec<Page>, std:
     Some((word_map(words).ok()?, elapsed))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn saved_coordinates_require_the_same_proof_and_an_intact_stream() {
     let page = Page {

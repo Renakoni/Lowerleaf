@@ -32,6 +32,8 @@ In this Typst document, one variable sets the number of oscillations. Change it 
 
 The current release is for **Windows x64**. LaTeX uses your local TeX Live installation, tested with TeX Live 2026 and pdfLaTeX, XeLaTeX and LuaLaTeX. The Typst compiler is included. If a Typst package is missing, you can allow a download for that session.
 
+**Linux x86_64** is available from source. See [building and running on Ubuntu](LINUX.md).
+
 The interface starts in Simplified Chinese. Press <kbd>Ctrl</kbd> + <kbd>,</kbd> and choose **Language → English**.
 
-[License](LICENSE) · [Credits and source code](THIRD_PARTY.md) · [Release history](https://github.com/Renakoni/Lowerleaf/releases)
+[License](LICENSE) · [Credits and source code](THIRD_PARTY.md) · [Architecture](ARCHITECTURE.md) · [Release history](https://github.com/Renakoni/Lowerleaf/releases)

@@ -109,6 +109,61 @@ fn language_switch_applies_on_confirm_and_survives_relaunch() -> anyhow::Result<
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn candidates_track_the_caret_in_a_multiline_editor() {
+    let ctx = Context::default();
+    super::theme::configure(&ctx);
+    let mut app = App::with_preferences(None, Default::default())(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |events| {
+        ctx.run(input(1024., events), |ctx| {
+            eframe::App::update(&mut app, ctx, &mut frame)
+        })
+        .platform_output
+        .ime
+        .unwrap()
+    };
+    let first = draw(vec![]);
+    let next = draw(vec![Event::Text("第一行\n第二行".into())]);
+    assert_eq!(next.rect, next.cursor_rect);
+    assert!(next.rect.top() > first.rect.top());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn idle_caret_stops_repainting_and_resumes_on_input() {
+    let ctx = Context::default();
+    let mut text = String::new();
+    let mut draw = |time, events| {
+        let mut raw = input(1024., events);
+        raw.time = Some(time);
+        let predicted = raw.predicted_dt;
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                super::writing::widget(
+                    ui,
+                    &mut text,
+                    egui::Id::new("caret"),
+                    super::writing::WidgetLayout::Paper(egui::FontId::default()),
+                    time == 0.,
+                    None,
+                    true,
+                );
+                assert_eq!(ui.input(|i| i.predicted_dt), predicted);
+            });
+        });
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    draw(0., vec![]);
+    draw(0.1, vec![]);
+    assert_eq!(draw(11., vec![]), std::time::Duration::MAX);
+    draw(12., vec![Event::Text("A".into())]);
+    draw(12.1, vec![]);
+    assert_eq!(draw(12.25, vec![]), std::time::Duration::from_millis(250));
+    assert_eq!(text, "A");
+}
+
+#[test]
 fn menu_switches_only_after_opening() {
     let ctx = Context::default();
     super::theme::configure(&ctx);

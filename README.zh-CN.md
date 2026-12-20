@@ -32,6 +32,8 @@
 
 当前发布 **Windows x64** 版。LaTeX 使用本机的 TeX Live，已在 TeX Live 2026 上验证 pdfLaTeX、XeLaTeX 和 LuaLaTeX。Typst 编译器随包提供。遇到本地缺少的 Typst 包，可以为本次会话授权下载。
 
+**Linux x86_64** 目前从源码运行，见 [Ubuntu 构建和启动步骤](LINUX.md)。
+
 界面默认使用简体中文。按 <kbd>Ctrl</kbd> + <kbd>,</kbd> 打开偏好设置，随时切换中英文。
 
-[许可证](LICENSE) · [致谢与源码](THIRD_PARTY.md) · [历次发布](https://github.com/Renakoni/Lowerleaf/releases)
+[许可证](LICENSE) · [致谢与源码](THIRD_PARTY.md) · [代码架构](ARCHITECTURE.md) · [历次发布](https://github.com/Renakoni/Lowerleaf/releases)

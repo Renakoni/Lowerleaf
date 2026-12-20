@@ -17,14 +17,39 @@ pub enum Template {
 }
 
 impl Template {
-    pub fn source(self) -> &'static str {
-        match self {
+    pub fn source(self) -> std::borrow::Cow<'static, str> {
+        let source = match self {
             Self::Typst => Text::TypstSource.get(),
             Self::Blank => include_str!("../../templates/blank.tex"),
             Self::Article => Text::ArticleSource.get(),
             Self::Notes => Text::NotesSource.get(),
+        };
+        #[cfg(target_os = "linux")]
+        if self != Self::Typst {
+            // Use the font set supplied by the installed version of ctex.
+            return source.replace(",fontset=fandol", "").into();
+        } else if let Some(font) = crate::platform::linux::chinese_font() {
+            let name = serde_json::to_string(&font.family).unwrap();
+            return source.replace(r#""Microsoft YaHei""#, &name).into();
         }
+        source.into()
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn new_documents_follow_the_installed_chinese_fonts() -> Result<()> {
+    for template in [Template::Blank, Template::Article, Template::Notes] {
+        let draft = Draft::new(template)?;
+        let source = fs::read_to_string(draft.entry)?;
+        assert_eq!(source, template.source());
+        assert!(source.contains("{ctex}") && !source.contains("fontset="));
+    }
+    if let Some(font) = crate::platform::linux::chinese_font() {
+        let source = Template::Typst.source();
+        assert!(source.contains(&serde_json::to_string(&font.family)?));
+    }
+    Ok(())
 }
 
 // The compiler can use a real directory before the author has named their document.
@@ -45,7 +70,7 @@ impl Draft {
         } else {
             "main.tex"
         });
-        fs::write(&entry, template.source())?;
+        fs::write(&entry, template.source().as_bytes())?;
         Ok(Self {
             _storage: storage,
             root,

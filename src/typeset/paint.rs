@@ -343,12 +343,38 @@ fn attributes(node: Node<'_, '_>, allowed: &[&str]) -> bool {
     node.attributes().all(|a| allowed.contains(&a.name()))
 }
 
+// Cairo 1.18 emits SVG presentation attributes in place of inline CSS.
+// Accept only the paint properties we can bound, and never mix both forms.
+fn path_style<'a>(node: Node<'a, '_>) -> Option<std::borrow::Cow<'a, str>> {
+    if let Some(style) = node.attribute("style") {
+        return attributes(node, &["style", "d", "transform"]).then(|| style.into());
+    }
+    let mut style = String::new();
+    for attr in node.attributes() {
+        match attr.name() {
+            "d" | "transform" => continue,
+            "fill" | "fill-rule" | "fill-opacity" | "stroke" | "stroke-width"
+            | "stroke-linecap" | "stroke-linejoin" | "stroke-opacity" | "stroke-miterlimit" => {}
+            _ => return None,
+        }
+        style.push_str(attr.name());
+        style.push(':');
+        style.push_str(&attr.value().replace(", ", ","));
+        style.push(';');
+    }
+    if !node.has_attribute("stroke") {
+        style.push_str("stroke:none;");
+    }
+    Some(style.into())
+}
+
 fn path_region(node: Node<'_, '_>) -> Option<Rect> {
-    if !node.has_tag_name("path") || !attributes(node, &["style", "d", "transform"]) {
+    if !node.has_tag_name("path") {
         return None;
     }
     let d = node.attribute("d")?;
-    let style = node.attribute("style")?.trim_start_matches(' ');
+    let style = path_style(node)?;
+    let style = style.trim_start_matches(' ');
     let mut bounds = path_bounds(d)?;
     if !style.split(';').any(|field| field == "stroke:none") {
         let number = |name: &str| {
@@ -381,16 +407,13 @@ fn path_region(node: Node<'_, '_>) -> Option<Rect> {
 // It remains protected until an independent shipout reproduces it.
 fn horizontal_rule(node: Node<'_, '_>) -> Option<Rect> {
     // A fractional page size gives Cairo a uniform scale here, e.g. on A4.
-    let (sx, rest) = node
-        .attribute("transform")?
-        .strip_prefix("matrix(")?
-        .split_once(",0,0,-")?;
-    if !attributes(node, &["style", "d", "transform"]) || sx != rest.split_once(',')?.0 {
+    let matrix = node.attribute("transform")?.replace(", ", ",");
+    let (sx, rest) = matrix.strip_prefix("matrix(")?.split_once(",0,0,-")?;
+    if sx != rest.split_once(',')?.0 {
         return None;
     }
-    let style = node
-        .attribute("style")?
-        .strip_prefix("fill:none;stroke-width:")?;
+    let style = path_style(node)?;
+    let style = style.strip_prefix("fill:none;stroke-width:")?;
     let width:f32 = style.strip_suffix(";stroke-linecap:butt;stroke-linejoin:miter;stroke:rgb(0%,0%,0%);stroke-opacity:1;stroke-miterlimit:10;")?.parse().ok()?;
     let d = node.attribute("d")?;
     let [l, t, r, b] = path_bounds(d)?;
@@ -619,6 +642,20 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn cairo_header_and_fraction_rules_leave_body_text_available() {
+        let svg = r#"<svg viewBox="0 0 100 100">
+          <path fill-rule="nonzero" fill="rgb(0%, 0%, 0%)" fill-opacity="1" d="M 10 8 L 90 8 L 90 10 L 10 10 Z"/>
+          <path fill="none" stroke-width="1" stroke-linecap="butt" stroke-linejoin="miter" stroke="rgb(0%, 0%, 0%)" stroke-opacity="1" stroke-miterlimit="10" d="M 0 0 L 20 0 " transform="matrix(1, 0, 0, -1, 40, 70)"/>
+        </svg>"#;
+        let mut rules = Vec::new();
+        let blocked = regions(svg, [100., 100.], &mut Vec::new(), &mut rules).unwrap();
+        assert_eq!(blocked, [[9., 7., 91., 11.]]);
+        assert_eq!(rules, [[40., 69.5, 60., 70.5]]);
+        let unknown = svg.replace("fill-rule", "filter");
+        assert!(regions(&unknown, [100., 100.], &mut Vec::new(), &mut rules).is_none());
     }
 
     #[test]

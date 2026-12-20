@@ -139,8 +139,8 @@ fn outline_labels_round_trip_through_tex_and_only_the_title_is_writable() -> Res
         tex::blocks::{Action, Blocks, Context as Outline},
     };
     let initial = Template::Blank.source();
-    let body = tex::body(initial, false).unwrap();
-    let context = Outline::at(initial, body.start, body.clone(), false);
+    let body = tex::body(&initial, false).unwrap();
+    let context = Outline::at(&initial, body.start, body.clone(), false);
     let blank = Blocks::new("", context);
     let mut shown = "1.1 ".to_owned();
     let (r, marker, _) = blank.recognize(&shown, shown.len()).unwrap();
@@ -158,7 +158,7 @@ fn outline_labels_round_trip_through_tex_and_only_the_title_is_writable() -> Res
     assert_eq!(Blocks::new(&tex, context).text, shown);
     let tmp = tempfile::tempdir()?;
     let main = Path::new("main.tex");
-    let mut source = initial.to_owned();
+    let mut source = initial.into_owned();
     source.replace_range(body, &tex);
     fs::write(tmp.path().join(main), &source)?;
     let doc = Compiler::new()?.compile(

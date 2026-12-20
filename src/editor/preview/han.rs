@@ -19,6 +19,10 @@ pub(super) struct Pending {
     turns: Option<mpsc::Sender<(usize, Weak<egui::ColorImage>)>>,
 }
 impl Pending {
+    pub(super) fn deferred(&self) -> bool {
+        self.work.is_some()
+    }
+
     fn wait_for_save(&mut self) -> mpsc::Receiver<()> {
         let (tx, rx) = mpsc::channel();
         self.saved = Some(tx);
@@ -205,7 +209,7 @@ impl Editor {
     pub(in crate::editor) fn try_preview(&mut self) {
         if !self.external_pending()
             && let Some(pending) = self.session.renderer.han.as_mut()
-            && pending.work.is_some()
+            && pending.deferred()
             && self
                 .session
                 .renderer

@@ -1401,12 +1401,21 @@ pub(super) fn sync_index(
             && matches!(line.first(), Some(b'x' | b'g' | b'k'))
             && let Some(comma) = line.iter().position(|&c| c == b',')
             && let Some(tag) = decimal(&line[1..comma])
-            && aliases.contains_key(&tag)
             && let Some(end) = line[comma + 1..]
                 .iter()
                 .position(|&c| c == b':' || c == b',')
             && let Some(n) = decimal(&line[comma + 1..comma + 1 + end])
         {
+            // LuaTeX can emit kern nodes with line zero and an unrelated tag.
+            // SyncTeX skips character records, preserving the private copy's offsets.
+            #[cfg(target_os = "linux")]
+            if line[0] == b'k' && n == 0 {
+                line[0] = b'c';
+                continue;
+            }
+            if !aliases.contains_key(&tag) {
+                continue;
+            }
             page_lines.entry(page).or_default().insert((tag, n));
             if line[0] == b'k'
                 && let Some(&Some(i)) = open_rows.last()

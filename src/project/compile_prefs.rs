@@ -14,16 +14,9 @@ pub struct CompilePrefs {
 }
 impl CompilePrefs {
     fn path(root: &Path) -> Option<PathBuf> {
-        let folder = std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))?;
+        let folder = crate::platform::config_dir()?;
         let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
-        Some(
-            folder
-                .join("Lowerleaf/compilation")
-                .join(format!("{key:x}.json")),
-        )
+        Some(folder.join("compilation").join(format!("{key:x}.json")))
     }
     pub fn load(root: &Path) -> Self {
         Self::path(root)

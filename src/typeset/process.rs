@@ -92,6 +92,9 @@ fn launch(
 ) -> Result<Running> {
     let log = tempfile::tempfile()?;
     let name = cmd.get_program().to_string_lossy().into_owned();
+    // A converter spawned by TeX can keep the output pipe or workspace open.
+    #[cfg(target_os = "linux")]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let child = cmd
         .stdin(input)
         .stdout(if piped {
@@ -173,13 +176,22 @@ impl Running {
     }
 }
 
+fn terminate(child: &mut Child) {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         // A prepared pass still has its private input pipe. If the tool
         // failed or the revision changed, release the workspace first.
         if self.child.stdin.is_some() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            terminate(&mut self.child);
         }
     }
 }
@@ -207,6 +219,11 @@ fn monitor<T: Send + 'static>(
         .map(|(output, read)| thread::spawn(move || read(output)));
     let mut start = Instant::now();
     let (mut sampled, mut bytes, mut last_output) = (0, 0, 0);
+    #[cfg(target_os = "linux")]
+    let exit = {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        pidfd_open(Pid::from_child(child), PidfdFlags::empty()).ok()
+    };
     loop {
         if let Some(status) = child.try_wait()? {
             if status.success() {
@@ -269,14 +286,18 @@ fn monitor<T: Send + 'static>(
                     .args(["/PID", &child.id().to_string(), "/T", "/F"])
                     .output();
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate(child);
             if cancelled {
                 bail!("{name} 已取消");
             }
             bail!("{name} 超时（已等待 {elapsed} 秒）");
         }
         if !progress() {
+            #[cfg(target_os = "linux")]
+            {
+                terminate(child);
+                bail!("本次排版已被更新的稿件取代");
+            }
             #[cfg(windows)]
             if let Some(job) = _job.as_ref() {
                 crate::platform::windows::interrupt(job)?;
@@ -286,7 +307,36 @@ fn monitor<T: Send + 'static>(
         }
         #[cfg(windows)]
         crate::platform::windows::wait_for_exit(child, 25);
+        // Wake on exit even for sub-frame tools. Older kernels may lack pidfds.
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = &exit {
+            use rustix::event::{PollFd, PollFlags, poll};
+            let timeout = std::time::Duration::from_millis(25).try_into().unwrap();
+            if poll(&mut [PollFd::new(fd, PollFlags::IN)], Some(&timeout)).is_ok() {
+                continue;
+            }
+        }
         #[cfg(not(windows))]
         thread::sleep(std::time::Duration::from_millis(25));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelling_a_pass_closes_the_helpers_output_pipe() -> Result<()> {
+    use std::{io::BufRead, sync::mpsc, time::Duration};
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 3 & echo ready; wait"]);
+    let mut task = launch(cmd, Stdio::null(), None, true)?;
+    let mut output = std::io::BufReader::new(task.child.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line)?;
+    assert_eq!(line, "ready\n");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(output.read_line(&mut line));
+    });
+    assert!(task.finish(&AtomicBool::new(true), 10, || true).is_err());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1))??, 0);
+    Ok(())
 }

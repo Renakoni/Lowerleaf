@@ -29,23 +29,36 @@ fn load_fonts() -> egui::FontDefinitions {
             .iter()
             .find_map(|name| fs::read(fonts.join(name)).ok())
     });
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let system_font = crate::platform::linux::chinese_font().and_then(|font| {
+        let bytes = fs::read(&font.file).ok()?;
+        ttf_parser::Face::parse(&bytes, font.index)
+            .ok()?
+            .glyph_index('中')?;
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = font.index;
+        Some(data)
+    });
+    #[cfg(not(any(windows, target_os = "linux")))]
     let system_font = [
         "/System/Library/Fonts/PingFang.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     ]
     .iter()
     .find_map(|path| fs::read(path).ok());
+    #[cfg(not(target_os = "linux"))]
+    let system_font = system_font.map(egui::FontData::from_owned);
     let mut paper_fonts = Vec::new();
     #[cfg(windows)]
     let mut lookup = crate::typeset::lookup();
     #[cfg(not(windows))]
     let mut lookup = crate::platform::command("kpsewhich");
-    if let Ok(paths) = lookup
-        .args(["lmroman10-regular.otf", "FandolSong-Regular.otf"])
-        .output()
-    {
-        for path in String::from_utf8_lossy(&paths.stdout).lines() {
+    lookup.args(["lmroman10-regular.otf", "FandolSong-Regular.otf"]);
+    #[cfg(target_os = "linux")]
+    lookup.arg("YinshuiSong-Regular.ttf");
+    if let Ok(paths) = lookup.output() {
+        // Keep Latin Modern and one CJK paper face when both sets are installed.
+        for path in String::from_utf8_lossy(&paths.stdout).lines().take(2) {
             if let Ok(bytes) = fs::read(path.trim()) {
                 paper_fonts.push(path.to_owned());
                 fonts
@@ -61,15 +74,16 @@ fn load_fonts() -> egui::FontDefinitions {
     );
     // On systems without a Chinese UI font, reuse the face already loaded for paper.
     let cjk = if let Some(data) = system_font {
-        fonts
-            .font_data
-            .insert("system-cjk".into(), egui::FontData::from_owned(data).into());
+        fonts.font_data.insert("system-cjk".into(), data.into());
         paper_fonts.push("system-cjk".into());
         Some("system-cjk")
     } else {
         paper_fonts
             .iter()
-            .find(|name| name.ends_with("FandolSong-Regular.otf"))
+            .find(|name| {
+                name.ends_with("FandolSong-Regular.otf")
+                    || name.ends_with("YinshuiSong-Regular.ttf")
+            })
             .map(String::as_str)
     };
     if let Some(name) = cjk {

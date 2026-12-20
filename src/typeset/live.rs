@@ -97,7 +97,8 @@ This paragraph shares its width with the header.
     let doc = Arc::new(compiler.compile(root, main, inputs.clone(), &stop)?);
     let image = Arc::new(doc.raster(0, &stop)?);
     doc.inspect_paint(0);
-    let live = Live::start(root, main, &inputs, egui::Context::default()).context("session")?;
+    let live =
+        Live::start(root, main, &inputs, egui::Context::default(), None).context("session")?;
     let after = source.replace("shares", "still shares");
     let edit = target(&doc, main, (&after, None), 0, &image, [None, None], &live)
         .and_then(|t| t.proof)
@@ -131,7 +132,8 @@ fn a_chapter_directive_does_not_hide_the_first_paragraph() -> anyhow::Result<()>
         Arc::new(crate::typeset::Compiler::new()?.compile(root, main, inputs.clone(), &stop)?);
     let image = Arc::new(doc.raster(0, &stop)?);
     doc.inspect_paint(0);
-    let live = Live::start(root, main, &inputs, egui::Context::default()).context("session")?;
+    let live =
+        Live::start(root, main, &inputs, egui::Context::default(), None).context("session")?;
     let edit = |text: &str| target(&doc, chapter, (text, None), 0, &image, [None, None], &live);
     assert!(edit(&body.replace("ordinary", "plain")).is_some());
     assert!(edit(&body.replace("% chapter", "New line")).is_none());
@@ -1197,7 +1199,7 @@ impl Live {
     ) {
         if !self.resident.latin_modern
             && doc.roman_fonts == (true, false)
-            && let Some(worker) = stock::start(&doc.inputs, root, main, ctx.clone(), true)
+            && let Some(worker) = stock::start(&doc.inputs, root, main, ctx.clone(), Some(doc))
         {
             *self = worker;
         }
@@ -1208,8 +1210,14 @@ impl Live {
             let _ = self.input.send(Input::Prime(size));
         }
     }
-    pub fn start(root: &Path, main: &Path, inputs: &Inputs, ctx: egui::Context) -> Option<Self> {
-        stock::start(inputs, root, main, ctx, false)
+    pub fn start(
+        root: &Path,
+        main: &Path,
+        inputs: &Inputs,
+        ctx: egui::Context,
+        doc: Option<&Edition>,
+    ) -> Option<Self> {
+        stock::start(inputs, root, main, ctx, doc)
     }
     pub fn next_frame(&mut self) -> Option<Vec<(usize, Frame)>> {
         while let Ok(update) = self.frames.try_recv() {

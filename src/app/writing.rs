@@ -101,6 +101,48 @@ pub(super) fn candidate(ui: &Ui, id: Id, composing: bool, original: &str) -> Opt
 pub(super) fn cut_or_paste(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Cut) || matches!(event, egui::Event::Paste(s) if !s.is_empty())
 }
+
+pub(super) fn show_editor(
+    ui: &mut Ui,
+    id: Id,
+    _focus: bool,
+    editor: TextEdit<'_>,
+) -> egui::text_edit::TextEditOutput {
+    // egui wakes one predicted frame early for each blink. On fast swaps this
+    // can redraw the entire PDF several times before the caret actually changes.
+    #[cfg(target_os = "linux")]
+    let (frame, pause) = {
+        let (frame, now, active) = ui.input_mut(|i| {
+            (
+                std::mem::take(&mut i.predicted_dt),
+                i.time,
+                !i.events.is_empty(),
+            )
+        });
+        let pause = ui.visuals().text_cursor.blink
+            && ui.data_mut(|data| {
+                let last = data.get_temp_mut_or_insert_with(id.with("blink"), || now);
+                if active || _focus {
+                    *last = now;
+                }
+                now - *last >= 10.
+            });
+        if pause {
+            ui.visuals_mut().text_cursor.blink = false;
+        }
+        (frame, pause)
+    };
+    let out = editor.id(id).show(ui);
+    #[cfg(target_os = "linux")]
+    {
+        ui.input_mut(|i| i.predicted_dt = frame);
+        if pause {
+            ui.visuals_mut().text_cursor.blink = true;
+        }
+    }
+    out
+}
+
 pub fn widget(
     ui: &mut Ui,
     text: &mut String,
@@ -153,7 +195,6 @@ pub fn widget(
     });
     let mut buffer = Buffer(std::mem::take(text));
     let editor = TextEdit::multiline(&mut buffer)
-        .id(id)
         .frame(false)
         .interactive(interactive)
         .desired_width(f32::INFINITY)
@@ -184,17 +225,17 @@ pub fn widget(
                 }
                 ui.fonts(|f| f.layout_job(job))
             };
-            editor
+            let editor = editor
                 .hint_text(Text::StartWriting.get())
                 .font(font.clone())
                 .margin(egui::Margin::ZERO)
-                .layouter(&mut layout)
-                .show(ui)
+                .layouter(&mut layout);
+            show_editor(ui, id, focus, editor)
         }
-        WidgetLayout::Source(layout) => editor
-            .font(egui::TextStyle::Monospace)
-            .layouter(layout)
-            .show(ui),
+        WidgetLayout::Source(layout) => {
+            let editor = editor.font(egui::TextStyle::Monospace).layouter(layout);
+            show_editor(ui, id, focus, editor)
+        }
     };
     *text = buffer.0;
     if let Some(before) = before

@@ -177,12 +177,8 @@ impl Compiler {
         })
     }
     fn work_dir() -> Result<PathBuf> {
-        let local = std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
-            .context("找不到本地缓存目录")?;
-        Ok(local.join("Lowerleaf/tex-work-v1"))
+        let local = crate::platform::cache_dir().context("找不到本地缓存目录")?;
+        Ok(local.join("tex-work-v1"))
     }
     fn identity(root: &Path, main: &Path) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&(root, main, "native-passes-v2"))?)
@@ -458,7 +454,7 @@ impl Compiler {
         if undo.is_some() {
             prior_state = Output::Complete;
         }
-        let interruptible = cfg!(windows)
+        let interruptible = cfg!(any(windows, target_os = "linux"))
             && prior_state != Output::Unchecked
             && if text_edit {
                 !same_text || prior_state == Output::Restored
@@ -501,7 +497,7 @@ impl Compiler {
                 let _ = super::texlive::text_extractor();
             });
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if revisit
             && !inputs.reads_file_details()
             && proof_key.is_file()
@@ -871,7 +867,7 @@ impl Compiler {
             ) {
                 edition.proof_key = Some(key);
                 let _ = fs::write(proof_key, key);
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 if !edition.reads_file_details {
                     edition.remember_words(&self.mirror, key);
                 }
@@ -938,7 +934,9 @@ fn checkpoint_in(output: &Path, dir: TempDir, share_pdf: Option<&Path>) -> Resul
     #[cfg(windows)]
     let mut left =
         crate::platform::windows::free_space(dir.path()).map_or(u64::MAX, |free| free / 2);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let mut left = crate::platform::linux::free_space(dir.path()).map_or(u64::MAX, |free| free / 2);
+    #[cfg(not(any(windows, target_os = "linux")))]
     let mut left = u64::MAX;
     let mut files = Vec::new();
     for entry in output_entries(output) {
@@ -1186,6 +1184,36 @@ impl Inputs {
     ) -> Result<[u8; 32]> {
         use sha2::Digest;
         let mut key = self.proof_state(driver, pdf, index, shared)?;
+        // On Linux a different system installation or user tree can shadow
+        // recorded files even while every old input is still on disk.
+        #[cfg(target_os = "linux")]
+        for name in [
+            "HOME",
+            "PATH",
+            "TEXMF",
+            "TEXMFCNF",
+            "TEXMFHOME",
+            "TEXMFLOCAL",
+            "TEXMFVAR",
+            "TEXMFCONFIG",
+            "TEXMFCACHE",
+            "TEXMFDIST",
+            "TEXMFSYSVAR",
+            "TEXMFSYSCONFIG",
+            "TEXFORMATS",
+            "LUAINPUTS",
+            "OSFONTDIR",
+            "FONTCONFIG_FILE",
+            "FONTCONFIG_PATH",
+            "SOURCE_DATE_EPOCH",
+            "FORCE_SOURCE_DATE",
+        ] {
+            let value = std::env::var_os(name);
+            serde_json::to_writer(
+                &mut key,
+                &value.as_deref().map(std::ffi::OsStr::as_encoded_bytes),
+            )?;
+        }
         if let Some(outputs) = snapshot {
             key.update(b"native-pass-v1");
             for (path, contents) in outputs {
@@ -1235,7 +1263,7 @@ impl Inputs {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn cached_pass(pdf: &Path, inputs: &Inputs, engine: &str, stamp: &Path) -> Option<PassFiles> {
     let saved = fs::read(stamp).ok()?;
     let mut pass = PassFiles::read(pdf);
@@ -1471,7 +1499,7 @@ See page \pageref{end}.
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn native_reopen_requires_the_same_auxiliary_state() -> Result<()> {
     let dir = tempdir()?;
@@ -2038,7 +2066,8 @@ Initial text.\newpage \input{extra}
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
+#[cfg_attr(target_os = "linux", ignore = "requires pdfLaTeX and Poppler")]
 #[test]
 fn a_completed_but_superseded_edition_cannot_seed_the_next_save() -> Result<()> {
     let root = tempdir()?;

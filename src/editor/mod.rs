@@ -473,6 +473,9 @@ impl Editor {
     }
 
     pub fn save(&mut self) -> Result<()> {
+        self.save_draft(false)
+    }
+    fn save_draft(&mut self, automatic: bool) -> Result<()> {
         ensure!(!self.composing, Text::FinishCurrentInput.get());
         if !self.dirty() {
             if self.changed.take().is_some() && self.pending {
@@ -503,7 +506,7 @@ impl Editor {
             .worker
             .typst
             .as_ref()
-            .is_some_and(|client| client.committed(&self.file, &self.draft))
+            .is_some_and(|client| client.committed(&self.file, &self.draft, automatic))
         {
             self.changed = None;
             self.conflict = false;
@@ -624,6 +627,12 @@ impl Editor {
         if !self.composing
             && let Some(t) = self.changed
         {
+            // TextEdit consumes the commit after tick. Save the new draft on
+            // its own timer, or resume the expired timer next frame on cancel.
+            if composing {
+                ctx.request_repaint();
+                return;
+            }
             let left = SAVE_DELAY.saturating_sub(t.elapsed());
             if !left.is_zero() {
                 // While typing, coalesce requests during the first half
@@ -634,7 +643,7 @@ impl Editor {
                 wake_after(ctx, left);
                 return;
             }
-            if let Err(e) = self.save() {
+            if let Err(e) = self.save_draft(true) {
                 self.error = Some(format!("{e:#}"));
             }
             self.changed = None;
@@ -692,6 +701,25 @@ fn flushing_during_ime_preedit_never_saves_composition_text() -> Result<()> {
     e.draft = "Original 汉".into();
     e.flush()?;
     assert_eq!(fs::read_to_string(&path)?, "Original 汉");
+    Ok(())
+}
+
+#[test]
+fn expired_autosave_waits_for_the_ime_widget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("main.typ");
+    fs::write(&path, "Original")?;
+    let ctx = Gui::default();
+    let mut e = Editor::open(&path, &ctx)?;
+    e.draft.push_str(" 正文");
+    e.edited(false);
+    e.changed = Some(Instant::now() - SAVE_DELAY);
+    // Composition ended this frame. The widget has not applied the commit yet.
+    e.sync_disk(&ctx, true);
+    assert_eq!(fs::read_to_string(&path)?, "Original");
+    // Even a cancellation with no further edits must still save the draft.
+    e.sync_disk(&ctx, false);
+    assert_eq!(fs::read_to_string(&path)?, "Original 正文");
     Ok(())
 }
 

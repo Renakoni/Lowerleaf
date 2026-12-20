@@ -6,13 +6,14 @@ Lowerleaf is built on the work of the TeX, Typst and Rust communities. Thank you
 
 Choose the [release](https://github.com/Renakoni/Lowerleaf/releases) that matches your copy of Lowerleaf.
 
-- **Editor and Typst worker.** The Git tag contains the editor, the worker in `typst-engine`, and one `Cargo.lock` for both. The Windows archive includes `THIRD-PARTY.txt` with the Rust package versions, source links and notices. It also lists build dependencies.
+- **Editor and Typst worker.** The Git tag contains the editor, the worker in `typst-engine`, and one `Cargo.lock` for both. The archives include `THIRD-PARTY.txt` with the Rust package versions, source links and notices. It also lists build dependencies.
+- **Linux preview.** The editor uses system TeX Live, Poppler, Fontconfig and OpenGL. The bundled Typst worker links to the system OpenSSL libraries. The Windows tools described below are distributed separately.
 - **Optional Windows tools.** The separate `Lowerleaf-<version>-native-source.zip` attachment for that version contains the source, patches, build scripts, notices and a `BUILD.md` for the programs in `engine/pdf`. GitHub’s automatic source archives contain the Git repository alone.
 - **Your environment.** TeX Live supplies formats, packages, fonts and command-line tools. Git integration uses your local Git. A project can also use system fonts and Typst packages. These installations and your projects remain separate from Lowerleaf.
 
 ## Editor and typography
 
-[egui](https://github.com/emilk/egui) and [wgpu](https://github.com/gfx-rs/wgpu) power the interface. The editor uses HarfRust, fontdone, stet-fonts, ttf-parser, ab_glyph, resvg, image and lopdf for text, figures and page previews. See `Attribution.txt` and `THIRD-PARTY.txt` for the font credits and terms.
+[egui](https://github.com/emilk/egui) powers the interface with OpenGL or, on Windows, [wgpu](https://github.com/gfx-rs/wgpu). The editor uses HarfRust, fontdone, stet-fonts, ttf-parser, ab_glyph, resvg, image and lopdf for text, figures and page previews. See `Attribution.txt` and `THIRD-PARTY.txt` for the font credits and terms.
 
 [Typst](https://github.com/typst/typst) provides compilation, navigation and PDF output. The worker uses Typst's bundled font assets. See `engine/LICENSE-typst.txt`, `engine/NOTICE-typst.txt` and the typst-assets entry in `THIRD-PARTY.txt`. The workspace pins an [upstream Citationberg revision](https://github.com/typst/citationberg/commit/06a591e2f237d25e1dfdedac3f3d1494c496c52d). Source for the unmodified MPL-licensed option-ext crate is available [on crates.io](https://crates.io/crates/option-ext/0.2.0).
 

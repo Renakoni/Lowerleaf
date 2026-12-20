@@ -84,7 +84,7 @@ type PageWords = (usize, mpsc::Receiver<(usize, Page)>);
 // alongside verification. Only a validated snapshot reaches the editor.
 pub(super) struct Snapshot<'a> {
     pdf_file: &'a Path,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     mirror: &'a Path,
     dir: Arc<TempDir>,
     pdf: PathBuf,
@@ -120,7 +120,7 @@ impl<'a> Snapshot<'a> {
         .context("PDF 已生成，无法建立 SyncTeX 源码索引")?;
         Ok(Self {
             pdf_file,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             mirror,
             dir,
             pdf,
@@ -220,6 +220,8 @@ pub struct Edition {
     pub(super) converted: Vec<(PathBuf, Arc<TempDir>)>,
     type_one: Vec<PathBuf>,
     pub(super) roman_fonts: (bool, bool),
+    #[cfg(target_os = "linux")]
+    pub(super) cjk_fontset: Option<&'static str>,
     pub(super) contexts: HashMap<(usize, usize), context::Paragraph>,
     pub(super) vertical: vertical::Vertical,
     pub(super) xdv_preview: bool,
@@ -307,6 +309,25 @@ impl Edition {
         (lm, other)
     }
 
+    // LuaTeX can record a cached font instead of the original OpenType file.
+    #[cfg(target_os = "linux")]
+    fn cjk_fontset(files: &str) -> Option<&'static str> {
+        let mut found = None;
+        for path in files.lines().filter_map(|s| s.strip_prefix("INPUT ")) {
+            let name = path.rsplit('/').next()?;
+            let set = match name {
+                "fandolsong-regular.luc" | "FandolSong-Regular.otf" => "fandol",
+                "yinshuisong-regular.luc" | "YinshuiSong-Regular.ttf" => "yinshui",
+                _ => continue,
+            };
+            if found.is_some_and(|old| old != set) {
+                return None;
+            }
+            found = Some(set);
+        }
+        found
+    }
+
     pub(super) fn read(
         snapshot: Snapshot<'_>,
         pass: PassFiles,
@@ -317,7 +338,7 @@ impl Edition {
     ) -> Result<Self> {
         let Snapshot {
             pdf_file,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             mirror,
             dir,
             pdf,
@@ -343,12 +364,12 @@ impl Edition {
             .filter(|doc| doc.load_time.get().is_none_or(|&t| t < doc.text_time / 2))
             .map(|doc| (doc.pdf.as_path(), doc.pages.as_slice()));
         let started = Instant::now();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let cached = pass.verified.and_then(|key| {
             let bytes = fs::read(mirror.with_file_name("words-v1")).ok()?;
             mapping::saved_words(&bytes, key)
         });
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let cached = None;
         let mut shared = pass.environment;
         let (pages, elapsed) = if let Some(map) = cached {
@@ -369,7 +390,7 @@ impl Edition {
                 )
             });
             let pages = pages.context("PDF 已生成，无法提取文字坐标")?;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Some(key) = pass.verified {
                 let _ = fs::write(
                     mirror.with_file_name("words-v1"),
@@ -410,6 +431,8 @@ impl Edition {
             shared,
             converted: Vec::new(),
             roman_fonts: Self::roman_fonts(driver, files, &type_one),
+            #[cfg(target_os = "linux")]
+            cjk_fontset: Self::cjk_fontset(files),
             contexts: context::read(pdf_file, driver),
             vertical: vertical::Vertical::read(pdf_file),
             type_one,
@@ -441,7 +464,7 @@ impl Edition {
             sync,
         })
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn remember_words(&self, mirror: &Path, key: [u8; 32]) {
         let _ = fs::write(
             mirror.with_file_name("words-v1"),
@@ -824,6 +847,20 @@ pub(super) fn bounded_ppm(data: &[u8], limit: usize) -> Result<ColorImage> {
     let ([w, h], rgb) = ppm_parts(data, limit)?;
     anyhow::ensure!(rgb.len() == w * h * 3, "PPM length");
     Ok(eframe::egui::ColorImage::from_rgb([w, h], rgb))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cjk_fontset_requires_an_unambiguous_recorded_input() {
+    let cache = "INPUT /tmp/fonts/otl/fandolsong-regular.luc";
+    let font = "INPUT /usr/share/fonts/YinshuiSong-Regular.ttf";
+    assert_eq!(Edition::cjk_fontset(cache), Some("fandol"));
+    assert_eq!(Edition::cjk_fontset(font), Some("yinshui"));
+    assert_eq!(Edition::cjk_fontset(&format!("{cache}\n{font}")), None);
+    assert_eq!(
+        Edition::cjk_fontset("OUTPUT /tmp/FandolSong-Regular.otf"),
+        None
+    );
 }
 
 #[test]

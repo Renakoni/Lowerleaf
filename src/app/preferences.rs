@@ -48,12 +48,8 @@ impl Default for Preferences {
 }
 impl Preferences {
     pub(crate) fn path() -> Result<PathBuf> {
-        let dir = std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
-            .context(Text::SettingsFolderMissing.get())?;
-        Ok(dir.join("Lowerleaf").join("settings.json"))
+        let dir = crate::platform::config_dir().context(Text::SettingsFolderMissing.get())?;
+        Ok(dir.join("settings.json"))
     }
     pub fn load() -> Self {
         Self::path()
