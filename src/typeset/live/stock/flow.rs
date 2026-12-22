@@ -278,6 +278,13 @@ fn baseline_pixel(sp: i32, density: f32) -> i32 {
     (printed * f64::from(density)).floor() as i32
 }
 
+#[derive(Clone, Copy)]
+struct Raster<'a> {
+    pixels: &'a ColorImage,
+    paint: Option<&'a crate::typeset::paint::Paint>,
+    density: f32,
+}
+
 struct Sheet<'a> {
     column: Column,
     pixels: &'a ColorImage,
@@ -317,13 +324,16 @@ impl<'a> Sheet<'a> {
     fn read(
         mut column: Column,
         measure: Option<&'a Measure>,
-        pixels: &'a ColorImage,
-        paint: Option<&'a crate::typeset::paint::Paint>,
+        raster: Raster<'a>,
         spacing: &mut Spacing,
-        density: f32,
         last: bool,
         edit: Option<&RangeInclusive<(usize, usize)>>,
     ) -> Option<Self> {
+        let Raster {
+            pixels,
+            paint,
+            density,
+        } = raster;
         // The old page must explain itself before its lines are reused.
         // A missing float, footnote or custom skip will change these baselines.
         let rows = &column.rows;
@@ -841,7 +851,12 @@ impl Flow {
             };
             // Pull up source pixels as soon as they're available. Wait for
             // inspection before replacing the neighbour's own texture.
-            if i == 1 && page.paint.get().is_none() {
+            let raster = Raster {
+                pixels: image,
+                paint: page.paint.get(),
+                density,
+            };
+            if i == 1 && raster.paint.is_none() {
                 *need = Some(PageNeed {
                     page: n,
                     inspect: true,
@@ -865,16 +880,8 @@ impl Flow {
                 if measured && measure.is_none() {
                     break 'pages;
                 }
-                let Some(sheet) = Sheet::read(
-                    column,
-                    measure,
-                    image,
-                    page.paint.get(),
-                    &mut spacing,
-                    density,
-                    last,
-                    edit,
-                ) else {
+                let Some(sheet) = Sheet::read(column, measure, raster, &mut spacing, last, edit)
+                else {
                     break 'pages;
                 };
                 let mixed = sheet.mixed;

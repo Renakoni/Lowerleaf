@@ -44,9 +44,9 @@ fn names(doc: &Document) -> HashMap<&[u8], &Object> {
             }
         }
         if let Ok(items) = node.get(b"Names").and_then(Object::as_array) {
-            for pair in items.chunks_exact(2) {
-                if let Some(id) = key(&pair[0]) {
-                    names.insert(id, &pair[1]);
+            for [name, target] in items.as_chunks::<2>().0 {
+                if let Some(id) = key(name) {
+                    names.insert(id, target);
                 }
             }
         }

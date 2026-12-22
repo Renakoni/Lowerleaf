@@ -52,7 +52,7 @@ fn invalid_xml(c: char) -> bool {
 
 // Reuse the native word stream on reopening. Position and text come
 // from the same verified PDF. Paint and hit targets are rebuilt.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) fn save_words(pages: &[Page], elapsed: std::time::Duration, key: [u8; 32]) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     let mut data = Vec::new();
@@ -81,7 +81,7 @@ pub(super) fn save_words(pages: &[Page], elapsed: std::time::Duration, key: [u8;
     data
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) fn saved_words(data: &[u8], key: [u8; 32]) -> Option<(Vec<Page>, std::time::Duration)> {
     use sha2::{Digest, Sha256};
     let (payload, expected) = data.split_last_chunk::<32>()?;
@@ -97,7 +97,7 @@ pub(super) fn saved_words(data: &[u8], key: [u8; 32]) -> Option<(Vec<Page>, std:
     Some((word_map(words).ok()?, elapsed))
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn saved_coordinates_require_the_same_proof_and_an_intact_stream() {
     let page = Page {
@@ -241,7 +241,7 @@ fn append_pages(xml: &str, pages: &mut Vec<Page>) -> anyhow::Result<()> {
                 .enumerate()
             {
                 for w in line.children().filter(|n| n.has_tag_name("word")) {
-                    words.push(Word {
+                    let word = Word {
                         text: w.text().unwrap_or_default().into(),
                         block: index,
                         row,
@@ -251,7 +251,12 @@ fn append_pages(xml: &str, pages: &mut Vec<Page>) -> anyhow::Result<()> {
                             number(w, "xMax")?,
                             number(w, "yMax")?,
                         ],
-                    });
+                    };
+                    #[cfg(target_os = "macos")]
+                    if split_sentences(&word, &mut words) {
+                        continue;
+                    }
+                    words.push(word);
                 }
             }
         }
@@ -902,4 +907,105 @@ pub fn escape_text(text: &str) -> String {
         }
     }
     out
+}
+
+// Poppler can join adjacent Chinese source lines into one "word". Split
+// only full-em runs at sentence boundaries. Each fragment still has to
+// pass literal source matching and the round trip through SyncTeX.
+#[cfg(target_os = "macos")]
+fn plain_han(s: &str) -> bool {
+    s.contains(|c| matches!(c, '一'..='鿿'))
+        && s.chars().all(|c| {
+            matches!(
+                c,
+                '一'..='鿿' | '。' | '！' | '？' | '，' | '、' | '；' | '：'
+            )
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn split_sentences(word: &Word, output: &mut Vec<Word>) -> bool {
+    let [x, y, r, b] = word.bounds;
+    let ends = ['。', '！', '？'];
+    if !word.text.trim_end_matches(ends).contains(ends) || !plain_han(&word.text) {
+        return false;
+    }
+    let count = word.text.chars().count();
+    let advance = (r - x) / count as f32;
+    // Poppler reports the font's vertical extent. This is one em in
+    // Fandol Song and about 0.857 em in the system Songti SC.
+    if advance <= 0.
+        || ![1., 0.857]
+            .iter()
+            .any(|ratio| ((b - y) / advance - ratio).abs() < 0.02)
+    {
+        return false;
+    }
+    let mut left = x;
+    for part in word.text.split_inclusive(ends) {
+        let right = left + advance * part.chars().count() as f32;
+        output.push(Word {
+            text: part.into(),
+            bounds: [left, y, right, b],
+            block: word.block,
+            row: word.row,
+        });
+        left = right;
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+impl Page {
+    pub(crate) fn sentence_tail(&self, index: usize) -> Option<&Word> {
+        let first = self.words.get(index)?;
+        let next = self.words.get(index + 1)?;
+        (first.text.ends_with(['。', '！', '？'])
+            && plain_han(&first.text)
+            && plain_han(&next.text)
+            && (first.block, first.row) == (next.block, next.row)
+            && first.bounds[2] == next.bounds[0]
+            && first.bounds[1] == next.bounds[1]
+            && first.bounds[3] == next.bounds[3])
+            .then_some(next)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn joined_sentence(
+    text: &str,
+    line: usize,
+    page: &Page,
+    index: usize,
+) -> Option<Range<usize>> {
+    if line < 2 {
+        return None;
+    }
+    let first = page.words.get(index)?;
+    if !plain_han(&first.text) {
+        return None;
+    }
+    // An untitled draft may end directly after its last sentence. In
+    // that case LuaTeX-ja attributes the row to the document terminator.
+    let line = if text[line_range(text, line)?].trim() == r"\end{document}" {
+        let previous = line_range(text, line - 1)?;
+        if text[previous.clone()] == first.text && locate(text, line - 1, page, index)? == previous
+        {
+            return Some(previous);
+        }
+        line - 1
+    } else {
+        line
+    };
+    let next = page.sentence_tail(index)?;
+    let before = line_range(text, line - 1)?;
+    let after = line_range(text, line)?;
+    if text[before.clone()] != first.text
+        || text[after.clone()] != next.text
+        || locate(text, line, page, index + 1)? != after
+        || locate(text, line - 1, page, index)? != before
+    {
+        return None;
+    }
+    Some(before)
 }

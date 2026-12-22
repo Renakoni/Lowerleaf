@@ -20,13 +20,27 @@ impl Template {
             Self::Typst => Text::TypstSource.get(),
             Self::Blank => include_str!("blank.tex"),
         };
-        #[cfg(target_os = "linux")]
-        if self != Self::Typst {
-            // Use the font set supplied by the installed version of ctex.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self == Self::Blank {
+            // Use ctex's native fonts even on TeX Live without Fandol.
             return source.replace(",fontset=fandol", "").into();
-        } else if let Some(font) = crate::platform::linux::chinese_font() {
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(font) = crate::platform::linux::chinese_font() {
             let name = serde_json::to_string(&font.family).unwrap();
             return source.replace(r#""Microsoft YaHei""#, &name).into();
+        }
+        #[cfg(target_os = "macos")]
+        if self == Self::Typst {
+            static FAMILY: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+            let family = FAMILY.get_or_init(|| {
+                if crate::platform::mac_font::ping_fang().is_some() {
+                    "PingFang SC"
+                } else {
+                    "Heiti SC"
+                }
+            });
+            return source.replace("Microsoft YaHei", family).into();
         }
         source.into()
     }
@@ -495,8 +509,7 @@ fn unpack(path: &Path, root: &Path, overleaf: bool) -> Result<()> {
     if overleaf {
         super::overleaf::check_size(&mut archive)?;
     }
-    #[cfg(windows)]
-    let mut available = crate::platform::windows::free_space(root);
+    let mut available = crate::platform::free_space(root);
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
         let relative = entry.enclosed_name().context("ZIP 中含有不安全的路径")?;
@@ -538,7 +551,6 @@ fn unpack(path: &Path, root: &Path, overleaf: bool) -> Result<()> {
             continue;
         }
         let expected = entry.size();
-        #[cfg(windows)]
         if let Some(space) = &mut available {
             *space = space
                 .checked_sub(expected)

@@ -102,11 +102,11 @@ pub fn edit(
                                 None
                             };
                             envs.push((name, id));
-                        } else if envs.last().is_some_and(|&(top, _)| top == name) {
-                            if let Some((_, Some(id))) = envs.pop() {
-                                lists[id].closing = start..start + raw.len();
-                                lists[id].simple &= standalone;
-                            }
+                        } else if envs.last().is_some_and(|&(top, _)| top == name)
+                            && let Some((_, Some(id))) = envs.pop()
+                        {
+                            lists[id].closing = start..start + raw.len();
+                            lists[id].simple &= standalone;
                         }
                         skip = raw.len() - rest.len();
                     } else if cmd == "item" && depth == 0 {

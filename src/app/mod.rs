@@ -10,6 +10,8 @@ mod export;
 mod frame;
 mod groups;
 pub(crate) mod insert;
+#[cfg(target_os = "macos")]
+mod mac_menu;
 mod menus;
 mod navigator;
 #[cfg(windows)]
@@ -66,6 +68,8 @@ enum Info {
     Properties(&'static str),
 }
 pub struct App {
+    #[cfg(target_os = "macos")]
+    mac_menu: mac_menu::Menu,
     pub(crate) editor: Option<Editor>,
     view: View,
     groups: groups::Groups,
@@ -117,6 +121,8 @@ impl App {
     fn with_preferences(entry: Option<Next>, prefs: Preferences) -> impl FnOnce(&Gui) -> Self {
         prefs.language.activate();
         let mut app = Self {
+            #[cfg(target_os = "macos")]
+            mac_menu: Default::default(),
             editor: None,
             view: View::Source,
             groups: Default::default(),
@@ -294,6 +300,11 @@ impl App {
     }
     fn request(&mut self, action: Next, ctx: &Gui) -> Result<()> {
         if let Some(e) = &mut self.editor {
+            #[cfg(target_os = "macos")]
+            if e.composing {
+                crate::platform::macos::prompt_for_input();
+                return Ok(());
+            }
             if e.needs_name() {
                 self.next = Some(action);
                 return Ok(());
@@ -304,6 +315,16 @@ impl App {
     }
     fn record(&mut self, result: Result<()>) {
         if let Err(err) = result {
+            // The conflict bar already offers both recovery actions. A
+            // second message would outlive the conflict after a reload.
+            if self.editor.as_ref().is_some_and(|e| e.conflict)
+                && matches!(
+                    err.downcast_ref::<Text>(),
+                    Some(Text::Conflict | Text::ResolveDisk)
+                )
+            {
+                return;
+            }
             self.message = Some(format!("{err:#}"));
         }
     }

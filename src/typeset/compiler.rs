@@ -452,7 +452,7 @@ impl Compiler {
         if undo.is_some() {
             prior_state = Output::Complete;
         }
-        let interruptible = cfg!(any(windows, target_os = "linux"))
+        let interruptible = cfg!(any(windows, target_os = "linux", target_os = "macos"))
             && prior_state != Output::Unchecked
             && if text_edit {
                 !same_text || prior_state == Output::Restored
@@ -495,7 +495,7 @@ impl Compiler {
                 let _ = super::texlive::text_extractor();
             });
         }
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if revisit
             && !inputs.reads_file_details()
             && proof_key.is_file()
@@ -854,7 +854,7 @@ impl Compiler {
             ) {
                 edition.proof_key = Some(key);
                 let _ = fs::write(proof_key, key);
-                #[cfg(any(windows, target_os = "linux"))]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 if !edition.reads_file_details {
                     edition.remember_words(&self.mirror, key);
                 }
@@ -918,13 +918,7 @@ fn checkpoint(output: &Path, share_pdf: Option<&Path>) -> Result<Checkpoint> {
 }
 
 fn checkpoint_in(output: &Path, dir: TempDir, share_pdf: Option<&Path>) -> Result<Checkpoint> {
-    #[cfg(windows)]
-    let mut left =
-        crate::platform::windows::free_space(dir.path()).map_or(u64::MAX, |free| free / 2);
-    #[cfg(target_os = "linux")]
-    let mut left = crate::platform::linux::free_space(dir.path()).map_or(u64::MAX, |free| free / 2);
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let mut left = u64::MAX;
+    let mut left = crate::platform::free_space(dir.path()).map_or(u64::MAX, |free| free / 2);
     let mut files = Vec::new();
     for entry in output_entries(output) {
         let file = entry?;
@@ -1135,9 +1129,9 @@ impl Inputs {
     ) -> Result<[u8; 32]> {
         use sha2::Digest;
         let mut key = self.proof_state(driver, pdf, index, shared)?;
-        // On Linux a different system installation or user tree can shadow
+        // On Unix a different system installation or user tree can shadow
         // recorded files even while every old input is still on disk.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         for name in [
             "HOME",
             "PATH",
@@ -1214,7 +1208,7 @@ impl Inputs {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn cached_pass(pdf: &Path, inputs: &Inputs, engine: &str, stamp: &Path) -> Option<PassFiles> {
     let saved = fs::read(stamp).ok()?;
     let mut pass = PassFiles::read(pdf);
@@ -1656,8 +1650,11 @@ Initial text.\newpage \input{extra}
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "linux"))]
-#[cfg_attr(target_os = "linux", ignore = "requires pdfLaTeX and Poppler")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "macos"),
+    ignore = "requires pdfLaTeX and Poppler"
+)]
 #[test]
 fn a_completed_but_superseded_edition_cannot_seed_the_next_save() -> Result<()> {
     let root = tempdir()?;

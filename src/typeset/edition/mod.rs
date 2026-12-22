@@ -84,7 +84,7 @@ type PageWords = (usize, mpsc::Receiver<(usize, Page)>);
 // alongside verification. Only a validated snapshot reaches the editor.
 pub(super) struct Snapshot<'a> {
     pdf_file: &'a Path,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     mirror: &'a Path,
     dir: Arc<TempDir>,
     pdf: PathBuf,
@@ -120,7 +120,7 @@ impl<'a> Snapshot<'a> {
         .context("PDF 已生成，无法建立 SyncTeX 源码索引")?;
         Ok(Self {
             pdf_file,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             mirror,
             dir,
             pdf,
@@ -205,7 +205,7 @@ pub struct Edition {
     pub(super) converted: Vec<(PathBuf, Arc<TempDir>)>,
     type_one: Vec<PathBuf>,
     pub(super) roman_fonts: (bool, bool),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) cjk_fontset: Option<&'static str>,
     pub(super) contexts: HashMap<(usize, usize), context::Paragraph>,
     pub(super) vertical: vertical::Vertical,
@@ -295,7 +295,7 @@ impl Edition {
     }
 
     // LuaTeX can record a cached font instead of the original OpenType file.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn cjk_fontset(files: &str) -> Option<&'static str> {
         let mut found = None;
         for path in files.lines().filter_map(|s| s.strip_prefix("INPUT ")) {
@@ -323,7 +323,7 @@ impl Edition {
     ) -> Result<Self> {
         let Snapshot {
             pdf_file,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             mirror,
             dir,
             pdf,
@@ -349,12 +349,12 @@ impl Edition {
             .filter(|doc| doc.load_time.get().is_none_or(|&t| t < doc.text_time / 2))
             .map(|doc| (doc.pdf.as_path(), doc.pages.as_slice()));
         let started = Instant::now();
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let cached = pass.verified.and_then(|key| {
             let bytes = fs::read(mirror.with_file_name("words-v1")).ok()?;
             mapping::saved_words(&bytes, key)
         });
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let cached = None;
         let mut shared = pass.environment;
         let (pages, elapsed) = if let Some(map) = cached {
@@ -375,7 +375,7 @@ impl Edition {
                 )
             });
             let pages = pages.context("PDF 已生成，无法提取文字坐标")?;
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if let Some(key) = pass.verified {
                 let _ = fs::write(
                     mirror.with_file_name("words-v1"),
@@ -414,7 +414,7 @@ impl Edition {
             shared,
             converted: Vec::new(),
             roman_fonts: Self::roman_fonts(driver, files, &type_one),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             cjk_fontset: Self::cjk_fontset(files),
             contexts: context::read(pdf_file, driver),
             vertical: vertical::Vertical::read(pdf_file),
@@ -447,7 +447,7 @@ impl Edition {
             sync,
         })
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(super) fn remember_words(&self, mirror: &Path, key: [u8; 32]) {
         let _ = fs::write(
             mirror.with_file_name("words-v1"),

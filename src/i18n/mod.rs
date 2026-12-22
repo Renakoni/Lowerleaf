@@ -64,6 +64,13 @@ macro_rules! labels {
     }
 }
 
+// Keep the message identity when returning a localized error via anyhow.
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.get())
+    }
+}
+
 // Named arguments let each locale use its own word order. Rust checks both
 // formats and the call sites without parsing templates on the editing path.
 macro_rules! messages {
@@ -337,7 +344,6 @@ labels! {
     Fixed => "固定比例", "Custom";
     ResetAppearance => "恢复默认外观", "Reset appearance";
     SaveConfirmation => "手动保存后显示提示", "Show a message after saving";
-    SaveConfirmationHint => "按 Ctrl+S 保存已有文件时显示提示。自动保存保持安静。", "Show a message when you save an existing file with Ctrl+S. Autosave stays silent.";
     NoticeDuration => "提示停留时间", "Message duration";
     NoticeHint => "适用于保存提示。错误和冲突会一直显示到处理完成。", "Applies to save messages. Errors and conflicts remain visible until resolved.";
     SecondsUnit => " 秒", " s";
@@ -349,7 +355,6 @@ labels! {
     AddShortcut => "添加快捷键", "Add shortcut";
     RecordShortcut => "请按快捷键", "Press keys";
     EditShortcut => "按新组合键更改，退格键移除，Esc 取消。", "Press new keys to change, Backspace to remove or Esc to cancel.";
-    InvalidShortcut => "请使用 Ctrl 加字母或数字，或一个未占用的功能键。", "Use Ctrl with a letter or digit, or an available function key.";
     CurrentProject => "当前工程", "Current project";
     PreviewTarget => "预览文稿", "Preview target";
     SelectTarget => "请选择可排版的文稿", "Select a document to preview";
@@ -371,11 +376,9 @@ labels! {
     GitHint => "版本历史使用本机安装的 Git。", "Version history uses Git installed on this computer.";
     GitMissing => "未检测到 Git，请检查安装目录和 PATH。", "Git not found. Check the installation and PATH.";
     CheckUpdates => "检查更新", "Check for updates";
-    UpdateHint => "手动查询 GitHub 上的最新正式版。下载和安装由你决定。", "Check GitHub for the latest stable release. You choose when to download and install it.";
     CurrentVersion => "当前版本", "Installed version";
     Support => "项目与反馈", "Project and support";
     ProgramLocation => "打开程序位置", "Show in folder";
-    AppUpToDate => "已是最新正式版", "Up to date";
     UpdateFailed => "暂时无法检查更新，可以直接查看发布页。", "Could not check for updates. You can still visit the releases page.";
     ReleaseNotes => "发布记录", "Release notes";
     ProjectPage => "项目主页", "Project website";
@@ -455,7 +458,6 @@ labels! {
     FileType => "请选择支持的工程源文件或资源类型", "Choose a supported source file or asset";
     AlreadyExists => "同名文件已存在", "A file with this name already exists";
     ProjectFiles => "工程文件", "Project files";
-    ProjectSearchHint => "工程搜索 · Ctrl+Shift+F", "Search project · Ctrl+Shift+F";
     InfoLogs => "信息与日志", "Info and logs";
     NewFileMenu => "新建文件…", "New file…";
     ImportFileMenu => "导入文件…", "Import file…";
@@ -466,7 +468,6 @@ labels! {
     Outline => "文档大纲", "Outline";
 
     // Find and replace
-    ExpandReplace => "展开替换  Ctrl+H", "Show replace  Ctrl+H";
     ExpandProjectReplace => "展开工程替换", "Show project replace";
     CollapseReplace => "收起替换", "Hide replace";
     PreviousMatch => "上一个匹配项  Shift+Enter", "Previous match  Shift+Enter";
@@ -474,7 +475,6 @@ labels! {
     CloseEsc => "关闭  Esc", "Close  Esc";
     FindInSelection => "在选定内容中查找", "Find in selection";
     ReplaceOne => "替换当前  Enter", "Replace  Enter";
-    ReplaceAllHint => "全部替换  Ctrl+Alt+Enter", "Replace all  Ctrl+Alt+Enter";
     MatchCase => "区分大小写", "Match case";
     WholeWords => "全字匹配", "Whole words";
     UseRegex => "使用正则表达式", "Use regular expression";
@@ -488,7 +488,6 @@ labels! {
     Find => "查找", "Find";
     ProjectReplace => "工程替换", "Replace in project";
     Deletion => "（删除）", "(delete)";
-    ConfirmReplace => "确认后将保存修改。可在各文件中分别按 Ctrl+Z 撤销。", "Confirm to save the changes. Use Ctrl+Z in each file to undo.";
     ReplaceAll => "全部替换", "Replace all";
     FinishEditingFirst => "请先完成编辑", "Finish editing first";
     ReloadFailed => "工程替换完成，重新载入失败", "Replacement finished, but the project could not reload";
@@ -502,7 +501,6 @@ labels! {
     Drawing => "正在绘制页面…", "Rendering page…";
     ReplacePaste => "粘贴替换", "Paste over selection";
     DeleteSelection => "删除选区", "Delete selection";
-    AutoCompileHint => "关闭后继续自动保存，用 Ctrl+Enter 更新预览", "When off, autosave stays on. Press Ctrl+Enter to update the preview.";
     CompilerSettings => "编译器设置…", "Compiler settings…";
     WaitingExternal => "等待载入外部更改", "Waiting for external changes";
     ResolveConflict => "请先处理磁盘冲突", "Resolve the file conflict first";
@@ -510,7 +508,6 @@ labels! {
     LastFailed => "上次排版失败", "Last compilation failed";
     Queued => "等待编译", "Waiting to compile";
     UpToDate => "预览已更新", "Preview up to date";
-    CompilePreview => "编译并预览  Ctrl+Enter", "Compile and preview  Ctrl+Enter";
     CompileOptions => "编译选项", "Compile options";
     SelectPreview => "请从源码标签栏选择预览文稿", "Choose a document to preview in the source tab bar";
     PackagesMissing => "文稿依赖尚未缓存的 Typst 包。", "This document needs Typst packages that are not cached locally.";
@@ -542,8 +539,6 @@ labels! {
     PreviousPage => "上一页", "Previous page";
     ExportAccepted => "导出已接受稿 PDF", "Export accepted PDF";
     ExportPdfButton => "导出 PDF", "Export PDF";
-    ZoomInHint => "放大  Ctrl++", "Zoom in  Ctrl++";
-    ZoomOutHint => "缩小  Ctrl+-", "Zoom out  Ctrl+-";
     ApplyZoom => "应用", "Apply";
     FitWholePage => "适合整页", "Fit page";
     WaitToPresent => "请先完成编辑并等待排版完成", "Finish editing and wait for compilation";
@@ -676,7 +671,6 @@ labels! {
     // Editor status
     ChooseChapterOwner => "请选择此章节所属的 LaTeX 文稿", "Choose the LaTeX document that contains this chapter";
     TargetMissing => "所选文稿已移走或不可用", "The selected document moved or is unavailable";
-    SavedManual => "修改已保存，按 Ctrl+Enter 排版", "Saved. Press Ctrl+Enter to compile.";
     Updated => "已更新", "Updated";
     ChoosePdf => "请选择 .pdf 文件", "Choose a .pdf file";
     ExportAfterBuild => "等待当前稿件完成排版后再导出", "Wait for compilation to finish before exporting";
@@ -697,7 +691,6 @@ labels! {
     ChangeAccepted => "已接受段落修改", "Paragraph change accepted";
     ChangeRejected => "已拒绝段落修改", "Paragraph change rejected";
     SavedCompiling => "已保存，正在排版", "Saved. Compiling…";
-    SavedWaiting => "已保存，按 Ctrl+Enter 排版", "Saved. Press Ctrl+Enter to compile.";
     FinishPage => "请先提交或取消页面文字", "Finish or cancel the page edit first";
     LoadedDisk => "已载入磁盘版本", "Loaded from disk";
     ConvertingEps => "正在转换 EPS 插图", "Converting EPS images";
@@ -743,7 +736,6 @@ labels! {
     DecimalEngine => "文档类按小数字号生成传统数学字体名，优先选择 pdfLaTeX。", "pdfLaTeX works best with this class’s legacy math font naming.";
     TraditionalEngine => "按传统 T1 字体编码优先选择 pdfLaTeX。", "pdfLaTeX is preferred for T1 encoding.";
     DefaultEngine => "主文件未指定引擎，默认使用 LuaLaTeX。", "No compiler specified. Using LuaLaTeX.";
-    TypstEngineMissing => "找不到 Typst 引擎，请检查 engine/bin 目录或运行 cargo build --locked --workspace --release。", "Typst worker missing. Check engine/bin or run cargo build --locked --workspace --release.";
 
     // Dialog details
     SettingsFolderMissing => "找不到用户设置目录", "Could not find the settings folder";
@@ -751,7 +743,43 @@ labels! {
     Chinese => "简体中文", "简体中文";
     English => "English", "English";
 
-    #[cfg(target_os = "linux")] {
+    #[cfg(target_os = "macos")] {
+        UpdateHint => "手动查询适合这台 Mac 的版本，包含预发布版。", "Check GitHub for builds for this Mac, including previews.";
+        AppUpToDate => "已是最新的 Mac 版本", "This Mac build is up to date";
+        NoMacRelease => "暂无适合这台 Mac 的版本。", "No download for this Mac is available yet.";
+        TypstEngineMissing => "找不到 Typst 工作进程。请重新安装完整的 Lowerleaf.app，或从源码构建整个工作区。", "Typst worker missing. Reinstall the complete Lowerleaf.app or build the whole workspace.";
+        SaveConfirmationHint => "按 ⌘S 保存已有文件时显示提示。自动保存保持安静。", "Show a message when you save an existing file with ⌘S. Autosave stays silent.";
+        InvalidShortcut => "请使用 ⌘ 加字母或数字，或一个未占用的功能键。", "Use ⌘ with a letter or digit, or an available function key.";
+        ProjectSearchHint => "工程搜索 · ⇧⌘F", "Search project · ⇧⌘F";
+        ExpandReplace => "展开替换  ⌥⌘F", "Show replace  ⌥⌘F";
+        ReplaceAllHint => "全部替换  ⌥⌘↩", "Replace all  ⌥⌘↩";
+        ConfirmReplace => "确认后将保存修改。可在各文件中分别按 ⌘Z 撤销。", "Confirm to save the changes. Use ⌘Z in each file to undo.";
+        AutoCompileHint => "关闭后继续自动保存，用 ⌘↩ 更新预览", "When off, autosave stays on. Press ⌘↩ to update the preview.";
+        CompilePreview => "编译并预览  ⌘↩", "Compile and preview  ⌘↩";
+        ZoomInHint => "放大  ⌘+", "Zoom in  ⌘+";
+        ZoomOutHint => "缩小  ⌘−", "Zoom out  ⌘−";
+        SavedManual => "修改已保存，按 ⌘↩ 排版", "Saved. Press ⌘↩ to compile.";
+        SavedWaiting => "已保存，按 ⌘↩ 排版", "Saved. Press ⌘↩ to compile.";
+    }
+    #[cfg(not(target_os = "macos"))] {
+        UpdateHint => "手动查询 GitHub 上的最新正式版。下载和安装由你决定。", "Check GitHub for the latest stable release. You choose when to download and install it.";
+        AppUpToDate => "已是最新正式版", "Up to date";
+        TypstEngineMissing => "找不到 Typst 引擎，请检查 engine/bin 目录或运行 cargo build --locked --workspace --release。", "Typst worker missing. Check engine/bin or run cargo build --locked --workspace --release.";
+        SaveConfirmationHint => "按 Ctrl+S 保存已有文件时显示提示。自动保存保持安静。", "Show a message when you save an existing file with Ctrl+S. Autosave stays silent.";
+        InvalidShortcut => "请使用 Ctrl 加字母或数字，或一个未占用的功能键。", "Use Ctrl with a letter or digit, or an available function key.";
+        ProjectSearchHint => "工程搜索 · Ctrl+Shift+F", "Search project · Ctrl+Shift+F";
+        ExpandReplace => "展开替换  Ctrl+H", "Show replace  Ctrl+H";
+        ReplaceAllHint => "全部替换  Ctrl+Alt+Enter", "Replace all  Ctrl+Alt+Enter";
+        ConfirmReplace => "确认后将保存修改。可在各文件中分别按 Ctrl+Z 撤销。", "Confirm to save the changes. Use Ctrl+Z in each file to undo.";
+        AutoCompileHint => "关闭后继续自动保存，用 Ctrl+Enter 更新预览", "When off, autosave stays on. Press Ctrl+Enter to update the preview.";
+        CompilePreview => "编译并预览  Ctrl+Enter", "Compile and preview  Ctrl+Enter";
+        ZoomInHint => "放大  Ctrl++", "Zoom in  Ctrl++";
+        ZoomOutHint => "缩小  Ctrl+-", "Zoom out  Ctrl+-";
+        SavedManual => "修改已保存，按 Ctrl+Enter 排版", "Saved. Press Ctrl+Enter to compile.";
+        SavedWaiting => "已保存，按 Ctrl+Enter 排版", "Saved. Press Ctrl+Enter to compile.";
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))] {
         ReadOnlySource => "源文件只读，请将草稿另存为新文件。", "This file is read-only. Save the draft under a new name.";
     }
 
@@ -838,10 +866,18 @@ messages! {
     print_failed(reason) => "打印未完成 · {reason}", "Printing failed · {reason}";
 }
 
+#[cfg(target_os = "macos")]
+messages! {
+    latest_release(version) => "最新的 Mac 版本为 {version}", "Latest Mac build · {version}";
+}
+#[cfg(not(target_os = "macos"))]
+messages! {
+    latest_release(version) => "最新正式版为 {version}", "Latest stable release · {version}";
+}
+
 messages! {
     discard_warning(name) => "放弃后，无法恢复对「{name}」的修改。", "Discarding will lose your edits to “{name}”.";
     shortcut_in_use(action) => "这个快捷键已用于「{action}」。", "Already used by {action}.";
-    latest_release(version) => "最新正式版为 {version}", "Latest stable release · {version}";
     change_compiler(file) => "将修改 {file} 的编译指令", "Will change the compiler directive in {file}";
     moved(path) => "文件或工程已移动：{path}", "File or project moved to {path}";
     bytes(size) => "UTF-8 · {size} 字节", "UTF-8 · {size} bytes";
@@ -866,7 +902,7 @@ messages! {
     insert_title(kind) => "插入{kind}", "Insert {kind}";
     insert_at(location, file, line) => "{location}  ·  {file}  ·  第 {line} 行", "{location}  ·  {file}  ·  Line {line}";
     load_package(name) => "未能定位主文件导言区，请在源码中加载 {name} 宏包", "Could not find the preamble. Load {name} in the source.";
-    replaced(n) => "已替换 {n} 处 · Ctrl+Z 撤销", "Replacements {n} · Ctrl+Z to undo";
+
     matches(files, count) => "{files} 个文件 · {count} 个匹配项", "Files {files} · Matches {count}";
     file_matches(file, count) => "{file}   ·   {count} 处", "{file}   ·   Matches {count}";
     file_updated(file) => "{file} 已更新，请重新搜索", "{file} changed. Search again.";
@@ -879,7 +915,7 @@ messages! {
     slide(page, total) => "{page} / {total}     Esc 退出演示", "{page} / {total}     Esc to exit";
     original_source(file) => "原稿源码  {file}", "Original source  {file}";
     revision(file) => "源码修订 · {file}", "Source changes · {file}";
-    zoom_hint(percent) => "页面缩放  {percent}% · Ctrl + 滚轮", "Zoom  {percent}% · Ctrl + wheel";
+
     suggestion(detail) => "段落建议 · {detail}", "Suggestion · {detail}";
     duplicate_links(count) => "PDF 中有 {count} 个重复的链接目标，详见原始日志。", "Duplicate link destinations in the PDF ({count}). See Raw logs.";
     branch(name) => "分支  {name}", "Branch  {name}";
@@ -888,4 +924,15 @@ messages! {
     page_failed(page, e) => "PDF 已生成，无法绘制第 {page} 页：{e:#}", "PDF generated. Could not render page {page}. {e:#}";
     typst_warnings(count) => "Typst · 排版已更新，{count} 条警告", "Typst · Preview up to date · Warnings {count}";
     table_size(row, col) => "{row} 行 × {col} 列", "Rows {row} × Columns {col}";
+}
+
+#[cfg(target_os = "macos")]
+messages! {
+    zoom_hint(percent) => "页面缩放  {percent}% · 捏合或 ⌘ + 滚轮", "Zoom  {percent}% · Pinch or ⌘ + wheel";
+    replaced(n) => "已替换 {n} 处 · ⌘Z 撤销", "Replacements {n} · ⌘Z to undo";
+}
+#[cfg(not(target_os = "macos"))]
+messages! {
+    zoom_hint(percent) => "页面缩放  {percent}% · Ctrl + 滚轮", "Zoom  {percent}% · Ctrl + wheel";
+    replaced(n) => "已替换 {n} 处 · Ctrl+Z 撤销", "Replacements {n} · Ctrl+Z to undo";
 }

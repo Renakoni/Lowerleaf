@@ -1001,6 +1001,11 @@ impl Edition {
                     n
                 };
                 let range = word.and_then(|i| self.locate_word(rel, n, page, i));
+                // LuaTeX-ja reports the paragraph end for both sentences
+                // on one PDF row. Keep that line for forward verification.
+                #[cfg(target_os = "macos")]
+                let range =
+                    range.or_else(|| mapping::joined_sentence(text, n, &self.pages[page], word?));
                 if !places.iter().any(|h: &Hit| h.file == *rel && h.line == n) {
                     places.push(Hit {
                         file: rel.into(),
@@ -1078,6 +1083,15 @@ impl Edition {
             if let Some(candidate) = verified {
                 return Ok(candidate);
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(range) = &hit.range
+            && let Some(before) = self.inputs.texts[&hit.file].get(..range.start)
+            && before.ends_with('\n')
+        {
+            // The verified source sentence can precede the paragraph's
+            // SyncTeX endpoint by one or two physical lines.
+            hit.line = before.lines().count() + 1;
         }
         Ok(hit)
     }
@@ -1408,7 +1422,7 @@ pub(super) fn sync_index(
         {
             // LuaTeX can emit kern nodes with line zero and an unrelated tag.
             // SyncTeX skips character records, preserving the private copy's offsets.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if line[0] == b'k' && n == 0 {
                 line[0] = b'c';
                 continue;

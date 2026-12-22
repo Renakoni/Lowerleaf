@@ -92,6 +92,8 @@ pub(super) const SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 impl Item {
     pub(super) fn shortcut(self) -> Option<egui::KeyboardShortcut> {
         let (mods, key) = self.2.or(match self.1 {
+            #[cfg(target_os = "macos")]
+            Command::Text(Key::Y) => Some((SHIFT, Key::Z)),
             Command::Text(key) => Some((CTRL, key)),
             _ => None,
         })?;
@@ -99,8 +101,14 @@ impl Item {
     }
 
     pub(super) fn shortcut_text(self, ctx: &Gui) -> Option<String> {
-        self.shortcut()
-            .map(|key| ctx.format_shortcut(&key).replace("Comma", ","))
+        self.shortcut().map(|key| {
+            let label = ctx.format_shortcut(&key).replace("Comma", ",");
+            if cfg!(target_os = "macos") {
+                label.replace("Enter", "↩").replace("OpenBracket", "[")
+            } else {
+                label
+            }
+        })
     }
 
     pub(super) fn extra(self, prefs: &super::Preferences) -> Option<&str> {
@@ -270,6 +278,13 @@ const EDIT: &[Item] = &[
     Item(Text::SelectAll, Command::Text(Key::A), None),
     Item(Text::FinishEditing, Command::FinishEditing, None),
     Item(Text::FindInFile, Command::FindFile, Some((CTRL, Key::F))),
+    #[cfg(target_os = "macos")]
+    Item(
+        Text::FindReplace,
+        Command::Replace,
+        Some((CTRL.plus(Modifiers::ALT), Key::F)),
+    ),
+    #[cfg(not(target_os = "macos"))]
     Item(Text::FindReplace, Command::Replace, Some((CTRL, Key::H))),
     Item(Text::FindInProject, Command::Find, Some((SHIFT, Key::F))),
 ];
@@ -326,6 +341,9 @@ pub(super) const REVERSE: Item = Item(
 pub(super) const BACK: Item = Item(
     Text::Back,
     Command::Back,
+    #[cfg(target_os = "macos")]
+    Some((CTRL, Key::OpenBracket)),
+    #[cfg(not(target_os = "macos"))]
     Some((Modifiers::ALT, Key::ArrowLeft)),
 );
 pub(super) const COMPILE: Item = Item(Text::Recompile, Command::Compile, Some((CTRL, Key::Enter)));
@@ -482,7 +500,21 @@ pub(super) fn bindings(prefs: &super::Preferences) -> Vec<Binding> {
     keys
 }
 
+pub(super) fn display_chord(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        key.replace("Ctrl+Shift+", "⇧⌘").replace("Ctrl+", "⌘")
+    } else {
+        key.to_owned()
+    }
+}
+
 pub(super) fn assignable(mods: Modifiers, key: Key) -> bool {
+    #[cfg(target_os = "macos")]
+    if mods.ctrl
+        || (mods.command && !mods.shift && matches!(key, Key::H | Key::Q | Key::M | Key::Y))
+    {
+        return false;
+    }
     if mods.command && !mods.alt {
         return ((Key::A..=Key::Z).contains(&key) || (Key::Num0..=Key::Num9).contains(&key))
             && !(mods.shift && key == Key::Z);
@@ -507,6 +539,18 @@ pub(super) fn shortcut(events: &[egui::Event], keys: &[Binding]) -> Option<(usiz
             (*key == k && modifiers.matches_exact(mods)).then_some((index, cmd))
         })
     })
+}
+
+pub(super) fn recent_label(path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    let parent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .unwrap_or_default();
+    format!("{name}   ·   {}", parent.to_string_lossy())
 }
 
 impl App {
@@ -606,15 +650,7 @@ impl App {
                             return None;
                         }
                         for (i, path) in self.recent.iter().enumerate() {
-                            let name = path
-                                .file_name()
-                                .unwrap_or(path.as_os_str())
-                                .to_string_lossy();
-                            let parent = path
-                                .parent()
-                                .and_then(|p| p.file_name())
-                                .unwrap_or_default();
-                            let label = format!("{name}   ·   {}", parent.to_string_lossy());
+                            let label = recent_label(path);
                             if ui
                                 .add(egui::Button::new(label).truncate())
                                 .on_hover_text(crate::project::display_path(path))
@@ -689,7 +725,7 @@ impl App {
                     || matches!(item.1, Command::Sidebar) && self.prefs.sidebar,
             );
             if let Some(shortcut) = item.extra(&self.prefs) {
-                btn = btn.shortcut_text(shortcut);
+                btn = btn.shortcut_text(display_chord(shortcut));
             } else if let Some(shortcut) = item.shortcut_text(ui.ctx()) {
                 btn = btn.shortcut_text(shortcut);
             }
@@ -744,12 +780,14 @@ impl App {
                 MENUS
                     .iter()
                     .map(|&(name, key, _)| {
-                        ui.add(
+                        let button = ui.add(
                             egui::Button::new(RichText::new(name.get()).size(14.)).corner_radius(6),
-                        )
-                        .on_hover_ui(|ui| {
-                            ui.label(format!("Alt+{}", key.name()));
-                        })
+                        );
+                        if cfg!(target_os = "macos") {
+                            button
+                        } else {
+                            button.on_hover_text(format!("Alt+{}", key.name()))
+                        }
                     })
                     .collect::<Vec<_>>()
             })
@@ -767,7 +805,9 @@ impl App {
                         repeat: false,
                         modifiers,
                         ..
-                    } if modifiers.matches_exact(Modifiers::ALT) => Some(*key),
+                    } if !cfg!(target_os = "macos") && modifiers.matches_exact(Modifiers::ALT) => {
+                        Some(*key)
+                    }
                     _ => None,
                 })
             })

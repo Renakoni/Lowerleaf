@@ -438,7 +438,19 @@ impl Editor {
         {
             self.pending = false;
         }
-        self.inline = None;
+        // Saving closes the temporary line editor, including its local undo
+        // stack. Transfer the original source only after a successful write.
+        #[cfg(target_os = "macos")]
+        if let Some(edit) = self.inline.take()
+            && !cancel
+            && self.draft != edit.expected
+        {
+            self.applied_inline = Some((self.file.clone(), self.edit_epoch, edit.expected));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.inline = None;
+        }
         self.send_live(&self.file.clone(), &self.draft.clone());
         self.status = if self.reviewing {
             Text::SavedSuggestion.get()

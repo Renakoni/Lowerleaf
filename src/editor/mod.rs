@@ -30,6 +30,14 @@ use std::{
 type ParagraphImage = ([f32; 4], [f32; 4], preview::Patch);
 const SAVE_DELAY: Duration = Duration::from_millis(320);
 
+// TextEdit retains undo state by widget ID, even when the same file is
+// reopened. Never reuse history from an earlier document or disk revision.
+fn new_edit_epoch() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 fn wake_after(ctx: &Gui, delay: Duration) {
     // egui subtracts one frame from a delayed repaint.
     let frame = Duration::from_secs_f32(ctx.input(|i| i.predicted_dt));
@@ -64,6 +72,8 @@ pub struct Editor {
     pub block: Option<PaperBlock>,
     pub paper_cursor: bool,
     pub paper_splice: bool,
+    #[cfg(target_os = "macos")]
+    pub applied_inline: Option<(PathBuf, u64, String)>,
     pub jump: Option<Range<usize>>,
     next_caret: Option<NextCaret>,
     pub compilation: compilation::Compilation,
@@ -250,7 +260,7 @@ impl Editor {
                 session,
                 reviewing: false,
                 revisions: Revisions::default(),
-                edit_epoch: 0,
+                edit_epoch: new_edit_epoch(),
                 selected_change: None,
                 accepted_text: String::new(),
                 root,
@@ -262,6 +272,8 @@ impl Editor {
                 block: None,
                 paper_cursor: false,
                 paper_splice: false,
+                #[cfg(target_os = "macos")]
+                applied_inline: None,
                 jump: None,
                 next_caret: None,
                 compilation,
@@ -290,7 +302,7 @@ impl Editor {
         })
     }
     pub fn flush(&mut self) -> Result<()> {
-        ensure!(!self.conflict, Text::ResolveDisk.get());
+        ensure!(!self.conflict, Text::ResolveDisk);
         if self.inline.is_some() {
             self.apply()
         } else {
@@ -430,7 +442,7 @@ impl Editor {
         self.reviewing = active;
         self.clear_opening();
         self.revisions = set;
-        self.edit_epoch += 1;
+        self.edit_epoch = new_edit_epoch();
         self.selected_change = None;
         self.jump = None;
         self.next_caret = None;
@@ -468,7 +480,7 @@ impl Editor {
                 &fs::read_to_string(self.root.join(&change.file))?,
             );
         }
-        self.edit_epoch += 1;
+        self.edit_epoch = new_edit_epoch();
         self.selected_change = None;
         self.next_caret = None;
         self.jump = None;

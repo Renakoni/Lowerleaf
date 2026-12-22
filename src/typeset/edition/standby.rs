@@ -660,21 +660,15 @@ impl Warm {
     fn launch(&self, doc: Arc<Edition>, prefix: usize, labels: Option<Arc<Auxiliary>>) -> Pass {
         let (tx, ready) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let (root, main) = (self.root.clone(), self.main.clone());
-        let stop = cancel.clone();
         let armed = Arc::new(AtomicBool::new(false));
-        let notice = armed.clone();
+        let signals = PassSignals {
+            ready: tx,
+            stop: cancel.clone(),
+            armed: armed.clone(),
+        };
+        let (root, main) = (self.root.clone(), self.main.clone());
         thread::spawn(move || {
-            let result = prepare(
-                &doc,
-                &root,
-                &main,
-                prefix,
-                labels.as_deref(),
-                &stop,
-                tx,
-                notice,
-            );
+            let result = prepare(&doc, &root, &main, prefix, labels.as_deref(), signals);
             #[cfg(test)]
             if let Err(ref e) = result {
                 eprintln!("standby: {e:#}");
@@ -1816,16 +1810,26 @@ fn workspace(
     Ok((Arc::new(folder), figures))
 }
 
+struct PassSignals {
+    ready: mpsc::Sender<Ready>,
+    stop: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+}
+
 fn prepare(
     doc: &Edition,
     root: &Path,
     main: &Path,
     prefix: usize,
     labels: Option<&Auxiliary>,
-    stop: &AtomicBool,
-    tx: mpsc::Sender<Ready>,
-    armed: Arc<AtomicBool>,
+    signals: PassSignals,
 ) -> Result<()> {
+    let PassSignals {
+        ready: tx,
+        stop,
+        armed,
+    } = signals;
+    let stop = &*stop;
     let (folder, figures) = workspace(doc, root, main, labels, stop)?;
     let work = folder.path();
     let source = work.join(main);

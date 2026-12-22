@@ -4,7 +4,6 @@ use anyhow::{Context, Result, ensure};
 use std::{
     fs,
     path::Path,
-    process::Command,
     sync::{Arc, atomic::AtomicBool},
 };
 use typst_syntax::package::{PackageManifest, PackageSpec};
@@ -20,14 +19,13 @@ pub(super) fn pending(key: &str) -> Result<std::path::PathBuf> {
 }
 
 fn launch(entry: &Entry, origin: Option<String>, universe: bool) -> Result<Outcome> {
-    let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.arg("--template").arg(&entry.key);
+    let mut args = vec!["--template".as_ref(), entry.key.as_ref()];
     if universe {
-        cmd.arg("--init");
-    } else if let Some(id) = origin {
-        cmd.arg(id);
+        args.push("--init".as_ref());
+    } else if let Some(id) = &origin {
+        args.push(id.as_ref());
     }
-    cmd.spawn().context(Text::NewWindowFailed.get())?;
+    crate::platform::new_window(&args).context(Text::NewWindowFailed.get())?;
     Ok(Outcome::Opened)
 }
 

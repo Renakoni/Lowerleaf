@@ -93,14 +93,15 @@ pub fn reveal(path: &Path) -> Result<()> {
             .context("无法打开文件资源管理器")?;
     }
     #[cfg(target_os = "macos")]
-    crate::platform::command("open")
-        .arg("-R")
-        .arg(file)
-        .spawn()?;
+    crate::platform::launch(
+        crate::platform::command("/usr/bin/open")
+            .arg("-R")
+            .arg(file),
+    )?;
     #[cfg(not(any(windows, target_os = "macos")))]
-    crate::platform::command("xdg-open")
-        .arg(file.parent().context("缺少文件目录")?)
-        .spawn()?;
+    crate::platform::launch(
+        crate::platform::command("xdg-open").arg(file.parent().context("缺少文件目录")?),
+    )?;
     Ok(())
 }
 pub fn editable(path: &Path) -> bool {
@@ -506,7 +507,7 @@ impl Inputs {
 
     pub(crate) fn copy_asset(source: &Path, target: &Path) -> Result<()> {
         fs::copy(source, target)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::unix::fs::PermissionsExt;
             // The private copy must remain writable even for a read-only input.
@@ -612,19 +613,21 @@ fn mirror_follows_a_folder_replaced_by_a_source_file() -> Result<()> {
 
 pub fn save(path: &Path, previous: &str, next: &str) -> Result<()> {
     let permissions = fs::metadata(path)?.permissions();
-    // A writable directory permits renaming over a read-only source on Linux.
-    #[cfg(target_os = "linux")]
+    // A writable directory permits renaming over a read-only source on Unix.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     ensure!(
         !permissions.readonly() && rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_ok(),
         crate::i18n::Text::ReadOnlySource.get()
     );
     let mut temp = NamedTempFile::new_in(path.parent().context("缺少工程目录")?)?;
     temp.write_all(next.as_bytes())?;
-    temp.as_file().sync_all()?;
     fs::set_permissions(temp.path(), permissions)?;
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::copy_metadata(path, temp.as_file())?;
+    temp.as_file().sync_all()?;
     ensure!(
         fs::read(path)? == previous.as_bytes(),
-        "磁盘内容已改变，已保留你的草稿"
+        crate::i18n::Text::Conflict
     );
     #[cfg(windows)]
     {
@@ -637,7 +640,7 @@ pub fn save(path: &Path, previous: &str, next: &str) -> Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn saving_in_a_writable_directory_respects_source_permissions() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;

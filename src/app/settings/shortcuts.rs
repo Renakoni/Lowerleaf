@@ -131,7 +131,8 @@ impl Shortcuts {
                         | Command::Forward
                         | Command::Reverse
                 );
-                let extra = item.extra(prefs);
+                let display = item.extra(prefs).map(menus::display_chord);
+                let extra = display.as_deref();
                 if query.is_empty() && !self.expanded && !common && extra.is_none() {
                     continue;
                 }

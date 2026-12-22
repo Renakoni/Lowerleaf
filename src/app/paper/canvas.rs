@@ -1,4 +1,7 @@
-use super::{editing::edit_page, review::Sheet};
+use super::{
+    editing::{PageView, edit_page},
+    review::Sheet,
+};
 use crate::i18n::{self, Text};
 use crate::{
     app::{editing::View, preferences::Zoom, review::Review},
@@ -517,17 +520,13 @@ pub(super) fn show(
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
                 }
                 if i == e.page {
-                    edit_page(
-                        ui,
-                        e,
-                        view,
-                        format,
-                        &doc.pages[i],
-                        &paper.sheet,
+                    let surface = PageView {
+                        page: &doc.pages[i],
+                        sheet: &paper.sheet,
                         rect,
-                        response,
                         texture,
-                    )?;
+                    };
+                    edit_page(ui, e, view, format, surface, response)?;
                 }
                 if link.is_some() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

@@ -249,9 +249,17 @@ impl App {
         }
         if let Some(e) = &self.editor {
             let name = document_name(e);
+            let edited = e.needs_name() || e.dirty();
+            #[cfg(target_os = "macos")]
+            crate::platform::macos::represent(
+                (e.untitled.is_none() && !e.main.as_os_str().is_empty())
+                    .then(|| e.root.join(&e.main))
+                    .as_deref(),
+                edited,
+            );
             let title = format!(
                 "{}{} · Lowerleaf",
-                if e.needs_name() || e.dirty() {
+                if edited && !cfg!(target_os = "macos") {
                     "● "
                 } else {
                     ""

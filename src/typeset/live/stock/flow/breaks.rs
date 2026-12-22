@@ -111,14 +111,14 @@ pub(super) fn compose(
     let mut depth = 0i32;
     let mut best = i32::MAX;
     let mut chosen = None;
-    for i in 0..=rows.len() {
+    for (i, &gap) in gaps.get(..=rows.len())?.iter().enumerate() {
         let gap = if !first && i == 0 {
             Gap {
-                space: (m.top - rows[0].height).max(0),
+                space: (m.top - rows.first()?.height).max(0),
                 ..Gap::default()
             }
         } else {
-            gaps[i]
+            gap
         };
         if i > 0 && gap.cost < 10000 {
             let [prior, plus, minus] = gap.prior;

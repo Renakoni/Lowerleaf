@@ -35,15 +35,28 @@ pub(super) fn block_input(
     })
 }
 
+// Keep the displayed texture and its coordinate system together for hit testing.
+#[derive(Clone, Copy)]
+pub(super) struct PageView<'a> {
+    pub page: &'a Page,
+    pub sheet: &'a Sheet<'a>,
+    pub rect: Rect,
+    pub texture: egui::TextureId,
+}
+
 fn show_block(
     ui: &mut egui::Ui,
     e: &mut Editor,
-    sheet: &Sheet<'_>,
-    rect: Rect,
-    texture_id: egui::TextureId,
+    surface: PageView<'_>,
     pointer_on_page: bool,
     format: Option<Format>,
 ) -> bool {
+    let PageView {
+        sheet,
+        rect,
+        texture: texture_id,
+        ..
+    } = surface;
     let Some(mut b) = e.block.take() else {
         return false;
     };
@@ -120,12 +133,15 @@ pub(super) fn edit_page(
     e: &mut Editor,
     view: &mut View,
     format: Option<Format>,
-    page: &Page,
-    sheet: &Sheet<'_>,
-    rect: Rect,
+    surface: PageView<'_>,
     response: egui::Response,
-    texture: egui::TextureId,
 ) -> Result<()> {
+    let PageView {
+        page,
+        sheet,
+        rect,
+        texture,
+    } = surface;
     let whole = response.rect;
     let scale = sheet.scale;
     let id = inline_id(e);
@@ -141,7 +157,7 @@ pub(super) fn edit_page(
         doc.warm_navigation();
     }
     super::inline::start_block(ui, e, page, rect, id);
-    if show_block(ui, e, sheet, rect, texture, pointer_on_page, format) {
+    if show_block(ui, e, surface, pointer_on_page, format) {
         return Ok(());
     }
     let box_for = |w: &crate::typeset::mapping::Word| {
@@ -253,6 +269,38 @@ pub(super) fn edit_page(
                 sheet.paper_at(rect, page.words[edit.words.start].bounds[1]),
                 scale,
             );
+            #[cfg(target_os = "macos")]
+            let tail = if !edit.docked
+                && edit.words.len() == 1
+                && (edit.composing
+                    || edit.text != edit.proof_text
+                    || ui.input(|i| {
+                        i.events.iter().any(|event| {
+                            matches!(
+                                event,
+                                egui::Event::Text(_)
+                                    | egui::Event::Ime(egui::ImeEvent::Commit(_))
+                                    | egui::Event::Key {
+                                        key: egui::Key::Z | egui::Key::Y,
+                                        pressed: true,
+                                        ..
+                                    }
+                            )
+                        })
+                    }))
+                && let Some(next) = page.sentence_tail(edit.words.start)
+                && let Some(right) = page.input_right(edit.words.start..edit.words.end + 1)
+                && right > next.bounds[2]
+            {
+                // Reserve the whole neighbouring sentence while composing
+                // and until TeX replaces the row. Only its pixels move.
+                let tail = (next.bounds[2] - next.bounds[0]) * scale;
+                line.ink.max.x += tail;
+                line.field.max.x += (right - next.bounds[2]) * scale;
+                tail
+            } else {
+                0.
+            };
             if edit.docked {
                 line.field.max.x = (line.ink.right() + 20.)
                     .max(line.field.left() + 75.)
@@ -264,7 +312,10 @@ pub(super) fn edit_page(
                     .max_rect(line.field)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
                 |ui| {
-                    ui.shrink_clip_rect(line.field.union(line.ink).expand(1.));
+                    let clip = line.field;
+                    #[cfg(target_os = "macos")]
+                    let clip = Rect::from_min_max(clip.min, clip.max + vec2(tail, 0.));
+                    ui.shrink_clip_rect(clip.union(line.ink).expand(1.));
                     ui.spacing_mut().interact_size.y = line.field.height();
                     let opening = edit.caret.is_some();
                     (changed, enter, escape) = inline_input(
@@ -321,13 +372,44 @@ pub(super) fn edit_page(
         && hit.file == e.file
         && doc.inputs.texts.get(&hit.file) == Some(&e.draft)
     {
-        e.jump = hit
-            .range
-            .or_else(|| crate::typeset::mapping::line_range(&e.draft, hit.line));
+        #[cfg(target_os = "macos")]
+        if e.inline.is_none() && hit.range.is_none() {
+            // A formula is selectable in the source, never a writable PDF word.
+            e.paper_cursor = false;
+        }
+        e.jump = hit.range.or_else(|| navigation_line(&e.draft, hit.line));
         if e.jump.is_some() {
             *view = View::Split;
             ui.ctx().request_repaint();
         }
     }
     Ok(())
+}
+
+// TeX emits the display at its closing delimiter. For a single-line
+// expression, select its source on a double click without granting a
+// literal mapping to the typeset fraction or changing an edit range.
+fn navigation_line(text: &str, line: usize) -> Option<std::ops::Range<usize>> {
+    use crate::typeset::mapping::line_range;
+    let target = line_range(text, line)?;
+    #[cfg(target_os = "macos")]
+    if line > 2 {
+        let open = match text[target.clone()].trim() {
+            r"\]" => r"\[",
+            r"\end{equation}" => r"\begin{equation}",
+            r"\end{equation*}" => r"\begin{equation*}",
+            r"\end{displaymath}" => r"\begin{displaymath}",
+            _ => return Some(target),
+        };
+        if text[line_range(text, line - 2)?].trim() == open {
+            let body = line_range(text, line - 1)?;
+            let raw = &text[body.clone()];
+            let expression = raw.trim();
+            if !expression.is_empty() && !expression.starts_with('%') {
+                let start = body.start + raw.len() - raw.trim_start().len();
+                return Some(start..start + expression.len());
+            }
+        }
+    }
+    Some(target)
 }

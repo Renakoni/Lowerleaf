@@ -1,10 +1,5 @@
 use std::{path::PathBuf, sync::OnceLock};
 
-pub(crate) fn free_space(path: &std::path::Path) -> Option<u64> {
-    let stat = rustix::fs::statvfs(path).ok()?;
-    stat.f_bavail.checked_mul(stat.f_frsize)
-}
-
 pub(crate) struct ChineseFont {
     pub file: PathBuf,
     pub index: u32,

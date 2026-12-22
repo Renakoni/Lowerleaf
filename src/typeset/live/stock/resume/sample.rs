@@ -88,6 +88,9 @@ impl Sample {
         }
         if !p.header.contains(r"\LLphysical") {
             super::math::probes(&mut words);
+            if p.chinese && p.exe == "xelatex" {
+                words.push("$x$测".into());
+            }
         }
         self.words = words;
         let mut s = String::from(r"\LLsample{");
@@ -186,7 +189,8 @@ impl Sample {
         };
         // Older pages still cover prose and Latin formulas during warm-up.
         let refresh = !p.header.contains(r"\LLphysical")
-            && !data.words.iter().any(|w| w == r"$\scriptstyle \alpha$");
+            && (!data.words.iter().any(|w| w == r"$\scriptstyle \alpha$")
+                || (xe && p.chinese && !data.words.iter().any(|w| w == "$x$测")));
         Some((data.bank(xe, marks, rules)?, refresh))
     }
 

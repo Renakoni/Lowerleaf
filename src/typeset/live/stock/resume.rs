@@ -247,7 +247,22 @@ impl Bank {
                             gap[1] = (gap[1] - normal[1]).max(0.);
                         }
                     } else if prior != han {
-                        last.gap = Some(cross(part.len() == token.len())?);
+                        let space = part.len() == token.len();
+                        let mut gap = cross(space)?;
+                        // xeCJK can use the math font's interword skip after
+                        // an unspaced formula. Measure it in the same session.
+                        if self.xe
+                            && han
+                            && !space
+                            && token[..token.len() - part.len()].ends_with('$')
+                            && let (Some(pair), Some(x)) =
+                                (self.map.get("$x$测"), self.map.get("$x$"))
+                            && gap[0] > 0.
+                        {
+                            let ratio = (pair.width - x.width - model.width) as f32 / gap[0];
+                            gap = gap.map(|v| v * ratio);
+                        }
+                        last.gap = Some(gap);
                     } else if han && end {
                         last.penalty = 10000;
                         if !compact && !after {

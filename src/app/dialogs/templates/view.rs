@@ -177,17 +177,17 @@ impl Library {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 close = toolbar::icon_button(ui, Glyph::X, Text::Close.get()).clicked();
-                if self.zoom {
-                    if Icon::ZoomOut
+                let zoomed = self.zoom;
+                if zoomed
+                    && Icon::ZoomOut
                         .button(ui, "", Text::ZoomOut.get(), false)
                         .clicked()
-                    {
-                        self.zoom = false;
-                    }
-                    return;
+                {
+                    self.zoom = false;
                 }
                 #[cfg(windows)]
-                if self.source == Source::Overleaf
+                if !zoomed
+                    && self.source == Source::Overleaf
                     && let Some(a) = &self.account.current
                     && a.signed_in
                 {

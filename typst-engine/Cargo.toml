@@ -18,3 +18,6 @@ typst-kit = { version = "=0.15.1", features = ["embedded-fonts", "scan-fonts", "
 typst-render = "=0.15.1"
 typst-pdf = "=0.15.1"
 comemo = "0.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-text = "22"

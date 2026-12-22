@@ -179,6 +179,19 @@ impl Project {
                 }
             }
             self.fonts.extend(fonts::system());
+            #[cfg(target_os = "macos")]
+            if self
+                .fonts
+                .book()
+                .select_family("pingfang sc")
+                .next()
+                .is_none()
+                && let Some((bytes, index)) = crate::mac_font::ping_fang()
+                && let Some(font) = Font::new(Bytes::new(bytes), index)
+            {
+                let info = font.info().clone();
+                self.fonts.push((font, info));
+            }
             self.fonts.extend(fonts::embedded());
         }
         let mut previous = std::mem::take(&mut loader.inputs);

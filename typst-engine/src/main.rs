@@ -3,6 +3,9 @@
 mod band;
 #[path = "../../src/count.rs"]
 mod count;
+#[cfg(target_os = "macos")]
+#[path = "../../src/platform/mac_font.rs"]
+mod mac_font;
 mod protocol;
 mod warm;
 mod world;
@@ -121,7 +124,7 @@ impl Raster {
             }
             top = top.min(y);
             bottom = y + 1;
-            let delta = || a.chunks_exact(4).zip(b.chunks_exact(4));
+            let delta = || a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
             left = left.min(delta().position(|(x, y)| x != y).unwrap());
             right = right.max(self.width - delta().rev().position(|(x, y)| x != y).unwrap());
         }

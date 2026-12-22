@@ -112,6 +112,37 @@ pub(crate) fn fonts() -> &'static egui::FontDefinitions {
     FONTS.get_or_init(load_fonts)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn indexed_face((bytes, index): (Vec<u8>, u32)) -> egui::FontData {
+    let mut data = egui::FontData::from_owned(bytes);
+    data.index = index;
+    data
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn prefer_system_faces(
+    fonts: &mut egui::FontDefinitions,
+    dir: &std::path::Path,
+    body: &str,
+    code: &str,
+) {
+    for (name, family) in [
+        (body, FontFamily::Proportional),
+        (code, FontFamily::Monospace),
+    ] {
+        if let Ok(bytes) = fs::read(dir.join(name)) {
+            fonts
+                .font_data
+                .insert(name.into(), egui::FontData::from_owned(bytes).into());
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, name.into());
+        }
+    }
+}
+
 fn load_fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     #[cfg(windows)]
@@ -127,18 +158,20 @@ fn load_fonts() -> egui::FontDefinitions {
         ttf_parser::Face::parse(&bytes, font.index)
             .ok()?
             .glyph_index('中')?;
-        let mut data = egui::FontData::from_owned(bytes);
-        data.index = font.index;
-        Some(data)
+        Some(indexed_face((bytes, font.index)))
     });
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let system_font = [
         "/System/Library/Fonts/PingFang.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     ]
     .iter()
     .find_map(|path| fs::read(path).ok());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let system_font = crate::platform::mac_font::ping_fang()
+        .or_else(|| crate::platform::mac_font::face("STHeitiSC-Light"))
+        .map(indexed_face);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let system_font = system_font.map(egui::FontData::from_owned);
     let mut paper_fonts = Vec::new();
     #[cfg(windows)]
@@ -197,27 +230,33 @@ fn load_fonts() -> egui::FontDefinitions {
     #[cfg(windows)]
     if let Some(dir) = std::env::var_os("WINDIR") {
         let dir = std::path::Path::new(&dir).join("Fonts");
-        for (name, family) in [
-            ("segoeui.ttf", FontFamily::Proportional),
-            ("CascadiaMono.ttf", FontFamily::Monospace),
-        ] {
-            if let Ok(bytes) = fs::read(dir.join(name)) {
-                fonts
-                    .font_data
-                    .insert(name.into(), egui::FontData::from_owned(bytes).into());
-                fonts
-                    .families
-                    .get_mut(&family)
-                    .unwrap()
-                    .insert(0, name.into());
-            }
-        }
+        prefer_system_faces(&mut fonts, &dir, "segoeui.ttf", "CascadiaMono.ttf");
         for name in ["seguisb.ttf", "msyhbd.ttc"] {
             if let Ok(bytes) = fs::read(dir.join(name)) {
                 fonts
                     .font_data
                     .insert(name.into(), egui::FontData::from_owned(bytes).into());
                 heading.push(name.to_owned());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use crate::platform::mac_font::{face, outline};
+        prefer_system_faces(
+            &mut fonts,
+            std::path::Path::new("/System/Library/Fonts"),
+            "SFNS.ttf",
+            "Menlo.ttc",
+        );
+        let latin = outline("HelveticaNeue-Medium", 'A');
+        let chinese = face("PingFangSC-Semibold").or_else(|| face("STHeitiSC-Medium"));
+        for (name, face) in [("heading-latin", latin), ("heading-sc", chinese)] {
+            if let Some(data) = face {
+                fonts
+                    .font_data
+                    .insert(name.into(), indexed_face(data).into());
+                heading.push(name.into());
             }
         }
     }

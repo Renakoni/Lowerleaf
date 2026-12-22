@@ -93,7 +93,7 @@ fn launch(
     let log = tempfile::tempfile()?;
     let name = cmd.get_program().to_string_lossy().into_owned();
     // A converter spawned by TeX can keep the output pipe or workspace open.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let child = cmd
         .stdin(input)
@@ -177,7 +177,7 @@ impl Running {
 }
 
 fn terminate(child: &mut Child) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use rustix::process::{Pid, Signal, kill_process_group};
         let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
@@ -293,7 +293,7 @@ fn monitor<T: Send + 'static>(
             bail!("{name} 超时（已等待 {elapsed} 秒）");
         }
         if !progress() {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 terminate(child);
                 bail!("本次排版已被更新的稿件取代");
@@ -321,7 +321,7 @@ fn monitor<T: Send + 'static>(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn cancelling_a_pass_closes_the_helpers_output_pipe() -> Result<()> {
     use std::{io::BufRead, sync::mpsc, time::Duration};

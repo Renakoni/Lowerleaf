@@ -94,7 +94,11 @@ pub(super) fn page_view(
     {
         ui.centered_and_justified(|ui| {
             ui.weak(if e.has_target() {
-                "Ctrl + Enter"
+                if cfg!(target_os = "macos") {
+                    "⌘↩"
+                } else {
+                    "Ctrl + Enter"
+                }
             } else {
                 Text::SelectPreview.get()
             })

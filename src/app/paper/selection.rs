@@ -12,14 +12,14 @@ use eframe::egui::{self, Color32, Pos2, Rect, Ui};
 use std::{ops::Range, path::PathBuf};
 
 // Positions refer to PDF text, independent of the zoom and of editable TeX ranges.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Stop {
     page: usize,
     word: usize,
     character: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Selection {
     anchor: Stop,
     end: Stop,
@@ -51,11 +51,19 @@ impl Selection {
         bounds: impl Fn(usize, [f32; 4]) -> Rect,
     ) -> Option<Self> {
         let id = id.with(("selection", &doc.pdf));
-        let mut current = ui.data_mut(|d| {
-            let current = d.get_temp::<Self>(id);
-            d.remove::<Self>(id);
-            current
-        });
+        let mut current = ui.data_mut(|d| d.remove_temp::<Self>(id));
+        // Never apply a stale selection to a partially replaced set of page words.
+        if let Some(selection) = current
+            && ![selection.anchor, selection.end].iter().all(|stop| {
+                doc.pages
+                    .get(stop.page)
+                    .and_then(|page| page.words.get(stop.word))
+                    .is_some_and(|w| stop.character <= mapping::printed(&w.text).chars().count())
+            })
+        {
+            current = None;
+            e.paper_selection = None;
+        }
         let (pressed, down, released, pos, drag) = ui.input(|i| {
             let p = &i.pointer;
             (
@@ -90,7 +98,7 @@ impl Selection {
         }
         let hit = |pos: Pos2| -> Option<Stop> {
             let n = page_at(pos.y);
-            let page = &doc.pages[n];
+            let page = doc.pages.get(n)?;
             let (i, word) = page.words.iter().enumerate().min_by(|(_, a), (_, b)| {
                 let distance = |w: &Word| {
                     let r = bounds(n, w.bounds);
@@ -184,8 +192,7 @@ impl Selection {
         } else {
             page.words.len()
         };
-        for i in start..end {
-            let w = &page.words[i];
+        for (i, w) in page.words.iter().enumerate().take(end).skip(start) {
             let l = if n == a.page && i == a.word {
                 a.character
             } else {
@@ -207,8 +214,7 @@ impl Selection {
     fn source(&self, doc: &Edition) -> Result<(PathBuf, Range<usize>)> {
         let (a, b) = (self.anchor.min(self.end), self.anchor.max(self.end));
         let mut pieces = Vec::new();
-        for n in a.page..=b.page {
-            let page = &doc.pages[n];
+        for (n, page) in self.pages(doc) {
             self.each(n, page, |i, w, r| {
                 let folio = (w.bounds[1] > page.size[1] * 0.86
                     || w.bounds[3] < page.size[1] * 0.12)
@@ -254,11 +260,16 @@ impl Selection {
         Ok((file, start..end))
     }
 
+    fn pages<'a>(&self, doc: &'a Edition) -> impl Iterator<Item = (usize, &'a Page)> {
+        let (a, b) = (self.anchor.min(self.end), self.anchor.max(self.end));
+        doc.pages.iter().enumerate().take(b.page + 1).skip(a.page)
+    }
+
     fn text(&self, doc: &Edition) -> String {
         let mut text = String::new();
-        for n in self.anchor.page.min(self.end.page)..=self.anchor.page.max(self.end.page) {
+        for (n, page) in self.pages(doc) {
             let mut last = None;
-            self.each(n, &doc.pages[n], |_, w, range| {
+            self.each(n, page, |_, w, range| {
                 if !text.is_empty() {
                     match last {
                         Some((block, row, right)) if (block, row) == (w.block, w.row) => {

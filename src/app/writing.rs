@@ -143,6 +143,60 @@ pub(super) fn show_editor(
     out
 }
 
+// egui records the caret and text together. A jump to a diagnostic or
+// changing the selection can therefore leave extra, text-identical stops.
+// On macOS one Undo/Redo acts on the next edit, preserving its selection.
+pub(super) fn history(
+    state: &mut egui::text_edit::TextEditState,
+    text: String,
+    redo: bool,
+) -> Option<String> {
+    let mut undo = state.undoer();
+    let mut current = (state.cursor.char_range().unwrap_or_default(), text);
+    loop {
+        let (selection, next) = if redo {
+            undo.redo(&current)
+        } else {
+            undo.undo(&current)
+        }?;
+        if cfg!(target_os = "macos") && *next == current.1 {
+            current.0 = *selection;
+            continue;
+        }
+        let result = next.clone();
+        state.cursor.set_char_range(Some(*selection));
+        state.set_undoer(undo);
+        return Some(result);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn edit_history(ui: &Ui, id: Id, text: &mut String) -> bool {
+    use egui::{Event, Key, Modifiers};
+    let Some(redo) = ui.input_mut(|i| {
+        if i.events.iter().any(|e| matches!(e, Event::Ime(_))) {
+            return None;
+        }
+        if i.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z)
+            || i.consume_key(Modifiers::COMMAND, Key::Y)
+        {
+            return Some(true);
+        }
+        i.consume_key(Modifiers::COMMAND, Key::Z).then_some(false)
+    }) else {
+        return false;
+    };
+    let Some(mut state) = TextEdit::load_state(ui.ctx(), id) else {
+        return false;
+    };
+    let Some(value) = history(&mut state, text.clone(), redo) else {
+        return false;
+    };
+    *text = value;
+    state.store(ui.ctx(), id);
+    true
+}
+
 pub fn widget(
     ui: &mut Ui,
     text: &mut String,
@@ -156,6 +210,8 @@ pub fn widget(
     if focus || format.is_some() {
         ui.memory_mut(|m| m.request_focus(id));
     }
+    #[cfg(target_os = "macos")]
+    let restored = interactive && ui.memory(|m| m.has_focus(id)) && edit_history(ui, id, text);
     let mut inner = None;
     if let Some(f) = format {
         let count = text.chars().count();
@@ -238,6 +294,10 @@ pub fn widget(
         }
     };
     *text = buffer.0;
+    #[cfg(target_os = "macos")]
+    if restored {
+        out.response.mark_changed();
+    }
     if let Some(before) = before
         && out.response.changed()
         && let Some(after) = out.cursor_range

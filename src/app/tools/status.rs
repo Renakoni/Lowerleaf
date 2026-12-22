@@ -143,5 +143,14 @@ impl App {
             }
             label(ui, &i18n::line_column(line, column));
         }
+        // A top panel would move the editor away from the system candidate
+        // window. The hint lasts only until the preedit ends.
+        #[cfg(target_os = "macos")]
+        if crate::platform::macos::input_prompt(e.composing) {
+            let prompt = RichText::new(Text::FinishIme.get())
+                .size(13.)
+                .color(theme::colors(ui).green);
+            ui.add(egui::Label::new(prompt).truncate());
+        }
     }
 }

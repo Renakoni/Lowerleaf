@@ -138,6 +138,8 @@ impl Editor {
         };
         let raw = texts.get(file).cloned().unwrap_or_default();
         self.reload_buffer(file.clone(), raw)?;
+        // This adopts every chapter, including those in background tabs.
+        self.edit_epoch = super::new_edit_epoch();
         self.next_caret = None;
         self.jump = None;
         self.paper_selection = None;

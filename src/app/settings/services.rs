@@ -21,6 +21,8 @@ use eframe::egui::{self, RichText, Ui, vec2};
 use std::sync::{atomic::AtomicBool, mpsc};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(target_os = "macos")]
+const PREVIEW: Option<&str> = option_env!("LOWERLEAF_MACOS_PREVIEW");
 const SITE: &str = "https://github.com/Renakoni/Lowerleaf";
 
 #[derive(Default)]
@@ -367,9 +369,20 @@ impl Services {
         let colors = theme::colors(ui);
         #[cfg(windows)]
         let platform = "Windows x64";
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let platform = if cfg!(target_arch = "aarch64") {
+            "macOS arm64"
+        } else {
+            "macOS"
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
         let platform = std::env::consts::OS;
-        let signature = format!("Lowerleaf {VERSION} · {platform}");
+        #[cfg(target_os = "macos")]
+        let version =
+            PREVIEW.map_or_else(|| VERSION.to_owned(), |n| format!("{VERSION} Preview {n}"));
+        #[cfg(not(target_os = "macos"))]
+        let version = VERSION;
+        let signature = format!("Lowerleaf {version} · {platform}");
         let compact = ui.clip_rect().height() < 500.;
         if !compact {
             ui.add_space(8.);
@@ -401,7 +414,7 @@ impl Services {
                 ui.label(theme::title("Lowerleaf", 21.));
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("{VERSION}  ·  {platform}")).color(colors.muted),
+                        RichText::new(format!("{version}  ·  {platform}")).color(colors.muted),
                     );
                     let (glyph, hint) = if self.copied {
                         (Glyph::Check, Text::Copied)
@@ -421,7 +434,7 @@ impl Services {
                         Text::ProgramLocation.get(),
                     )))
                     .clicked()
-                    && let Err(error) = std::env::current_exe()
+                    && let Err(error) = platform::program_location()
                         .map_err(anyhow::Error::from)
                         .and_then(|path| crate::project::reveal(&path))
                 {
@@ -506,6 +519,12 @@ impl Services {
 }
 
 fn check_update() -> Result<String> {
+    // GitHub's latest endpoint omits previews and may lead to Windows-only
+    // binaries. Match a published download for this Mac before reporting it.
+    #[cfg(target_os = "macos")]
+    let url = "https://api.github.com/repos/Renakoni/Lowerleaf/releases?per_page=100";
+    #[cfg(not(target_os = "macos"))]
+    let url = "https://api.github.com/repos/Renakoni/Lowerleaf/releases/latest";
     let output = platform::curl()
         .context(Text::UpdateFailed.get())?
         .args([
@@ -516,7 +535,7 @@ fn check_update() -> Result<String> {
             "12",
             "--user-agent",
             "Lowerleaf",
-            "https://api.github.com/repos/Renakoni/Lowerleaf/releases/latest",
+            url,
         ])
         .output()
         .ok()
@@ -524,12 +543,53 @@ fn check_update() -> Result<String> {
         .context(Text::UpdateFailed.get())?;
     let response: serde_json::Value =
         serde_json::from_slice(&output.stdout).context(Text::UpdateFailed.get())?;
-    let tag = response["tag_name"]
-        .as_str()
-        .context(Text::UpdateFailed.get())?;
-    Ok(if tag.trim_start_matches('v') == VERSION {
+    #[cfg(not(target_os = "macos"))]
+    let (tag, installed) = (
+        response["tag_name"]
+            .as_str()
+            .context(Text::UpdateFailed.get())?,
+        VERSION,
+    );
+    #[cfg(target_os = "macos")]
+    let (tag, installed) = {
+        let releases = response.as_array().context(Text::UpdateFailed.get())?;
+        let Some(tag) = mac_release(releases) else {
+            return Ok(Text::NoMacRelease.get().into());
+        };
+        let installed =
+            PREVIEW.map_or_else(|| VERSION.to_owned(), |n| format!("{VERSION}-macos.{n}"));
+        (tag, installed)
+    };
+    Ok(if tag.trim_start_matches('v') == installed {
         Text::AppUpToDate.get().to_owned()
     } else {
         i18n::latest_release(tag)
     })
+}
+
+#[cfg(target_os = "macos")]
+fn mac_release(releases: &[serde_json::Value]) -> Option<&str> {
+    let arch = if cfg!(target_arch = "aarch64") {
+        "-macos-arm64"
+    } else {
+        "-macos-x86_64"
+    };
+    releases
+        .iter()
+        .filter_map(|release| {
+            let published = release["published_at"].as_str()?;
+            let tag = release["tag_name"].as_str()?;
+            release["assets"]
+                .as_array()?
+                .iter()
+                .any(|asset| {
+                    asset["name"].as_str().is_some_and(|name| {
+                        (name.contains(arch) || name.contains("-macos-universal"))
+                            && (name.ends_with(".dmg") || name.ends_with(".zip"))
+                    })
+                })
+                .then_some((published, tag))
+        })
+        .max()
+        .map(|(_, tag)| tag)
 }

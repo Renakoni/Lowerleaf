@@ -230,7 +230,9 @@ impl PaperLine {
             erase.min.x = self.field.left() + left;
         }
         let mut shapes = vec![egui::Shape::rect_filled(erase, 0., Color32::WHITE)];
-        if last < row.glyphs.len() {
+        if last < row.glyphs.len()
+            || (cfg!(target_os = "macos") && self.ink.right() > self.field.left() + row.size.x + 1.)
+        {
             let mut tail = self.ink;
             tail.min.x = self.field.left() + right;
             let uv = |p| egui::Pos2::ZERO + (p - self.paper.min) / self.paper.size();
@@ -397,6 +399,10 @@ pub(super) fn inline_input(
         ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), ui.visuals().text_color()))
     };
     let text = candidate.as_mut().map_or(&mut edit.text, |c| &mut c.text);
+    #[cfg(target_os = "macos")]
+    let restored = !edit.composing
+        && ui.memory(|m| m.has_focus(id))
+        && crate::app::writing::edit_history(ui, id, text);
     let editor = egui::TextEdit::singleline(text)
         .font(font.clone())
         .layouter(&mut layout)
@@ -413,7 +419,10 @@ pub(super) fn inline_input(
     }
     // Keep the same TextEdit ID and caret when the replacement no longer
     // fits before the next printed run. The dock is drawn on the next frame.
-    if !edit.docked && out.response.changed() && out.galley.size().x > width {
+    let changed = out.response.changed();
+    #[cfg(target_os = "macos")]
+    let changed = changed || restored;
+    if !edit.docked && changed && out.galley.size().x > width {
         edit.docked = true;
         ui.ctx().request_repaint();
     }
@@ -422,11 +431,7 @@ pub(super) fn inline_input(
             && (out.response.has_focus() || out.response.lost_focus())
             && ui.input(|i| i.key_pressed(k))
     };
-    (
-        out.response.changed(),
-        key(egui::Key::Enter),
-        key(egui::Key::Escape),
-    )
+    (changed, key(egui::Key::Enter), key(egui::Key::Escape))
 }
 
 pub(super) fn select_word(

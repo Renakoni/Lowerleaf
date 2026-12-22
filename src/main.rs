@@ -36,6 +36,8 @@ fn software(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "macos")]
+    platform::macos::initialize();
     let file = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     #[cfg(windows)]
     let projects = file.as_deref() == Some(std::path::Path::new("--overleaf"));

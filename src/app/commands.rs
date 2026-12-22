@@ -235,9 +235,7 @@ impl App {
             Command::NewTypst => self.request(Next::New(Template::Typst), ctx)?,
             Command::New => self.request(Next::New(Template::Blank), ctx)?,
             Command::NewWindow => {
-                std::process::Command::new(std::env::current_exe()?)
-                    .spawn()
-                    .context(Text::NewWindowFailed.get())?;
+                crate::platform::new_window(&[]).context(Text::NewWindowFailed.get())?;
             }
             Command::OpenRecent(i) => {
                 let path = self
@@ -451,29 +449,20 @@ impl App {
                     let id = editing_id(e);
                     let mut state =
                         egui::TextEdit::load_state(ctx, id).context(Text::NoUndo.get())?;
-                    let mut undo = state.undoer();
-                    let current = (
-                        state.cursor.char_range().unwrap_or_default(),
-                        e.draft.replace("\r\n", "\n"),
+                    ensure!(
+                        !e.conflict && e.current_text(&e.file)? == e.base,
+                        Text::FileChanged.get()
                     );
-                    if let Some((sel, txt)) = if key == Key::Z {
-                        undo.undo(&current)
-                    } else {
-                        undo.redo(&current)
-                    }
-                    .cloned()
-                    {
-                        ensure!(
-                            !e.conflict && e.current_text(&e.file)? == e.base,
-                            Text::FileChanged.get()
-                        );
+                    if let Some(txt) = super::writing::history(
+                        &mut state,
+                        e.draft.replace("\r\n", "\n"),
+                        key != Key::Z,
+                    ) {
                         e.draft = if e.base.contains("\r\n") {
                             txt.replace('\n', "\r\n")
                         } else {
                             txt
                         };
-                        state.cursor.set_char_range(Some(sel));
-                        state.set_undoer(undo);
                         state.store(ctx, id);
                         e.edited(true);
                         self.proof_history = Some((e.file.clone(), e.draft.clone()));

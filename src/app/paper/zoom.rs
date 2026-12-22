@@ -41,6 +41,16 @@ impl Zoom {
         let (pointer, steps) = ui.input(|i| {
             let mut steps = 0.;
             for event in &i.events {
+                // winit delivers macOS trackpad magnification as a scale
+                // factor, independent of command-wheel events. Use the same
+                // anchor and bounds as the toolbar and wheel controls.
+                #[cfg(target_os = "macos")]
+                if let egui::Event::Zoom(factor) = event
+                    && *factor > 0.
+                    && factor.is_finite()
+                {
+                    steps += factor.ln() / 1.12_f32.ln();
+                }
                 if let egui::Event::MouseWheel {
                     unit,
                     delta,

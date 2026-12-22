@@ -688,8 +688,11 @@ impl Drop for Worker {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
-#[cfg_attr(target_os = "linux", ignore = "requires pdfLaTeX and Poppler")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "macos"),
+    ignore = "requires pdfLaTeX and Poppler"
+)]
 #[test]
 fn a_failed_save_keeps_its_diagnostics_but_not_its_auxiliary_files() -> anyhow::Result<()> {
     use std::fs;
@@ -779,8 +782,11 @@ fn a_failed_save_keeps_its_diagnostics_but_not_its_auxiliary_files() -> anyhow::
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "linux"))]
-#[cfg_attr(target_os = "linux", ignore = "requires pdfLaTeX and Poppler")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "macos"),
+    ignore = "requires pdfLaTeX and Poppler"
+)]
 #[test]
 fn typing_during_a_build_then_returning_to_the_saved_text() -> anyhow::Result<()> {
     use std::fs;

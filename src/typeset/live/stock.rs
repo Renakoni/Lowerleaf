@@ -719,7 +719,7 @@ pub(super) fn start(
         let mut p = Profile::cjk_base(inputs, main, driver).or_else(|| {
             // Unknown classes may use another CJK font set than the installed
             // ctex default. Wait for the recorder before starting this worker.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if driver != "-pdf"
                 && let Some(set) = doc?.cjk_fontset
             {
@@ -780,16 +780,8 @@ pub(super) fn start(
         } else {
             None
         };
-        let result = serve(
-            profile,
-            &main,
-            first,
-            edits,
-            output,
-            ctx,
-            stop.clone(),
-            sample,
-        );
+        let updates = Updates { output, ctx };
+        let result = serve(profile, &main, first, edits, updates, stop.clone(), sample);
         #[cfg(test)]
         if let Err(e) = &result
             && !stop.load(Ordering::Relaxed)
@@ -896,10 +888,13 @@ fn receive(
             Input::Edit(edit) => *pending = Some(edit),
             Input::Prime(size) => *prime = Some(size),
             Input::Page(id, page, image) => {
-                if let Some(edit) = pending.as_mut().filter(|e| e.serial == id) {
-                    let t = &mut edit.target;
-                    let flow = t.proof.as_mut().unwrap().flow.as_mut().unwrap();
-                    flow.next[page - t.page - 1] = Some(image);
+                if let Some(edit) = pending.as_mut().filter(|e| e.serial == id)
+                    && let Some(proof) = &mut edit.target.proof
+                    && let Some(flow) = &mut proof.flow
+                    && let Some(offset) = page.checked_sub(edit.target.page + 1)
+                    && let Some(slot) = flow.next.get_mut(offset)
+                {
+                    *slot = Some(image);
                 }
             }
             _ => return false,
@@ -908,13 +903,26 @@ fn receive(
     true
 }
 
+// A page request must wake the UI just like a completed preview.
+struct Updates {
+    output: mpsc::Sender<Update>,
+    ctx: egui::Context,
+}
+
+impl Updates {
+    fn send(&self, update: Update) -> Result<(), mpsc::SendError<Update>> {
+        self.output.send(update)?;
+        self.ctx.request_repaint();
+        Ok(())
+    }
+}
+
 fn serve(
     profile: Profile,
     main: &Path,
     mut waiting: Option<Input>,
     edits: mpsc::Receiver<Input>,
-    output: mpsc::Sender<Update>,
-    ctx: egui::Context,
+    updates: Updates,
     stop: Arc<AtomicBool>,
     sample: Option<resume::Sample>,
 ) -> Result<()> {
@@ -946,12 +954,10 @@ fn serve(
             };
             let mut need = None;
             if let Some(frames) = bank.preview(request, &profile, &mut need) {
-                let _ = output.send(Update::Patch(request.serial, frames));
-                ctx.request_repaint();
+                let _ = updates.send(Update::Patch(request.serial, frames));
             }
             if let Some(page) = need {
-                let _ = output.send(Update::NeedPage(request.serial, page));
-                ctx.request_repaint();
+                let _ = updates.send(Update::NeedPage(request.serial, page));
             }
         }
         ready.join().map_err(|_| anyhow::anyhow!("TeX start"))?
@@ -1065,12 +1071,11 @@ fn serve(
             {
                 let mut need = None;
                 if let Some(frames) = bank.preview(&request, &profile, &mut need) {
-                    let _ = output.send(Update::Patch(request.serial, frames));
+                    let _ = updates.send(Update::Patch(request.serial, frames));
                     if let Some(page) = need {
-                        let _ = output.send(Update::NeedPage(request.serial, page));
+                        let _ = updates.send(Update::NeedPage(request.serial, page));
                         pending = Some(request);
                     }
-                    ctx.request_repaint();
                     continue;
                 }
             }
@@ -1328,10 +1333,9 @@ fn serve(
                 let mut need = None;
                 let frames = flow.reflow(&runs, &mut cache, &mut need);
                 if let Some(frames) = frames {
-                    if output.send(Update::Patch(request.serial, frames)).is_err() {
+                    if updates.send(Update::Patch(request.serial, frames)).is_err() {
                         return Ok(());
                     }
-                    ctx.request_repaint();
                     if need.is_none() {
                         continue;
                     }
@@ -1339,11 +1343,13 @@ fn serve(
                 if let Some(page) = need {
                     // A page turn or another keystroke invalidates this
                     // continuation. A cache hit only needs placement.
-                    if output.send(Update::NeedPage(request.serial, page)).is_err() {
+                    if updates
+                        .send(Update::NeedPage(request.serial, page))
+                        .is_err()
+                    {
                         return Ok(());
                     }
                     pending = Some(request);
-                    ctx.request_repaint();
                     continue;
                 }
             }
@@ -1378,13 +1384,12 @@ fn serve(
                 }
                 frame.verified_rules.clone_from(&proof.rules);
                 let frame = t.grid.align(frame);
-                if output
+                if updates
                     .send(Update::Patch(request.serial, vec![(t.page, frame)]))
                     .is_err()
                 {
                     return Ok(());
                 }
-                ctx.request_repaint();
             }
         }
         Ok(())

@@ -16,6 +16,20 @@ use eframe::egui::{self, Context as Gui, Key};
 #[cfg(test)]
 use {egui::Modifiers, std::fs};
 
+fn draft_destination(file: &std::path::Path) -> Option<std::path::PathBuf> {
+    let extension = file.extension().unwrap_or_default();
+    let name = std::path::Path::new("draft").with_extension(extension);
+    let picker = rfd::FileDialog::new().set_file_name(name.to_string_lossy());
+    // NSSavePanel treats the extension as editable text without a type filter.
+    #[cfg(target_os = "macos")]
+    let picker = if let Some(ext) = extension.to_str().filter(|s| !s.is_empty()) {
+        picker.add_filter(ext, &[ext])
+    } else {
+        picker
+    };
+    picker.save_file()
+}
+
 // A project has a single writable buffer. Commit it before transferring
 // keyboard ownership, so two panes never write through the same file path.
 fn activate(e: &mut Editor, file: &std::path::Path) -> anyhow::Result<()> {
@@ -167,9 +181,37 @@ impl App {
         entry: Option<Next>,
         prefs: super::Preferences,
     ) -> impl FnOnce(&eframe::CreationContext<'_>) -> Self {
-        let attach = Self::with_preferences(entry, prefs);
-        move |cc| attach(&cc.egui_ctx)
+        #[cfg(target_os = "macos")]
+        {
+            move |cc| {
+                let entry = entry
+                    .or_else(|| crate::platform::macos::initial_document().map(Self::open_action));
+                Self::with_preferences(entry, prefs)(&cc.egui_ctx)
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let attach = Self::with_preferences(entry, prefs);
+            move |cc| attach(&cc.egui_ctx)
+        }
     }
+
+    fn input_pending(&self, ctx: &Gui) -> bool {
+        self.edit_key.is_some()
+            || !self.queued_keys.is_empty()
+            || ctx.input(|i| {
+                i.events.iter().any(|ev| {
+                    cut_or_paste(ev)
+                        || matches!(
+                            ev,
+                            egui::Event::Text(_)
+                                | egui::Event::Ime(_)
+                                | egui::Event::Key { pressed: true, .. }
+                        )
+                })
+            })
+    }
+
     pub fn begin(&mut self, ctx: &Gui) {
         if let Some(task) = &self.pdf_task {
             match task.try_recv() {
@@ -272,19 +314,7 @@ impl App {
                 return;
             }
             // The platform can deliver the last keystroke together with Close.
-            if !self.queued_keys.is_empty()
-                || ctx.input(|i| {
-                    i.events.iter().any(|ev| {
-                        cut_or_paste(ev)
-                            || matches!(
-                                ev,
-                                egui::Event::Text(_)
-                                    | egui::Event::Ime(_)
-                                    | egui::Event::Key { pressed: true, .. }
-                            )
-                    })
-                })
-            {
+            if self.input_pending(ctx) {
                 ctx.request_repaint();
             } else {
                 self.close_pending = false;
@@ -311,6 +341,20 @@ impl App {
             || self.info.is_some()
         {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        if crate::platform::macos::pending() {
+            // Finder and mouse menu picks arrive outside winit's key queue.
+            // Give TextEdit one frame to apply outstanding input before a
+            // command can save or replace the working document.
+            if self.input_pending(ctx) {
+                ctx.request_repaint();
+            } else if let Some(event) = crate::platform::macos::next_event() {
+                let result = self.native_action(ctx, event);
+                self.record(result);
+                ctx.request_repaint();
+                return;
+            }
         }
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
             let r = self.request(Self::open_action(path), ctx);
@@ -385,6 +429,8 @@ impl App {
         let e = self.editor.as_mut().unwrap();
         let previous = e.main.clone();
         e.load_external()?;
+        self.proof_history = None;
+        self.edit_key = None;
         if previous != e.main {
             let next = self.editor.take().unwrap();
             self.install(next, self.view);
@@ -455,13 +501,7 @@ impl App {
                         );
                         ui.label(Text::Conflict.get());
                         if ui.button(Text::SaveDraftAs.get()).clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .set_file_name(
-                                    std::path::Path::new("draft")
-                                        .with_extension(e.file.extension().unwrap_or_default())
-                                        .to_string_lossy(),
-                                )
-                                .save_file()
+                            && let Some(path) = draft_destination(&e.file)
                         {
                             let mut draft = e.draft.clone();
                             if let Some(edit) = &e.inline {
@@ -978,6 +1018,8 @@ impl App {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &Gui, raw: &mut egui::RawInput) {
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::finish_mouse_commit(&raw.events);
         if self.presentation.is_none() {
             super::scroll::document_wheel(ctx, raw, &self.document_regions);
         }
@@ -988,6 +1030,10 @@ impl eframe::App for App {
         if self.editor.is_none() && self.overleaf.is_some() {
             self.overleaf_projects(ctx);
             return;
+        }
+        #[cfg(target_os = "macos")]
+        if crate::platform::macos::is_running() {
+            self.update_menu(ctx);
         }
         if self.presentation.is_some() && !ctx.input(|i| i.viewport().close_requested()) {
             self.present(ctx);
@@ -1026,9 +1072,31 @@ impl eframe::App for App {
             self.document_status(&mut ui);
         }
         self.dialogs(ctx);
+        #[cfg(target_os = "macos")]
+        if let Some(e) = &mut self.editor
+            && let Some((file, epoch, before)) = e.applied_inline.take()
+            && epoch == e.edit_epoch
+        {
+            // Keep undo available after Save/Return, even in proof-only view
+            // where there may never have been a source TextEdit on screen.
+            let id = super::editing::source_id(e, &file);
+            let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+            let selection = state.cursor.char_range().unwrap_or_default();
+            let mut undo = state.undoer();
+            undo.add_undo(&(selection, before.replace("\r\n", "\n")));
+            if file == e.file {
+                undo.feed_state(
+                    ctx.input(|i| i.time),
+                    &(selection, e.draft.replace("\r\n", "\n")),
+                );
+                self.proof_history = Some((file, e.draft.clone()));
+            }
+            state.set_undoer(undo);
+            state.store(ctx, id);
+        }
         // egui-winit sends the whole widget rectangle to the input method.
         // For a multiline editor the candidate window belongs at the caret.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         ctx.output_mut(|out| {
             if let Some(ime) = &mut out.ime {
                 ime.rect = ime.cursor_rect;
