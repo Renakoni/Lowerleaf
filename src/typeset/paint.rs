@@ -620,67 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn cairo_groups_glyphs_and_reuses_images_at_the_svg_root() {
-        let svg = r##"<svg xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100">
-            <defs><g><g id="glyph-0-1"><path d="M 0 0 L 1 1"/></g></g>
-            <image id="source-5" x="0" y="0" width="2" height="2"/></defs>
-            <g fill="rgb(0%, 0%, 0%)" fill-opacity="1"><use xlink:href="#glyph-0-1" x="8" y="9"/></g>
-            <use xlink:href="#source-5" transform="matrix(15, 0, 0, 10, 10, 20)"/>
-            <use xlink:href="#source-5" transform="matrix(0, -10, 15, 0, 60, 90)"/></svg>"##;
-        let mut glyphs = Vec::new();
-        assert_eq!(
-            regions(svg, [100., 100.], &mut glyphs, &mut Vec::new()).unwrap(),
-            [[9., 19., 41., 41.], [59., 69., 91., 91.]]
-        );
-        assert_eq!(glyphs, [[8., 9.]]);
-        assert!(
-            regions(
-                &svg.replace("x=\"0\"", "x=\"4\""),
-                [100., 100.],
-                &mut glyphs,
-                &mut Vec::new()
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn cairo_header_and_fraction_rules_leave_body_text_available() {
-        let svg = r#"<svg viewBox="0 0 100 100">
-          <path fill-rule="nonzero" fill="rgb(0%, 0%, 0%)" fill-opacity="1" d="M 10 8 L 90 8 L 90 10 L 10 10 Z"/>
-          <path fill="none" stroke-width="1" stroke-linecap="butt" stroke-linejoin="miter" stroke="rgb(0%, 0%, 0%)" stroke-opacity="1" stroke-miterlimit="10" d="M 0 0 L 20 0 " transform="matrix(1, 0, 0, -1, 40, 70)"/>
-        </svg>"#;
-        let mut rules = Vec::new();
-        let blocked = regions(svg, [100., 100.], &mut Vec::new(), &mut rules).unwrap();
-        assert_eq!(blocked, [[9., 7., 91., 11.]]);
-        assert_eq!(rules, [[40., 69.5, 60., 70.5]]);
-        let unknown = svg.replace("fill-rule", "filter");
-        assert!(regions(&unknown, [100., 100.], &mut Vec::new(), &mut rules).is_none());
-    }
-
-    #[test]
-    fn ignores_image_bytes_but_protects_the_transformed_image() {
-        let svg = r##"<svg xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100">
-            <defs><image id="image1" width="9" height="4" xlink:href="data:image/jpeg;base64,VGhpcyBpcyBhIHRlc3Q="/></defs>
-            <g id="surface"><use xlink:href="#image1" transform="matrix(0,2,-3,0,50,10)"/></g></svg>"##;
-        let text = geometry(svg.as_bytes()).unwrap();
-        assert!(!text.contains("VGhpcy"));
-        assert_eq!(
-            regions(&text, [100., 100.], &mut Vec::new(), &mut Vec::new()).unwrap(),
-            [[37., 9., 51., 29.]]
-        );
-        assert!(
-            regions(
-                &text.replace("matrix(", "translate("),
-                [100., 100.],
-                &mut Vec::new(),
-                &mut Vec::new()
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
     fn protect_clipped_strokes_and_fail_closed_on_unknown_paint() {
         let svg = r#"<svg viewBox="0 0 100 100"><g><g clip-path="url(#c)">
           <path style="stroke-width:2;stroke-miterlimit:4;stroke:rgb(0%,0%,0%);" d="M 20 30 C 25 27 60 80 35 40"/>

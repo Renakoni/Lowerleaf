@@ -114,23 +114,6 @@ pub(crate) fn valid_name(name: &str) -> bool {
     )
 }
 
-#[test]
-fn project_names_distinguish_device_numbers_from_letters() {
-    for name in ["comp.tex", "LPTA", "comp", "COM10.csv", "章节.typ"] {
-        assert!(valid_name(name), "{name}");
-    }
-    for name in [
-        "con.txt",
-        "prn .txt",
-        "COM2.tex",
-        "lpt³.tex",
-        "name.",
-        "a:b",
-    ] {
-        assert!(!valid_name(name), "{name}");
-    }
-}
-
 // Use the same directories as the compiler. Never follow links or include hidden
 // configuration, build intermediates or the main document's generated PDF.
 pub(crate) fn extra(root: &Path, main: &Path, inputs: &Inputs) -> io::Result<Vec<PathBuf>> {

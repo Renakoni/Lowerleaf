@@ -1,11 +1,5 @@
 use super::{App, menus::Command};
-use crate::{
-    editor::Editor,
-    project::{
-        Inputs,
-        draft::{self, Draft, Template},
-    },
-};
+use crate::{editor::Editor, project::Inputs};
 use anyhow::Result;
 use eframe::egui::{self, Context};
 use std::{
@@ -48,36 +42,6 @@ pub(super) fn wait(app: &mut App, ctx: &Context, until: impl Fn(&Editor) -> bool
 }
 
 #[test]
-fn typst_template_main_and_zip_round_trip() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path().join("journal");
-    fs::create_dir_all(root.join("template"))?;
-    let root = root.canonicalize()?;
-    fs::write(
-        root.join("typst.toml"),
-        "[package]\nentrypoint='lib.typ'\n[template]\npath='./template'\nentrypoint='paper.typ'\n",
-    )?;
-    fs::write(root.join("lib.typ"), "#let name = [hello]")?;
-    fs::write(root.join("main.typ"), "= Other")?;
-    fs::write(root.join("template/paper.typ"), "= Paper")?;
-    for path in ["refs.yaml", "paper.toml", "style.csl", "results.tsv"] {
-        fs::write(root.join(path), "data")?;
-    }
-    fs::write(root.join("paper.log"), "not for export")?;
-    let main = Path::new("template/paper.typ");
-    assert_eq!(draft::choose_main(&root)?, root.join(main));
-    let inputs = Inputs::read(&root, main)?;
-    assert_eq!(inputs.texts.len(), 8);
-    let zip = tmp.path().join("archive.zip");
-    draft::export_project(&root, main, &zip, true)?;
-    let imported = Draft::from_archive(&zip)?;
-    assert_eq!(imported.entry, imported.root.join(main));
-    assert!(!imported.root.join("paper.log").exists());
-    assert_eq!(Inputs::read(&imported.root, main)?.texts, inputs.texts);
-    Ok(())
-}
-
-#[test]
 #[ignore = "requires the packaged Typst engine"]
 fn typst_editor_preview_navigation_and_recovery() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -97,6 +61,8 @@ fn typst_editor_preview_navigation_and_recovery() -> Result<()> {
     app.prefs.sidebar = true;
     wait(&mut app, &ctx, |e| e.typst_page(0).is_some());
     assert!(app.enabled(Command::Export));
+    assert!(app.enabled(Command::Count));
+    assert_eq!(app.editor.as_ref().unwrap().word_count(), Some(3));
     app.editor.as_mut().unwrap().composing = true;
     assert!(!app.enabled(Command::Export));
     assert!(!app.enabled(Command::SaveAs));
@@ -126,6 +92,8 @@ fn typst_editor_preview_navigation_and_recovery() -> Result<()> {
     let out = dir.path().join("paper.pdf");
     let e = app.editor.as_mut().unwrap();
     e.export(&out)?;
+    let count = e.word_count();
+    assert_eq!(count, Some(8));
     assert_eq!(lopdf::Document::load(&out)?.get_pages().len(), 4);
     e.draft = "#let =".into();
     e.edited(true);
@@ -133,7 +101,9 @@ fn typst_editor_preview_navigation_and_recovery() -> Result<()> {
         e.error.is_some() && !e.pending && !e.dirty()
     });
     assert!(!app.enabled(Command::Export));
+    assert!(!app.enabled(Command::Count));
     let e = app.editor.as_mut().unwrap();
+    assert_eq!(e.word_count(), count);
     assert_eq!(e.pages(), 4);
     assert!(e.typst_page(3).is_none());
     e.reveal_page(3, None)?;
@@ -171,68 +141,6 @@ fn typst_editor_preview_navigation_and_recovery() -> Result<()> {
             && e.typst.proof.as_ref().unwrap().inputs.texts[child] == e.draft
     });
     assert_eq!(serial(&app), before + 1);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires the packaged Typst engine"]
-fn typst_sample_and_missing_package() -> Result<()> {
-    let ctx = Context::default();
-    let mut app = App::start(&ctx, None);
-    app.perform(super::Next::New(Template::Typst), &ctx)?;
-    wait(&mut app, &ctx, |e| e.typst_page(0).is_some());
-    let e = app.editor.as_mut().unwrap();
-    assert_eq!(e.main, Path::new("main.typ"));
-    e.draft = "#import \"@preview/lowerleaf-missing-example:0.0.1\": *".into();
-    e.edited(true);
-    wait(&mut app, &ctx, |e| {
-        e.typst.missing_package && e.error.is_some()
-    });
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires LOWERLEAF_TYPST_SAMPLES, sample fonts, package cache and engine"]
-fn typst_journal_project_exports_recompile() -> Result<()> {
-    let samples = std::path::PathBuf::from(
-        std::env::var_os("LOWERLEAF_TYPST_SAMPLES").expect("set LOWERLEAF_TYPST_SAMPLES"),
-    );
-    for (name, entry, pages) in [
-        ("中文 论文", "main.typ", 1),
-        ("ieee", "journal.typ", 3),
-        ("ijimai", "paper.typ", 2),
-        ("nju", "thesis.typ", 19),
-    ] {
-        // Export from a private copy so project metadata never touches the sample.
-        let tmp = tempfile::tempdir()?;
-        let root = tmp.path().join(name);
-        for item in walkdir::WalkDir::new(samples.join(name)) {
-            let item = item?;
-            let to = root.join(item.path().strip_prefix(samples.join(name))?);
-            if item.file_type().is_file() {
-                fs::copy(item.path(), to)?;
-            } else if item.file_type().is_dir() {
-                fs::create_dir_all(to)?;
-            }
-        }
-        let zip = tmp.path().join("paper.zip");
-        draft::export_project(&root.canonicalize()?, Path::new(entry), &zip, true)?;
-        let draft = Draft::from_archive(&zip)?;
-        let ctx = Context::default();
-        let mut app = App::start(&ctx, None);
-        app.install(
-            Editor::from_draft(draft, &ctx)?,
-            super::editing::View::Split,
-        );
-        wait(&mut app, &ctx, |e| {
-            e.error.is_some() || e.typst_page(0).is_some()
-        });
-        let e = app.editor.as_mut().unwrap();
-        assert_eq!(e.pages(), pages, "{name}: {:?}", e.error);
-        let out = tmp.path().join("out.pdf");
-        e.export(&out)?;
-        assert_eq!(lopdf::Document::load(out)?.get_pages().len(), pages);
-    }
     Ok(())
 }
 

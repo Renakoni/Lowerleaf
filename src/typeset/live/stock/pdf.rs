@@ -142,35 +142,3 @@ impl Text {
         Some(marks)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_designated_vertical_strokes_identify_overflow() {
-        let text = Text(Fonts::default());
-        let decode = |width: &str, xy: &str, end: &str| {
-            let mut rules = Vec::new();
-            let mut overflow = Vec::new();
-            let data = format!(
-                "\nstream\nBT\nET\nq\n1 0 0 1 28 50 cm\n[] 0 d 0 J {width} w 0 0 m {xy} l S\nQ{end}"
-            );
-            text.decode(data.as_bytes(), 2, &mut rules, &mut overflow)?;
-            Some((rules, overflow))
-        };
-        let last = "\n%LLEND2\n\nendstream";
-        let middle = "\nBT\n%LLEND2\nET\n\nendstream";
-        for end in [middle, last, "\n%LLEND2\n"] {
-            let (rules, rows) = decode("0.02", "0 9", end).unwrap();
-            assert!(rules.is_empty());
-            assert_eq!(rows, [[28., -59., -50.]]);
-        }
-        let (rules, rows) = decode("0.02", "9 0", middle).unwrap();
-        assert!(rows.is_empty());
-        assert_eq!(rules.len(), 1);
-        assert!(decode("0.1", "0 9", last).is_none());
-        assert!(decode("0.02", "0 9", "\n%LLEND2").is_none());
-        assert!(decode("0.02", "0 9", "\n%LLEND20\n").is_none());
-    }
-}

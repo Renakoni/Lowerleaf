@@ -140,6 +140,14 @@ impl Editor {
         )
     }
 
+    pub fn word_count(&self) -> Option<usize> {
+        self.edition
+            .as_ref()
+            .filter(|doc| !doc.provisional)
+            .map(|doc| doc.word_count())
+            .or_else(|| self.typst.proof.as_ref()?.words)
+    }
+
     pub(super) fn preview_typst(&mut self) {
         // Let the current page finish, then send just the newest edit.
         if let Some(changed) = self.changed

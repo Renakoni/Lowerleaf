@@ -3,6 +3,7 @@ mod layout;
 mod pairs;
 mod typst;
 
+use super::{review::DECISION_HEIGHT, theme};
 use crate::i18n::Text;
 use crate::{
     app::editing::disk_offset, app::writing, editor::Editor, project::revisions::Change,
@@ -12,7 +13,23 @@ use eframe::egui::{self, Color32, FontId};
 
 use std::{ops::Range, sync::Arc};
 
+pub(super) fn sample(ui: &egui::Ui, text: &str, typst: bool) -> Arc<egui::Galley> {
+    layout::cached(ui, text, ui.available_width(), typst)
+}
+
+pub(super) fn line_height(size: f32) -> f32 {
+    (size * 1.48).round()
+}
+
+fn code(font: FontId, color: Color32) -> egui::TextFormat {
+    egui::TextFormat {
+        line_height: Some(line_height(font.size)),
+        ..egui::TextFormat::simple(font, color)
+    }
+}
+
 fn syntax(ui: &egui::Ui, text: &str, width: f32) -> egui::text::LayoutJob {
+    let colors = theme::colors(ui);
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
     let mut pos = 0;
@@ -20,10 +37,7 @@ fn syntax(ui: &egui::Ui, text: &str, width: f32) -> egui::text::LayoutJob {
         let rest = &text[pos..];
         let c = rest.chars().next().unwrap();
         let (len, color) = match c {
-            '%' => (
-                rest.find('\n').unwrap_or(rest.len()),
-                Color32::from_rgb(133, 160, 151),
-            ),
+            '%' => (rest.find('\n').unwrap_or(rest.len()), colors.comment),
             '\\' => {
                 let n = rest[1..]
                     .bytes()
@@ -35,27 +49,27 @@ fn syntax(ui: &egui::Ui, text: &str, width: f32) -> egui::text::LayoutJob {
                     } else {
                         n
                     },
-                    Color32::from_rgb(154, 199, 249),
+                    colors.command,
                 )
             }
-            '{' | '}' | '[' | ']' | '$' | '&' | '#' => (1, Color32::from_rgb(227, 188, 125)),
+            '{' | '}' | '[' | ']' | '$' | '&' | '#' => (1, colors.punctuation),
             '@' => (
                 1 + rest[1..]
                     .bytes()
                     .take_while(u8::is_ascii_alphabetic)
                     .count(),
-                Color32::from_rgb(187, 174, 224),
+                colors.reference,
             ),
             _ => (
                 rest.find(['%', '\\', '{', '}', '[', ']', '$', '&', '#', '@'])
                     .unwrap_or(rest.len()),
-                Color32::from_rgb(222, 229, 237),
+                colors.ink,
             ),
         };
         job.append(
             &rest[..len],
             0.,
-            egui::TextFormat::simple(egui::TextStyle::Monospace.resolve(ui.style()), color),
+            code(egui::TextStyle::Monospace.resolve(ui.style()), color),
         );
         pos += len;
     }
@@ -63,17 +77,11 @@ fn syntax(ui: &egui::Ui, text: &str, width: f32) -> egui::text::LayoutJob {
         job.append(
             "",
             0.,
-            egui::TextFormat::simple(
-                egui::TextStyle::Monospace.resolve(ui.style()),
-                Color32::WHITE,
-            ),
+            code(egui::TextStyle::Monospace.resolve(ui.style()), colors.ink),
         );
     }
     job
 }
-
-const OLD: Color32 = Color32::from_rgb(65, 45, 52);
-const NEW: Color32 = Color32::from_rgb(34, 62, 53);
 
 struct Placed {
     index: usize,
@@ -120,6 +128,7 @@ fn review_layout(
     hunks: &[(Change, Range<usize>)],
     placed: &mut Vec<Placed>,
 ) -> Arc<egui::Galley> {
+    let colors = theme::colors(ui);
     placed.clear();
     if hunks.is_empty() {
         return layout::layout(ui, text, width);
@@ -156,7 +165,11 @@ fn review_layout(
         );
         let old = (!old.is_empty()).then(|| {
             let mut job = syntax(ui, old.trim_end_matches('\n'), width);
-            tint(&mut job, &removed, Color32::from_rgb(119, 64, 72));
+            tint(
+                &mut job,
+                &removed,
+                colors.removed.lerp_to_gamma(colors.danger, 0.15),
+            );
             ui.fonts(|f| f.layout_job(job))
         });
         bands.push((r.start, r.end, i));
@@ -167,7 +180,11 @@ fn review_layout(
             rows: 0..0,
         });
     }
-    tint(&mut job, &highlights, Color32::from_rgb(57, 102, 77));
+    tint(
+        &mut job,
+        &highlights,
+        colors.added.lerp_to_gamma(colors.green, 0.15),
+    );
     let mut galley = ui.fonts(|f| f.layout_job(job));
     let g = Arc::make_mut(&mut galley);
     let mut byte = 0;
@@ -191,7 +208,7 @@ fn review_layout(
         };
         p.rows = row..last;
         p.top = g.rows.get(row).map_or(g.rect.bottom(), |r| r.rect().top()) + gaps[row];
-        gaps[row] += 27. + p.old.as_ref().map_or(0., |g| g.size().y + 4.);
+        gaps[row] += DECISION_HEIGHT + p.old.as_ref().map_or(0., |g| g.size().y + 4.);
     }
     let mut offset = 0.;
     let mut pi = 0;
@@ -227,7 +244,9 @@ pub fn pane(
     format: Option<Format>,
     prefs: &crate::app::preferences::Preferences,
     nav: &mut super::navigator::Navigator,
-) {
+) -> Option<(usize, usize)> {
+    let colors = theme::colors(ui);
+    let mut position = None;
     let active = e.file == file;
     let search_jump = active && nav.local.show(ui, e);
     let notes = &mut nav.reviews;
@@ -237,7 +256,7 @@ pub fn pane(
     if source_click {
         if let Err(err) = e.apply() {
             e.status = err.to_string();
-            return;
+            return None;
         }
         e.block = None;
         e.paper_cursor = false;
@@ -295,7 +314,7 @@ pub fn pane(
                 };
                 let gutter = 14. + 8. * (displayed.lines().count().max(10).ilog10() + 1) as f32;
                 let gutter = if active && !e.reviewing {
-                    gutter + 13.
+                    gutter + 18.
                 } else {
                     gutter
                 };
@@ -465,7 +484,8 @@ pub fn pane(
                         let (c, _) = &hunks[p.index];
                         let y = out.galley_pos.y + p.top;
                         let top = egui::pos2(left, y);
-                        let bottom = y + 27. + p.old.as_ref().map_or(0., |g| g.size().y + 4.);
+                        let bottom =
+                            y + DECISION_HEIGHT + p.old.as_ref().map_or(0., |g| g.size().y + 4.);
                         let old_rect = egui::Rect::from_min_max(top, egui::pos2(end_x, bottom));
                         if let Some(row) = out.galley.rows.get(p.rows.start)
                             && !p.rows.is_empty()
@@ -478,13 +498,13 @@ pub fn pane(
                                         + out.galley.rows[p.rows.end - 1].rect().bottom(),
                                 ),
                             );
-                            background.push(egui::Shape::rect_filled(r, 0., NEW));
+                            background.push(egui::Shape::rect_filled(r, 0., colors.added));
                             ui.painter().text(
                                 r.left_top(),
                                 egui::Align2::LEFT_TOP,
                                 "+",
                                 FontId::monospace(13.),
-                                Color32::LIGHT_GREEN,
+                                colors.green,
                             );
                         }
                         if !ui.is_rect_visible(old_rect) {
@@ -503,20 +523,24 @@ pub fn pane(
                         ui.painter().rect_filled(
                             old_rect,
                             0.,
-                            if p.old.is_some() { OLD } else { NEW },
+                            if p.old.is_some() {
+                                colors.removed
+                            } else {
+                                colors.added
+                            },
                         );
                         if let Some(g) = &p.old {
                             ui.painter().galley(
-                                egui::pos2(out.galley_pos.x, y + 25.),
+                                egui::pos2(out.galley_pos.x, y + DECISION_HEIGHT),
                                 g.clone(),
-                                Color32::WHITE,
+                                colors.ink,
                             );
                             ui.painter().text(
-                                egui::pos2(left, y + 25.),
+                                egui::pos2(left, y + DECISION_HEIGHT),
                                 egui::Align2::LEFT_TOP,
                                 "−",
                                 FontId::monospace(13.),
-                                Color32::LIGHT_RED,
+                                colors.danger,
                             );
                         }
                         ui.scope_builder(
@@ -524,11 +548,11 @@ pub fn pane(
                                 .id_salt(&c.id)
                                 .max_rect(egui::Rect::from_min_max(
                                     top + egui::vec2(4., 2.),
-                                    egui::pos2(end_x - 4., y + 24.),
+                                    egui::pos2(end_x - 4., y + DECISION_HEIGHT - 2.),
                                 ))
                                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
                             |ui| {
-                                ui.small(if c.old.is_empty() {
+                                ui.label(if c.old.is_empty() {
                                     Text::AddedParagraph.get()
                                 } else if c.new.is_empty() {
                                     Text::DeletedParagraph.get()
@@ -544,14 +568,14 @@ pub fn pane(
                             },
                         );
                     }
-                    ui.painter().set(back, egui::Shape::Vec(background));
                     if !changed && !e.composing {
-                        nav.local.highlight(ui, &out, &e.draft);
+                        nav.local.highlight(ui, &out, &e.draft, &mut background);
                     }
+                    ui.painter().set(back, egui::Shape::Vec(background));
                     if let Some(folds) = folds {
                         folds.gutter(ui, &out, left);
                     }
-                    line_numbers(ui, prefs, &out, left, gutter);
+                    position = Some(line_numbers(ui, prefs, &out, left, gutter));
                 });
             });
         });
@@ -560,6 +584,7 @@ pub fn pane(
     {
         e.status = err.to_string();
     }
+    position
 }
 
 fn line_numbers(
@@ -568,30 +593,38 @@ fn line_numbers(
     out: &egui::text_edit::TextEditOutput,
     left: f32,
     gutter: f32,
-) {
-    if !prefs.numbers {
-        return;
-    }
+) -> (usize, usize) {
+    // The galley uses the editor's normalised character offsets, including folded
+    // lines. Wrapped rows do not advance the logical line number.
+    let caret = out.state.cursor.char_range().map_or(0, |r| r.primary.index);
+    let mut position = (1, caret + 1);
+    let mut offset = 0;
     let mut number = 1;
     let mut start = true;
     for row in &out.galley.rows {
         let y = out.galley_pos.y + row.rect().center().y;
-        if start
+        if prefs.numbers
+            && start
             && row.size.y > 0.
             && y >= ui.clip_rect().top() - 12.
             && y <= ui.clip_rect().bottom() + 12.
         {
             ui.painter().text(
-                egui::pos2(left + gutter - 2., y),
+                egui::pos2(left + gutter - 7., y),
                 egui::Align2::RIGHT_CENTER,
                 number.to_string(),
                 FontId::monospace(12.),
-                Color32::from_rgb(139, 153, 170),
+                theme::colors(ui).muted,
             );
         }
+        offset += row.char_count_including_newline();
         start = row.ends_with_newline;
         if start {
             number += 1;
+            if offset <= caret {
+                position = (number, caret - offset + 1);
+            }
         }
     }
+    position
 }

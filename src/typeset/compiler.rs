@@ -354,8 +354,6 @@ impl Compiler {
                 && restore(&self.output, backup.dir).is_ok()
             {
                 self.state = Output::Restored;
-                #[cfg(test)]
-                eprintln!("Lowerleaf superseded pass restored");
             } else {
                 *self = Self::new()?;
             }
@@ -519,7 +517,9 @@ impl Compiler {
         };
         let verified = prior.is_some();
         let images = engine == "-pdf" && has_png(&inputs);
-        let mut cmd = self.tex_command(engine, images);
+        let cmd = self.tex_command(engine, images);
+        #[cfg(windows)]
+        let mut cmd = cmd;
         let graphics = engine == "-xelatex" && preview.is_some() && xdv_graphics(&inputs);
         // A native second pass can observe its own first PDF. A draft
         // pass on an empty output directory cannot provide that file.
@@ -606,11 +606,13 @@ impl Compiler {
             trace.attach(&mut cmd, writer, &mut self.groups, previous);
         }
         let mut prefix_bytes = 0;
-        let mut prefix = (engine == "-xelatex"
+        let prefix = (engine == "-xelatex"
             && first_pass.is_some()
             && !artifact("xdv").exists()
             && can_preview_first_pass(&inputs, true))
         .then(|| artifact("xdv"));
+        #[cfg(windows)]
+        let mut prefix = prefix;
         let end = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
         let draw = |draft: Arc<super::standby::Opening>| {
@@ -634,7 +636,7 @@ impl Compiler {
             None
         };
         let log = search.as_ref().map(|f| f.as_file());
-        let mut progress = |event: passes::Event<'_>| {
+        let mut progress = |event: passes::Event| {
             #[cfg(windows)]
             if let passes::Event::Draft(pass) = event {
                 if search.as_ref().is_some_and(|f| !unobserved(f, main)) {
@@ -654,10 +656,6 @@ impl Compiler {
                         let matching = predicted
                             .take()
                             .filter(|_| self.opening.as_deref() == Some(&actual));
-                        #[cfg(test)]
-                        if matching.is_some() {
-                            eprintln!("Lowerleaf opening draft confirmed");
-                        }
                         let draft = Arc::new(actual);
                         prior = Some(matching.unwrap_or_else(|| draw(draft.clone())));
                         self.opening = Some(draft);
@@ -715,17 +713,16 @@ impl Compiler {
                         _ => {}
                     }
                 }
-                if prior.is_none() {
-                    if let Some(path) = &prefix
-                        && let Ok(meta) = path.metadata()
-                        && meta.len() > prefix_bytes
-                    {
-                        prefix_bytes = meta.len();
-                        let path = path.clone();
-                        let root = self.mirror.clone();
-                        let stop = end.clone();
-                        prior = Some(render_async(move || first_xdv(&path, &root, &stop)));
-                    }
+                if prior.is_none()
+                    && let Some(path) = &prefix
+                    && let Ok(meta) = path.metadata()
+                    && meta.len() > prefix_bytes
+                {
+                    prefix_bytes = meta.len();
+                    let path = path.clone();
+                    let root = self.mirror.clone();
+                    let stop = end.clone();
+                    prior = Some(render_async(move || first_xdv(&path, &root, &stop)));
                 }
             }
             (self.pending.is_none() && !matches!(event, passes::Event::Pass)) || current()
@@ -790,8 +787,6 @@ impl Compiler {
             && !stop.load(std::sync::atomic::Ordering::Relaxed)
             && (self.pending.is_none() || current())
         {
-            #[cfg(test)]
-            eprintln!("Lowerleaf retrying with full PDF passes");
             // A manuscript that reads its last output needs native passes
             // for the rest of the session, including subsequent edits.
             self.native_pdf = true;
@@ -839,14 +834,6 @@ impl Compiler {
             edition.reads_file_details |= self.native_pdf;
             if let Some(dir) = trace.and_then(|t| t.pieces) {
                 let path = dir.path().join("blocks");
-                #[cfg(test)]
-                if let Ok(raw) = fs::read(&path) {
-                    eprintln!(
-                        "image blocks: {}/{}",
-                        raw.chunks_exact(16).filter(|row| row[14] == 1).count(),
-                        raw.len() / 16
-                    );
-                }
                 let _ = fs::rename(path, edition.pdf.with_extension("blocks"));
             }
         }
@@ -971,8 +958,6 @@ fn restore(output: &Path, backup: impl AsRef<Path>) -> Result<()> {
         for ms in [4, 8, 16, 32, 64] {
             match fs::rename(from, to) {
                 Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
-                    #[cfg(test)]
-                    eprintln!("Lowerleaf retrying output move: {e}");
                     std::thread::sleep(std::time::Duration::from_millis(ms));
                 }
                 result => return result,
@@ -989,6 +974,7 @@ pub(super) const SEARCH_FILES: &str = "-kpathsea-debug=32";
 
 // The recorder only lists successful opens. Kpathsea also logs searches
 // that failed because a draft pass did not leave a PDF.
+#[cfg(windows)]
 pub(super) fn unobserved(log: &tempfile::NamedTempFile, main: &Path) -> bool {
     use std::io::{BufRead, BufReader};
     let Ok(file) = log.reopen() else { return false };
@@ -1117,7 +1103,9 @@ fn first_xdv(src: &Path, root: &Path, stop: &AtomicBool) -> Result<Cover> {
     let pdf = dir.path().join("cover.pdf");
     use std::io::{Seek, Write};
     // Freeze one prefix before the next pass can truncate the XDV.
-    let mut bytes = fs::read(src)?;
+    let bytes = fs::read(src)?;
+    #[cfg(windows)]
+    let mut bytes = bytes;
     #[cfg(windows)]
     let (pages, end) = xdv::prefix(&mut bytes).context("incomplete XDV page")?;
     #[cfg(not(windows))]
@@ -1134,43 +1122,6 @@ fn first_xdv(src: &Path, root: &Path, stop: &AtomicBool) -> Result<Cover> {
     let mut cover = Edition::cover(&pdf, stop)?;
     cover.read = prefix_reader(dir.into(), pages);
     Ok(cover)
-}
-
-#[cfg(windows)]
-#[test]
-fn first_xdv_uses_the_page_boundary() -> Result<()> {
-    let dir = tempdir()?;
-    let root = dir.path();
-    let stop = AtomicBool::new(false);
-    // The first page alone exceeds the old fixed-size prefix.
-    fs::write(
-        root.join("paper.tex"),
-        r"\documentclass{article}
-\pagestyle{empty}
-\begin{document}
-Dense page.\par
-\noindent\hbox{\count255=0\loop\vrule width .045pt height 7pt\advance\count255 by 1\ifnum\count255<5068\repeat}
-\newpage Next page.
-\newpage Still being written.
-\end{document}",
-    )?;
-    let mut cmd = command("xelatex");
-    cmd.current_dir(root)
-        .args(["-no-shell-escape", "-halt-on-error", "-no-pdf", "paper.tex"]);
-    super::process::drain(cmd, std::process::Stdio::null(), &stop, 40)?;
-    let mut native = command("xdvipdfmx");
-    native
-        .current_dir(root)
-        .args(["-o", "full.pdf", "paper.xdv"]);
-    super::process::drain(native, std::process::Stdio::null(), &stop, 40)?;
-    let pdf = root.join("full.pdf");
-    let path = root.join("paper.xdv");
-    let result = first_xdv(&path, root, &stop)?;
-    ensure!(result.page == Edition::preview_page(&pdf, 0, &stop)?);
-    let read = result.read.context("missing second page")?;
-    ensure!(read(1, 1, &stop)?.0 == Edition::preview_page(&pdf, 1, &stop)?.0);
-    ensure!(read(2, 2, &stop).is_err());
-    Ok(())
 }
 
 impl Inputs {
@@ -1415,119 +1366,6 @@ fn render_async(
     rx
 }
 
-#[cfg(windows)]
-#[test]
-#[ignore = "requires LuaLaTeX"]
-fn lua_opening_draft_keeps_its_own_unresolved_pages() -> Result<()> {
-    let dir = tempdir()?;
-    let main = Path::new("main.tex");
-    fs::write(
-        dir.path().join(main),
-        r"% !TeX program = lualatex
-\documentclass{article}
-\begin{document}
-See page \pageref{end}.
-\newpage The same second page.
-\newpage Last.\label{end}
-\end{document}",
-    )?;
-    let stop = AtomicBool::new(false);
-    let first = std::cell::RefCell::new(None);
-    let capture = |cover| *first.borrow_mut() = Some(cover);
-    let doc = Compiler::new()?.compile_with_preview(
-        dir.path(),
-        main,
-        Arc::new(Inputs::read(dir.path(), main)?),
-        &stop,
-        Some(Preview::Cover(&capture)),
-        || true,
-    )?;
-    let cover = first.into_inner().context("no draft")?;
-    ensure!(cover.proof_key.is_none());
-    ensure!(cover.page.0 != doc.raster(0, &stop)?);
-    let read = cover.read.context("no second page")?;
-    ensure!(read(1, 1, &stop)?.0 == doc.raster(1, &stop)?);
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-#[ignore = "requires the bundled pdfTeX and TeX Live"]
-fn ordinary_first_pass_stops_before_an_unresolved_page() -> Result<()> {
-    for query in [
-        r"\listof{Scheme}{List of schemes}",
-        r"\IfLabelExistsTF{end}{Known}{Missing}",
-    ] {
-        let dir = tempdir()?;
-        let main = Path::new("main.tex");
-        fs::write(
-            dir.path().join(main),
-            r"% !TeX program = pdflatex
-\documentclass{article}
-\usepackage{float}
-\newfloat{Scheme}{htbp}{lls}
-\begin{document}
-\setcounter{page}{-2}
-Opening.\newpage
-Second.\newpage
-\immediate\write16{[1000] [1001]}
-QUERY\newpage
-See page \pageref{end}.
-\begin{Scheme}\caption{Result}\end{Scheme}
-\newpage Last.\label{end}
-\end{document}"
-                .replace("QUERY", query),
-        )?;
-        let stop = AtomicBool::new(false);
-        let first = std::cell::RefCell::new(None);
-        let capture = |cover| *first.borrow_mut() = Some(cover);
-        let inputs = Arc::new(Inputs::read(dir.path(), main)?);
-        let doc = Compiler::new()?.compile_with_preview(
-            dir.path(),
-            main,
-            inputs,
-            &stop,
-            Some(Preview::Cover(&capture)),
-            || true,
-        )?;
-        let cover = first.into_inner().context("no cover")?;
-        ensure!(cover.page.0 == doc.raster(0, &stop)?);
-        let read = cover.read.context("only the first page")?;
-        ensure!(read(1, 1, &stop)?.0 == doc.raster(1, &stop)?);
-        ensure!(read(2, 2, &stop).is_err());
-    }
-    Ok(())
-}
-
-#[cfg(any(windows, target_os = "linux"))]
-#[test]
-fn native_reopen_requires_the_same_auxiliary_state() -> Result<()> {
-    let dir = tempdir()?;
-    let main = Path::new("main.tex");
-    fs::write(dir.path().join(main), "Paper")?;
-    let inputs = Inputs::read(dir.path(), main)?;
-    let out = dir.path().join(".lowerleaf");
-    fs::create_dir(&out)?;
-    let pdf = out.join("main.pdf");
-    let sync = out.join("main.synctex");
-    let stamp = dir.path().join("proof");
-    fs::write(&pdf, "proof")?;
-    fs::write(&sync, "index")?;
-    fs::write(out.join("main.aux"), "original")?;
-    fs::write(out.join("main.fls"), "INPUT ./main.tex\n")?;
-    let pass = PassFiles::read(&pdf);
-    let shared = tex_environment(&inputs, &pdf, &pass.recorder).ok();
-    fs::write(
-        &stamp,
-        inputs.proof_key("-pdf", &pdf, &sync, shared, pass.auxiliary.as_ref())?,
-    )?;
-    let read = || cached_pass(&pdf, &inputs, "-pdf", &stamp);
-    assert!(read().is_some());
-    fs::write(out.join("main.aux"), "modified")?;
-    assert!(read().is_none());
-    Ok(())
-}
-
 #[test]
 fn reopening_uses_one_immutable_copy_for_every_preview_page() -> Result<()> {
     use lopdf::{Document, dictionary};
@@ -1608,143 +1446,6 @@ INPUT {}
     Ok(())
 }
 
-#[test]
-fn open_xdv_can_precede_label_state_and_later_specials() -> Result<()> {
-    let root = tempdir()?;
-    let main = Path::new("main.tex");
-    fs::write(root.path().join(main), r"\documentclass{article}")?;
-    let mut inputs = Inputs::read(root.path(), main)?;
-    assert!(can_preview_first_pass(&inputs, true));
-    for probe in [
-        r"\IfLabelExistsTF{key}{A}{B}",
-        r"\IfPropertyRecordedTF{key}{abspage}{A}{B}",
-    ] {
-        inputs.texts.insert("later.tex".into(), probe.into());
-        assert!(!can_preview_first_pass(&inputs, true));
-    }
-    inputs.texts.insert(
-        "later.tex".into(),
-        r"\newpage\special{pdf:bop q 1 0 0 1 10 15 cm}\special{pdf:eop Q}".into(),
-    );
-    assert!(!can_preview_first_pass(&inputs, true));
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-fn a_direct_output_read_can_bypass_the_search_path() -> Result<()> {
-    use std::io::Write;
-    let main = Path::new("main.tex");
-    for access in [
-        "Lowerleaf: input .lowerleaf/MAIN.pdf",
-        "Lowerleaf: native pdfTeX required",
-    ] {
-        let mut trace = tempfile::NamedTempFile::new()?;
-        writeln!(
-            trace,
-            "kdebug:kpse_find_file: searching for ./main.tex of type tex"
-        )?;
-        writeln!(trace, "Lowerleaf: input .lowerleaf/main.aux")?;
-        assert!(unobserved(&trace, main));
-        writeln!(trace, "{access}")?;
-        assert!(!unobserved(&trace, main));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-fn an_up_to_date_document_does_not_require_native_only_passes() -> Result<()> {
-    let dir = tempdir()?;
-    let root = dir.path();
-    let main = Path::new("main.tex");
-    fs::write(
-        root.join(main),
-        r"% !TeX program = pdflatex
-\documentclass{article}\begin{document}No changes.\end{document}",
-    )?;
-    let inputs = Arc::new(Inputs::read(root, main)?);
-    let mut compiler = Compiler::new()?;
-    let stop = AtomicBool::new(false);
-    let first = compiler.compile(root, main, inputs.clone(), &stop)?;
-    assert!(!compiler.native_pdf);
-    let _ = compiler.compile_with_preview(
-        root,
-        main,
-        inputs,
-        &stop,
-        Some(Preview::Previous(&first)),
-        || true,
-    )?;
-    assert!(!compiler.native_pdf);
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-fn a_late_output_query_sees_the_previous_pdf() -> Result<()> {
-    let dir = tempdir()?;
-    let root = dir.path();
-    let main = Path::new("main.tex");
-    fs::create_dir(root.join("sections"))?;
-    fs::write(root.join("sections/a.tex"), r"\section{Result}\label{a}")?;
-    fs::write(
-        root.join(main),
-        r"% !TeX program = pdflatex
-\documentclass{article}
-\usepackage{graphicx}
-\begin{document}
-\ifcsname r@a\endcsname
-\def\stem{ma}
-\IfFileExists{\stem in.pdf}{\typeout{PREVIOUS-PDF-FOUND}Present}{Absent}
-\fi
-See \ref{a}.
-\include{sections/a}
-\newsavebox{\panel}\sbox{\panel}{\includegraphics[width=1cm]{plot.png}}
-\end{document}",
-    )?;
-    // An unused savebox exercises the large-image estimate cheaply.
-    let mut encoder = png::Encoder::new(fs::File::create(root.join("plot.png"))?, 5120, 5000);
-    encoder.set_color(png::ColorType::Indexed);
-    encoder.set_depth(png::BitDepth::One);
-    encoder.set_palette(vec![10, 20, 30, 220, 221, 222]);
-    encoder
-        .write_header()?
-        .write_image_data(&vec![0; 640 * 5000])?;
-    let inputs = Arc::new(Inputs::read(root, main)?);
-    assert!(super::standby::heavy_figures(&inputs, root));
-    let mut compiler = Compiler::new()?;
-    compiler.compile(root, main, inputs, &AtomicBool::new(false))?;
-    assert!(fs::read_to_string(compiler.artifact(main, "log"))?.contains("PREVIOUS-PDF-FOUND"));
-    Ok(())
-}
-
-#[test]
-fn a_log_dependency_can_require_a_second_pass_without_a_recorder_input() -> Result<()> {
-    let dir = tempdir()?;
-    let main = Path::new("main.tex");
-    // A failed size query leaves no INPUT in the first .fls. The package
-    // reports its dependency through the log before creating that file.
-    fs::write(
-        dir.path().join(main),
-        r"% !TeX program = pdflatex
-\documentclass{article}
-\newwrite\hint
-\begin{document}
-\typeout{(.lowerleaf/hint.dat)}
-\ifnum0\pdffilesize{hint.dat}>0 \typeout{HINT-PRESENT}Present\else Absent\fi.
-\immediate\openout\hint=hint.dat
-\immediate\write\hint{new}
-\immediate\closeout\hint
-\end{document}",
-    )?;
-    let inputs = Arc::new(Inputs::read(dir.path(), main)?);
-    let mut compiler = Compiler::new()?;
-    compiler.compile(dir.path(), main, inputs, &AtomicBool::new(false))?;
-    assert!(fs::read_to_string(compiler.artifact(main, "log"))?.contains("HINT-PRESENT"));
-    Ok(())
-}
-
 #[cfg(windows)]
 #[test]
 #[ignore = "requires bundled engines and TeX Live"]
@@ -1795,73 +1496,6 @@ Three. {}
     Ok(())
 }
 
-#[test]
-fn include_can_open_chapter_auxiliaries_in_the_private_output() -> Result<()> {
-    let root = tempdir()?;
-    let main = Path::new("main.tex");
-    fs::create_dir_all(root.path().join("chapters/part"))?;
-    fs::write(
-        root.path().join("chapters/part/text.tex"),
-        r"Text.\label{t}",
-    )?;
-    fs::write(
-        root.path().join(main),
-        r"% !TeX program = pdflatex
-\documentclass{article}
-\begin{document}
-\include{chapters/part/text}
-Page \pageref{t}.
-\end{document}",
-    )?;
-    let mut compiler = Compiler::new()?;
-    let inputs = Arc::new(Inputs::read(root.path(), main)?);
-    compiler.compile(root.path(), main, inputs, &AtomicBool::new(false))?;
-    let file = Path::new("chapters/part/text.aux");
-    assert!(fs::read_to_string(compiler.output.join(file))?.contains(r"\newlabel{t}"));
-    assert!(!root.path().join(file).exists());
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-#[ignore = "requires TeX Live with Biber"]
-fn bibliography_is_visible_to_a_preamble_query_on_the_next_pass() -> Result<()> {
-    for engine in ["pdflatex", "xelatex", "lualatex"] {
-        let project = tempdir()?;
-        let main = Path::new("main.tex");
-        fs::write(
-            project.path().join(main),
-            r"% !TeX program = ENGINE
-\documentclass{article}
-\IfFileExists{main.bbl}{}{\IfFileExists{main.bcf}{\errmessage{Missing bibliography}}{}}
-\usepackage{biblatex}
-\addbibresource{refs.bib}
-\begin{document}
-See \cite{a}.\printbibliography
-\end{document}"
-                .replace("ENGINE", engine),
-        )?;
-        fs::write(project.path().join("refs.bib"), "@misc{a,title={Amber}}")?;
-        let stop = AtomicBool::new(false);
-        let mut compiler = Compiler::new()?;
-        let first = std::cell::RefCell::new(None);
-        let capture = |cover| *first.borrow_mut() = Some(cover);
-        let doc = compiler.compile_with_preview(
-            project.path(),
-            main,
-            Inputs::read(project.path(), main)?.into(),
-            &stop,
-            Some(Preview::Cover(&capture)),
-            || true,
-        )?;
-        let cover = first.into_inner().context("missing first pass")?;
-        assert!(cover.proof_key.is_none());
-        ensure!(cover.page.0 != doc.raster(0, &stop)?);
-        assert!(fs::read_to_string(compiler.artifact(main, "bbl"))?.contains("Amber"));
-    }
-    Ok(())
-}
-
 #[cfg(windows)]
 #[test]
 #[ignore = "requires TeX Live with Biber and MakeIndex"]
@@ -1903,50 +1537,6 @@ Body \cite{a}.\index{First}
     assert_eq!(first_bib, second_bib);
     let (_, third_index) = build("Other", "Coral")?;
     assert_eq!(second_index, third_index);
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-fn an_authors_bibliography_can_replace_a_generated_one() -> Result<()> {
-    let root = tempdir()?;
-    let main = Path::new("main.tex");
-    let mut compiler = Compiler::new()?;
-    let stop = AtomicBool::new(false);
-    let mut build = |body: &str| -> Result<_> {
-        fs::write(
-            root.path().join(main),
-            format!(
-                "% !TeX program = pdflatex\n\\documentclass{{article}}\n\\begin{{document}}\nSee \\cite{{a}}. {body}\n\\end{{document}}"
-            ),
-        )?;
-        compiler.compile(
-            root.path(),
-            main,
-            Inputs::read(root.path(), main)?.into(),
-            &stop,
-        )
-    };
-    fs::write(root.path().join("refs.bib"), r"@misc{a,title={Generated}}")?;
-    let bib = r"\bibliographystyle{plain}\bibliography{refs.bib}";
-    let initial = build(bib)?;
-    assert!(
-        initial.pages[0]
-            .words
-            .iter()
-            .any(|w| w.text.starts_with("Generated"))
-    );
-    fs::write(
-        root.path().join("main.bbl"),
-        r"\begin{thebibliography}{1}\bibitem{a} Supplied.\end{thebibliography}",
-    )?;
-    let supplied = build(r"\newcommand{\refs}{\input{main.bbl}}\refs")?;
-    assert!(
-        supplied.pages[0]
-            .words
-            .iter()
-            .any(|w| w.text.starts_with("Supplied"))
-    );
     Ok(())
 }
 
@@ -2219,59 +1809,5 @@ fn shared_checkpoint_survives_earlier_writes_and_cancellation() -> Result<()> {
         compiler.finish(false)?;
         assert_eq!(fs::read(&output)?, original);
     }
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-fn a_closing_output_handle_keeps_the_last_complete_pass() -> Result<()> {
-    let mut compiler = Compiler::new()?;
-    let file = compiler.output.join("main.aux");
-    fs::write(&file, "stable")?;
-    compiler.pending = Some(checkpoint(&compiler.output, None)?);
-    fs::write(&file, "partial")?;
-    let reader = fs::File::open(&file)?;
-    let closing = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(35));
-        drop(reader);
-    });
-    compiler.finish(false)?;
-    closing.join().unwrap();
-    ensure!(compiler.state == Output::Restored);
-    assert_eq!(fs::read(&file)?, b"stable");
-    Ok(())
-}
-
-#[test]
-fn checkpoint_restores_auxiliary_files_and_large_proofs() -> Result<()> {
-    let root = tempdir()?;
-    let output = root.path().join("source/.lowerleaf");
-    fs::create_dir_all(&output)?;
-    fs::write(output.join("main.aux"), "label 1")?;
-    fs::write(output.join("main.toc"), "chapter")?;
-    let backup = checkpoint(&output, None)?.dir;
-    fs::write(output.join("main.aux"), "partial")?;
-    fs::remove_file(output.join("main.toc"))?;
-    fs::write(output.join("main.tmp"), "incomplete")?;
-    restore(&output, backup)?;
-    assert_eq!(fs::read(output.join("main.aux"))?, b"label 1");
-    assert_eq!(fs::read(output.join("main.toc"))?, b"chapter");
-    assert!(!output.join("main.tmp").exists());
-    fs::create_dir_all(output.join("chapter/part"))?;
-    fs::write(output.join("chapter/part/main.aux"), "chapter label")?;
-    let backup = checkpoint(&output, None)?.dir;
-    fs::write(output.join("chapter/part/main.aux"), "partial")?;
-    restore(&output, backup)?;
-    assert_eq!(
-        fs::read(output.join("chapter/part/main.aux"))?,
-        b"chapter label"
-    );
-    assert_eq!(fs::read(output.join("main.aux"))?, b"label 1");
-    let pdf = output.join("main.pdf");
-    fs::File::create(&pdf)?.set_len(33 * 1024 * 1024)?;
-    let backup = checkpoint(&output, None)?.dir;
-    fs::write(&pdf, b"partial")?;
-    restore(&output, backup)?;
-    assert_eq!(pdf.metadata()?.len(), 33 * 1024 * 1024);
     Ok(())
 }

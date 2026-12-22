@@ -1,5 +1,5 @@
 use super::{
-    inline::{PaperLine, inline_input, select_word},
+    inline::{PaperLine, inline_input, proof_layout, select_word},
     review::Sheet,
 };
 use crate::{
@@ -168,10 +168,13 @@ pub(super) fn edit_page(
     if e.inline.is_none() {
         if e.live_image.is_none()
             && sheet.extra() == 0.
-            && let Some((words, t)) = &e.echo
-            && !e.wait_for_paragraph(ui.ctx())
-            && page.words.get(words.clone()).is_some()
+            && let Some(echo) = &e.echo
+            // A paper edit was already visible. Keep it during the short
+            // hand-off to TeX instead of flashing the previous line.
+            && (echo.from_paper || !e.wait_for_paragraph(ui.ctx()))
+            && page.words.get(echo.words.clone()).is_some()
         {
+            let words = &echo.words;
             let line = PaperLine::new(
                 ui,
                 page,
@@ -179,9 +182,15 @@ pub(super) fn edit_page(
                 sheet.paper_at(rect, page.words[words.start].bounds[1]),
                 scale,
             );
-            let galley = ui
-                .painter()
-                .layout_no_wrap(t.clone(), line.font, Color32::BLACK);
+            let proof = proof_layout(
+                ui,
+                page,
+                words.clone(),
+                &echo.before,
+                line.font.clone(),
+                scale,
+            );
+            let (galley, background) = line.draft(ui, texture, &proof, &echo.text);
             let at = line.field.min;
             let painted = line.ink.union(Rect::from_min_size(at, galley.size()));
             let area = [
@@ -200,7 +209,7 @@ pub(super) fn edit_page(
                     .enumerate()
                     .any(|(i, w)| !words.contains(&i) && painted.contains(box_for(w).center()))
             {
-                ui.painter().rect_filled(line.ink, 0., Color32::WHITE);
+                ui.painter().add(background);
                 ui.painter().galley(at, galley, Color32::BLACK);
             }
         }
@@ -244,24 +253,18 @@ pub(super) fn edit_page(
                 sheet.paper_at(rect, page.words[edit.words.start].bounds[1]),
                 scale,
             );
-            // Preserve the PDF hit target while the invisible field owns the caret.
-            if edit.text == edit.proof_text {
-                line.field
-                    .set_center(pos2(line.field.center().x, line.ink.center().y));
-            }
             if edit.docked {
                 line.field.max.x = (line.ink.right() + 20.)
                     .max(line.field.left() + 75.)
                     .min(rect.right());
                 ui.painter().rect_filled(line.field, 2., Color32::WHITE);
             }
-            let mask = ui.painter().add(egui::Shape::Noop);
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(line.field)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
                 |ui| {
-                    ui.shrink_clip_rect(line.field.expand(1.));
+                    ui.shrink_clip_rect(line.field.union(line.ink).expand(1.));
                     ui.spacing_mut().interact_size.y = line.field.height();
                     let opening = edit.caret.is_some();
                     (changed, enter, escape) = inline_input(
@@ -270,12 +273,8 @@ pub(super) fn edit_page(
                         edit,
                         line.font.clone(),
                         line.field.width(),
-                        Some((page, scale)),
+                        Some((page, scale, &line, texture)),
                     );
-                    if edit.composing || edit.text != edit.proof_text {
-                        ui.painter()
-                            .set(mask, egui::Shape::rect_filled(line.ink, 0., Color32::WHITE));
-                    }
                     if !opening
                         && !edit.composing
                         && ui.input(|i| {

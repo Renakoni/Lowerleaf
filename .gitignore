@@ -2,6 +2,7 @@
 /typst-engine/target/
 /dist/
 /.playwright-mcp/
+/.impeccable/
 
 # Local research drafts, surveys, benchmark scripts, and raw results
 /FEASIBILITY.zh-CN.md

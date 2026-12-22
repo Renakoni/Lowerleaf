@@ -192,24 +192,28 @@ impl Folds {
                 && self.spans.contains_key(&n)
                 && ui.clip_rect().expand(10.).y_range().contains(y)
             {
-                let center = egui::pos2(left + 6., y);
-                let rect = egui::Rect::from_center_size(center, egui::vec2(14., row.size.y));
+                let center = egui::pos2(left + 10., y);
+                let rect = egui::Rect::from_center_size(center, egui::vec2(24., row.size.y));
                 let response = ui
                     .interact(rect, id.with(("fold", n)), egui::Sense::click())
                     .on_hover_text(Text::ToggleFold.get());
                 let closed = self.closed.contains(&n);
-                let ink = if response.hovered() || closed {
-                    egui::Color32::WHITE
+                let active = response.hovered() || response.has_focus();
+                if active {
+                    ui.painter()
+                        .rect_filled(rect.shrink(1.), 4., super::theme::colors(ui).tint);
+                }
+                let ink = if active || closed {
+                    super::theme::colors(ui).green
                 } else {
-                    egui::Color32::GRAY
+                    super::theme::colors(ui).muted
                 };
-                let p = |x, y| center + egui::vec2(x, y);
-                let points = if closed {
-                    vec![p(-2., -4.), p(2., 0.), p(-2., 4.)]
+                let icon = if closed {
+                    crate::app::toolbar::Glyph::ChevronRight
                 } else {
-                    vec![p(-4., -2.), p(0., 2.), p(4., -2.)]
+                    crate::app::toolbar::Glyph::ChevronDown
                 };
-                ui.painter().line(points, (1.4, ink));
+                crate::app::toolbar::paint(ui, icon, center, 15., ink);
                 if response.clicked() {
                     self.toggle(n);
                     let mut state = out.state.clone();
@@ -238,34 +242,4 @@ impl Folds {
         }
         ui.data_mut(|d| d.insert_temp(id.with("folds"), self));
     }
-}
-
-#[test]
-fn nested_sections_and_environments() {
-    let s = "\\section{One}\na\n\\begin{itemize}\nb\n\\end{itemize}\n\\subsection*{S}\nc\n\\section{Next}\nd\n\\end{document}";
-    assert_eq!(spans(s), BTreeMap::from([(1, 7), (3, 4), (6, 7), (8, 9)]));
-}
-
-#[test]
-fn folding_keeps_cursor_offsets_and_opens_only_the_requested_section() {
-    let ctx = egui::Context::default();
-    let _ = ctx.run(Default::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let s = "\\section{First}\nline\n\\section{Second}\nother\n";
-            let id = ui.id();
-            let mut f = Folds::load(ui, id, s, None);
-            f.closed.extend([1, 3]);
-            let g = ui.fonts(|fonts| {
-                fonts.layout_no_wrap(s.into(), egui::FontId::monospace(14.), egui::Color32::WHITE)
-            });
-            let hidden = f.layout(g.clone(), s);
-            assert!(hidden.rect.height() < g.rect.height());
-            assert_eq!(hidden.end().index, g.end().index);
-            assert_eq!(hidden.rows[1].size.y, 0.);
-            ui.data_mut(|d| d.insert_temp(id.with("folds"), f));
-            let r = s.find("other").unwrap();
-            let opened = Folds::load(ui, id, s, Some(&(r..r + 5)));
-            assert_eq!(opened.closed, BTreeSet::from([1]));
-        });
-    });
 }

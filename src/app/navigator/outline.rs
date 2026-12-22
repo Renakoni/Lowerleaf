@@ -2,12 +2,12 @@ use super::index::Heading;
 use crate::app::preferences::Preferences;
 use crate::i18n::Text;
 use anyhow::Result;
-use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, Sense, Ui, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, Id, Rect, Sense, Ui, pos2, vec2};
 use std::{collections::HashMap, path::Path};
 
-const HEADER: f32 = 32.;
+const HEADER: f32 = 36.;
 const GRIP: f32 = 8.;
-const ROW: f32 = 24.;
+const ROW: f32 = 29.;
 
 struct Entry {
     heading: Heading,
@@ -136,14 +136,19 @@ impl Outline {
             pos2(header.left() + 23., header.center().y),
             Align2::LEFT_CENTER,
             Text::Outline.get(),
-            FontId::proportional(14.),
+            super::theme::heading(14.),
             color,
         );
         if toggle.clicked() {
             prefs.outline_collapsed = !prefs.outline_collapsed;
         }
         if toggle.clicked() || drag.drag_stopped() {
-            prefs.save()?;
+            Preferences {
+                outline_collapsed: prefs.outline_collapsed,
+                outline_height: prefs.outline_height,
+                ..Preferences::load()
+            }
+            .save()?;
         }
         let files = pane(
             ui,
@@ -211,7 +216,8 @@ impl Outline {
                     let indent = (12. + entry.depth as f32 * 16.).min((rect.width() - 46.).max(0.));
                     let x = rect.left() + indent;
                     let room = rect.right() - x - if entry.branch { 23. } else { 5. };
-                    let text: egui::WidgetText = egui::RichText::new(&entry.label).size(13.).into();
+                    let text: egui::WidgetText =
+                        egui::RichText::new(&entry.label).size(13.5).into();
                     let galley = text.into_galley(
                         ui,
                         Some(egui::TextWrapMode::Truncate),
@@ -255,7 +261,7 @@ fn motion(ui: &Ui, id: Id, open: bool) -> f32 {
         .animate_bool_with_time_and_easing(id, open, 0.2, egui::emath::easing::cubic_out)
 }
 
-fn chevron(ui: &Ui, center: egui::Pos2, open: f32, color: Color32) {
+pub(super) fn chevron(ui: &Ui, center: egui::Pos2, open: f32, color: Color32) {
     let rotation = egui::emath::Rot2::from_angle(open * std::f32::consts::FRAC_PI_2);
     let pts = [vec2(-1.6, -3.3), vec2(1.7, 0.), vec2(-1.6, 3.3)];
     ui.painter().add(egui::Shape::line(

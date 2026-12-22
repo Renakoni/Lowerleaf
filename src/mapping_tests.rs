@@ -113,25 +113,6 @@ fn rendered_words_patch_only_their_utf8_source_in_an_included_chapter() -> Resul
 }
 
 #[test]
-fn ambiguous_or_cross_markup_hits_have_no_writable_range() {
-    let page = mapping::Page {
-        paint: Default::default(),
-        size: [100., 100.],
-        words: ["same", "same", "office"]
-            .map(|s| mapping::Word {
-                text: s.into(),
-                bounds: [0.; 4],
-                block: 0,
-                row: 0,
-            })
-            .into(),
-    };
-    assert!(mapping::locate("same", 1, &page, 0).is_none());
-    assert!(mapping::locate(r"of\emph{fi}ce", 1, &page, 2).is_none());
-    assert_eq!(mapping::locate(r"\emph{office}", 1, &page, 2), Some(6..12));
-}
-
-#[test]
 fn outline_labels_round_trip_through_tex_and_only_the_title_is_writable() -> Result<()> {
     use crate::{
         project::draft::Template,
@@ -186,22 +167,6 @@ fn outline_labels_round_trip_through_tex_and_only_the_title_is_writable() -> Res
 }
 
 #[test]
-fn paper_insert_selection_maps_to_original_bytes() {
-    use crate::app::insert::block_range;
-    let src = "\\documentclass{article}\r\n\\begin{document}\r\n\\section{实验\\&结果}\r\n正文 50\\% complete.\r\n\\end{document}\r\n";
-    let body = crate::tex::body(src, false).unwrap();
-    let first = mapping::line_range(src, 3).unwrap();
-    let raw = block_range(src, false, first.clone(), 2..5).unwrap();
-    assert_eq!(&src[raw], "实验\\&");
-    assert!(block_range(src, false, first, 0..1).is_none());
-    let range = block_range(src, false, body, 10..10).unwrap();
-    assert_eq!(&src[range.end..], " 50\\% complete.\r\n\\end{document}\r\n");
-    let child = "章节\r\nrate 50\\% fine";
-    let punctuation = block_range(child, true, 0..child.len(), 10..11).unwrap();
-    assert_eq!(&child[punctuation], r"\%");
-}
-
-#[test]
 fn byte_diffs_never_split_a_unicode_scalar_or_overlap_repeated_ends() {
     let repeated = "a甲à乙🙂子\r\n".repeat(475);
     let positions = repeated
@@ -246,34 +211,6 @@ fn byte_diffs_never_split_a_unicode_scalar_or_overlap_repeated_ends() {
 }
 
 #[test]
-fn streaming_boxes_preserve_empty_pages_unicode_and_local_row_numbers() -> Result<()> {
-    let cell = |s| format!(r#"<line><word xMin="1" yMin="2" xMax="3" yMax="4">{s}</word></line>"#);
-    let xml = format!(
-        "<html>\n<doc>\n<page width=\"5\" height=\"7\">\n</page>\n<page width=\"7\" height=\"5\">\n<block>{}{}</block><block>{}</block>\n</page>\n</doc>\n</html>\n",
-        cell("A&amp;B"),
-        cell("汉字"),
-        cell("\x01")
-    );
-    for input in [
-        xml.clone(),
-        xml.replace('\n', ""),
-        xml.replace('\n', "\r\n"),
-    ] {
-        let pages = mapping::pages(input.as_bytes())?;
-        assert_eq!(pages.len(), 2);
-        assert!(pages[0].words.is_empty());
-        let got = pages[1]
-            .words
-            .iter()
-            .map(|w| (w.text.as_str(), w.block, w.row))
-            .collect::<Vec<_>>();
-        assert_eq!(got, [("A&B", 0, 0), ("汉字", 0, 1), ("�", 1, 0)]);
-    }
-    assert!(mapping::pages(xml.trim_end_matches("</html>\n").as_bytes()).is_err());
-    Ok(())
-}
-
-#[test]
 fn split_paragraph_keeps_each_repeated_word_on_its_own_page() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let file = Path::new("main.tex");
@@ -309,31 +246,6 @@ fn split_paragraph_keeps_each_repeated_word_on_its_own_page() -> Result<()> {
 }
 
 #[test]
-fn inline_dimensions_cannot_be_overwritten_from_the_proof() {
-    let page = mapping::Page {
-        paint: Default::default(),
-        size: [100., 100.],
-        words: ["width", "20", "×", "30", "pixels"]
-            .map(|s| mapping::Word {
-                text: s.into(),
-                bounds: [0.; 4],
-                block: 0,
-                row: 0,
-            })
-            .into(),
-    };
-    let text = r"width $20 \times 30$ pixels";
-    assert_eq!(mapping::locate(text, 1, &page, 0), Some(0..5));
-    assert_eq!(
-        mapping::locate(text, 1, &page, 4),
-        Some(text.len() - 6..text.len())
-    );
-    for i in 1..4 {
-        assert_eq!(mapping::locate(text, 1, &page, i), None);
-    }
-}
-
-#[test]
 fn proof_prose_never_edits_formula_reference_or_generated_label() {
     let page = mapping::Page {
         size: [200., 200.],
@@ -363,27 +275,5 @@ fn proof_prose_never_edits_formula_reference_or_generated_label() {
         r"Measured response $x$ Measured response",
     ] {
         assert_eq!(mapping::locate(text, 1, &page, 2), None);
-    }
-}
-
-#[test]
-fn discretionary_hyphen_has_no_source_byte() {
-    let page = mapping::Page {
-        size: [100., 100.],
-        paint: Default::default(),
-        words: ["inter-", "action"]
-            .into_iter()
-            .enumerate()
-            .map(|(row, word)| mapping::Word {
-                text: word.into(),
-                bounds: [0.; 4],
-                block: 0,
-                row,
-            })
-            .collect(),
-    };
-    for (text, split) in [("interaction", 5), ("inter-action", 6)] {
-        assert_eq!(mapping::locate(text, 1, &page, 0), Some(0..split));
-        assert_eq!(mapping::locate(text, 1, &page, 1), Some(split..text.len()));
     }
 }

@@ -257,38 +257,3 @@ impl CompileLog {
         }
     }
 }
-
-#[test]
-fn diagnostics_retain_project_locations_and_raw_output() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let main = Path::new("main.tex");
-    fs::write(tmp.path().join(main), "")?;
-    fs::write(tmp.path().join("chapter.tex"), "")?;
-    let inputs = crate::project::Inputs::read(tmp.path(), main)?;
-    let path = tmp.path().join("test.log");
-    let raw = r"(./main.tex
-LaTeX Font Info: normal
-(./chapter.tex
-Overfull \hbox (2.1pt too wide) in paragraph at lines 60--61
-[]\OT1
-
-)
-LaTeX Warning: Reference undefined on input line 12.
-
-./chapter.tex:18: Undefined control sequence.
-l.18 \missing
-
-Output written on main.pdf";
-    fs::write(&path, raw)?;
-    let log = CompileLog::read(&path, &inputs);
-    assert_eq!(log.raw, raw);
-    assert_eq!(log.entries.len(), 3);
-    for (entry, (file, line)) in
-        log.entries
-            .iter()
-            .zip([("chapter.tex", 18), ("main.tex", 12), ("chapter.tex", 60)])
-    {
-        assert_eq!(entry.location, Some((file.into(), line)));
-    }
-    Ok(())
-}

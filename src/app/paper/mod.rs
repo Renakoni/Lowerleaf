@@ -16,7 +16,7 @@ use crate::{
         editing::{View, block_id, inline_id},
         preferences::Zoom,
         review::Review,
-        writing,
+        theme, writing,
     },
     editor::Editor,
     tex::Format,
@@ -26,7 +26,7 @@ use eframe::egui::{self, FontId};
 use inline::inline_input;
 use review::unplaced_changes;
 
-// templates/blank.tex uses A4 paper and 27 mm margins. Coordinates are PDF points.
+// The blank LaTeX document uses A4 paper and 27 mm margins. Coordinates are PDF points.
 const BLANK_WIDTH: f32 = 210. * 72. / 25.4;
 const BLANK_SIZE: egui::Vec2 = egui::vec2(BLANK_WIDTH, 297. * 72. / 25.4);
 pub(super) const BLANK_MARGIN: f32 = 27. * 72. / 25.4;
@@ -71,7 +71,6 @@ pub(super) fn comparison(
     ui.spacing_mut().item_spacing.y = 0.;
     let cmd = toolbar::proof_toolbar(ui, e, zoom, export, export && !e.is_typst())?;
     ui.spacing_mut().item_spacing.y = spacing;
-    *ui.visuals_mut() = egui::Visuals::light();
     page_view(ui, e, zoom, &mut View::Split, None, notes)?;
     Ok(cmd)
 }
@@ -117,9 +116,6 @@ pub(super) fn page_view(
             });
         }
         if e.typst.proof.is_some() {
-            if e.error.is_some() {
-                ui.colored_label(egui::Color32::from_rgb(151, 74, 30), Text::LastGood.get());
-            }
             return canvas::show(ui, e, None, zoom, view, format, notes);
         } else if e.error.is_none() {
             ui.vertical_centered(|ui| {
@@ -131,10 +127,25 @@ pub(super) fn page_view(
     }
     let Some(doc) = e.edition.clone() else {
         if let Some(error) = &e.error {
-            ui.add_space(35.);
-            ui.vertical_centered(|ui| {
-                ui.strong(error.lines().next().unwrap_or(Text::PreviewFailed.get()));
-                ui.label(Text::SeeLog.get());
+            let summary = e
+                .compile_log
+                .entries
+                .iter()
+                .find(|item| item.level == crate::typeset::log::Level::Error)
+                .and_then(|item| item.message.lines().next())
+                .unwrap_or(Text::SeeLog.get());
+            ui.add_space(ui.available_height() * 0.26);
+            egui::Frame::new().inner_margin(18).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        super::toolbar::glyph(super::toolbar::Glyph::FileWarning, 28.)
+                            .color(theme::colors(ui).danger),
+                    );
+                    ui.add_space(5.);
+                    ui.label(theme::title(Text::PreviewFailed.get(), 17.));
+                    ui.add(egui::Label::new(summary).wrap())
+                        .on_hover_text(error);
+                });
             });
         } else if let Some(sizes) = e.opening_sizes() {
             // A new proof starts at page one. Rebuild its verified prefix

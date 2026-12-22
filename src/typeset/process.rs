@@ -37,7 +37,7 @@ pub(super) fn check_progress(
     launch(cmd, Stdio::null(), diagnostics, false)?.finish(stop, timeout, progress)
 }
 
-pub(super) fn capture(
+pub(crate) fn capture(
     cmd: Command,
     input: Stdio,
     stop: &AtomicBool,

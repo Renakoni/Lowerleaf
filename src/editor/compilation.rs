@@ -43,6 +43,7 @@ impl Compilation {
         main: &Path,
         file: &Path,
         base: &str,
+        init_typst: bool,
     ) -> impl FnOnce(&Context) -> (Self, Worker) + use<> {
         let prefs = CompilePrefs::load(root);
         let external = project::external::External::default();
@@ -54,13 +55,20 @@ impl Compilation {
             root.to_owned(),
             main.to_owned(),
             repaint.clone(),
-            automatic(&prefs, main),
+            !init_typst && automatic(&prefs, main),
             false,
             false,
             external.clone(),
         );
         move |ctx| {
             repaint.attach(ctx.clone());
+            // The first online use can resolve transitive dependencies during
+            // the actual build. Reopening the local template stays offline.
+            if init_typst && let Some(client) = &worker.typst {
+                client.init_template();
+                worker.set_automatic(true);
+                worker.refresh();
+            }
             (
                 Self {
                     ctx: ctx.clone(),

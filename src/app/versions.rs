@@ -1,10 +1,14 @@
 use crate::i18n::{self, Text};
 use crate::{
+    app::{
+        theme,
+        toolbar::{self, Glyph},
+    },
     editor::Editor,
     project::git::{self, History},
 };
 use anyhow::{Result, ensure};
-use eframe::egui;
+use eframe::egui::{self, Align, AtomExt, FontId, Layout, RichText};
 use std::{path::PathBuf, sync::mpsc, thread};
 
 enum Reply {
@@ -13,9 +17,33 @@ enum Reply {
     Diff(String, String, String),
     Cloned(PathBuf),
 }
+
+fn revision_diff(ui: &egui::Ui, text: &str) -> egui::text::LayoutJob {
+    let colors = theme::colors(ui);
+    let mut job = egui::text::LayoutJob::default();
+    let mut in_hunk = false;
+    for line in text.split_inclusive('\n') {
+        let (ink, background) = match line.as_bytes()[0] {
+            b'@' => {
+                in_hunk = true;
+                (colors.muted, colors.canvas)
+            }
+            b'-' if in_hunk => (colors.danger, colors.removed),
+            b'+' if in_hunk => (colors.green, colors.added),
+            _ if in_hunk => (colors.ink, egui::Color32::TRANSPARENT),
+            _ => (colors.muted, egui::Color32::TRANSPARENT),
+        };
+        let mut style = egui::TextFormat::simple(FontId::monospace(13.), ink);
+        style.background = background;
+        style.line_height = Some(20.);
+        job.append(line, 0., style);
+    }
+    job
+}
+
 #[derive(Default)]
 pub struct Versions {
-    loaded: Option<PathBuf>,
+    loaded: Option<(PathBuf, u16)>,
     data: History,
     task: Option<mpsc::Receiver<Result<Reply>>>,
     note: String,
@@ -75,29 +103,38 @@ impl Versions {
         if self.clone_form {
             let mut target = None;
             let mut connect = false;
-            let modal = egui::Modal::new("clone-project".into()).show(ctx, |ui| {
+            let modal = crate::app::dialogs::dialog(ctx, "clone-project").show(ctx, |ui| {
                 ui.set_width(430.);
                 ui.heading(if self.connect {
                     Text::ConnectGit.get()
                 } else {
                     Text::CloneTitle.get()
                 });
+                ui.add_space(9.);
                 ui.label(Text::RepoUrl.get());
-                ui.text_edit_singleline(&mut self.url);
-                ui.small(Text::OverleafGit.get());
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.url)
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::symmetric(9, 7)),
+                );
+                ui.label(RichText::new(Text::OverleafGit.get()).color(theme::colors(ui).muted));
                 if !self.note.is_empty() {
                     ui.label(&self.note);
                 }
-                ui.horizontal(|ui| {
+                ui.add_space(14.);
+                theme::actions(ui, |ui| {
                     if self.connect {
-                        connect = ui.button(Text::ConnectOrigin.get()).clicked();
-                    } else if ui.button(Text::ChooseLocation.get()).clicked() {
+                        connect = theme::primary(ui, Text::ConnectOrigin.get(), 138.).clicked();
+                    } else if theme::primary(ui, Text::ChooseLocation.get(), 154.).clicked() {
                         target = rfd::FileDialog::new()
                             .set_title(Text::CloneToFolder.get())
                             .set_file_name("manuscript")
                             .save_file();
                     }
-                    if ui.button(Text::Cancel.get()).clicked() {
+                    if ui
+                        .add_sized([86., 34.], egui::Button::new(Text::Cancel.get()))
+                        .clicked()
+                    {
                         self.clone_form = false;
                     }
                 });
@@ -134,27 +171,48 @@ impl Versions {
             let hash = hash.clone();
             let mut restore = false;
             let mut close = false;
-            let modal = egui::Modal::new("revision-diff".into()).show(ctx, |ui| {
+            let modal = crate::app::dialogs::dialog(ctx, "revision-diff").show(ctx, |ui| {
                 ui.set_width(ctx.screen_rect().width().min(700.) - 68.);
-                ui.heading(format!("{} · {}", e.file.display(), &hash[..8]));
-                ui.label(Text::DiffTitle.get());
-                egui::ScrollArea::both()
-                    .max_height(ctx.screen_rect().height() * 0.46)
+                ui.label(theme::title(Text::DiffTitle.get(), 18.));
+                let file = format!("{} · {}", e.file.display(), &hash[..8]);
+                ui.add(
+                    egui::Label::new(RichText::new(&file).color(theme::colors(ui).muted))
+                        .truncate(),
+                )
+                .on_hover_text(&file);
+                ui.add_space(8.);
+                egui::Frame::new()
+                    .inner_margin(12)
+                    .fill(theme::colors(ui).chrome)
+                    .corner_radius(8)
                     .show(ui, |ui| {
-                        ui.monospace(if text.is_empty() {
-                            Text::SameFile.get()
-                        } else {
-                            text
-                        });
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::both()
+                            .max_height(ctx.screen_rect().height() * 0.44)
+                            .show(ui, |ui| {
+                                if text.is_empty() {
+                                    ui.label(Text::SameFile.get());
+                                } else {
+                                    ui.add(egui::Label::new(revision_diff(ui, text)).extend());
+                                }
+                            });
                     });
-                ui.horizontal(|ui| {
+                ui.add_space(12.);
+                theme::actions(ui, |ui| {
                     restore = ui
-                        .add_enabled(
-                            !text.is_empty() && !e.conflict,
-                            egui::Button::new(Text::RestoreRevision.get()),
-                        )
+                        .add_enabled_ui(!text.is_empty() && !e.conflict, |ui| {
+                            theme::filled(
+                                ui,
+                                Text::RestoreRevision.get(),
+                                198.,
+                                theme::colors(ui).danger,
+                            )
+                            .clicked()
+                        })
+                        .inner;
+                    close = ui
+                        .add_sized([86., 34.], egui::Button::new(Text::Close.get()))
                         .clicked();
-                    close = ui.button(Text::Close.get()).clicked();
                 });
             });
             if restore {
@@ -173,7 +231,7 @@ impl Versions {
             }
         }
         if self.busy() {
-            egui::Modal::new("git-working".into()).show(ctx, |ui| {
+            crate::app::dialogs::dialog(ctx, "git-working").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(Text::GitRunning.get());
@@ -185,18 +243,39 @@ impl Versions {
     pub fn modal_open(&self) -> bool {
         self.clone_form || self.diff.is_some() || self.busy()
     }
-    pub fn pane(&mut self, ui: &mut egui::Ui, e: &mut Editor) -> Result<()> {
+    pub fn pane(&mut self, ui: &mut egui::Ui, e: &mut Editor, limit: u16) -> Result<()> {
+        let colors = theme::colors(ui);
         let root = e.root.clone();
         let file = e.file.clone();
         let ctx = ui.ctx().clone();
-        if self.loaded.as_ref() != Some(&file) && !self.busy() {
-            self.loaded = Some(file.clone());
+        if self
+            .loaded
+            .as_ref()
+            .is_none_or(|(f, n)| f != &file || *n != limit)
+            && !self.busy()
+        {
+            self.loaded = Some((file.clone(), limit));
             self.data = Default::default();
             let (r, f) = (root.clone(), file.clone());
-            self.spawn(&ctx, move || Ok(Reply::List(git::history(&r, &f)?)));
+            self.spawn(&ctx, move || Ok(Reply::List(git::history(&r, &f, limit)?)));
         }
-        ui.strong(Text::History.get());
-        ui.small(e.file.display().to_string());
+        ui.horizontal(|ui| {
+            ui.label(theme::title(Text::History.get(), 14.));
+            if self.data.repo {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if toolbar::icon_button(ui, Glyph::RefreshCw, Text::Refresh.get()).clicked() {
+                        self.loaded = None;
+                    }
+                });
+            }
+        });
+        ui.horizontal(|ui| {
+            let (icon, ink) = toolbar::file_icon(ui, &e.file);
+            ui.label(toolbar::glyph(icon, 16.).color(ink));
+            let label = e.file.to_string_lossy();
+            ui.add(egui::Label::new(label.as_ref()).truncate())
+                .on_hover_text(label.as_ref());
+        });
         ui.separator();
         if !self.note.is_empty() {
             ui.label(&self.note);
@@ -205,45 +284,72 @@ impl Versions {
             return Ok(());
         }
         if !self.data.repo {
-            ui.label(if e.untitled.is_some() {
-                Text::SaveForHistory.get()
-            } else {
-                Text::NoRepository.get()
-            });
-            if ui
-                .add_enabled(e.untitled.is_none(), egui::Button::new(Text::InitGit.get()))
-                .on_hover_text(root.display().to_string())
-                .clicked()
-            {
+            let init = ui
+                .vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() * 0.11).min(70.));
+                    ui.label(toolbar::glyph(Glyph::GitBranch, 34.).color(colors.muted));
+                    ui.add_space(6.);
+                    let message = if e.untitled.is_some() {
+                        Text::SaveForHistory
+                    } else {
+                        Text::NoRepository
+                    };
+                    ui.label(RichText::new(message.get()).color(colors.muted));
+                    ui.add_space(9.);
+                    let width = ui.available_width().min(170.);
+                    let init = ui
+                        .add_enabled_ui(e.untitled.is_none(), |ui| {
+                            theme::primary(ui, Text::InitGit.get(), width)
+                                .on_hover_text(root.display().to_string())
+                                .clicked()
+                        })
+                        .inner;
+                    if ui
+                        .add_sized([width, 34.], egui::Button::new(Text::CloneMenu.get()))
+                        .clicked()
+                    {
+                        self.clone_form();
+                    }
+                    init
+                })
+                .inner;
+            if init {
                 let r = root.clone();
                 self.spawn(&ctx, move || {
                     git::init(&r)?;
                     Ok(Reply::Changed)
                 });
             }
-            if ui.button(Text::CloneMenu.get()).clicked() {
-                self.clone_form();
-            }
             return Ok(());
         }
-        ui.label(i18n::branch(&self.data.branch));
+        ui.horizontal(|ui| {
+            ui.label(toolbar::glyph(Glyph::GitBranch, 16.).color(colors.green));
+            ui.add(egui::Label::new(i18n::branch(&self.data.branch)).truncate())
+                .on_hover_text(&self.data.branch);
+        });
         if !self.data.remote && ui.button(Text::ConnectRemote.get()).clicked() {
             self.clone_form = true;
             self.connect = true;
             self.note.clear();
         }
 
-        ui.add(egui::TextEdit::singleline(&mut self.message).hint_text(Text::CommitMessage.get()));
+        ui.add_space(6.);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.message)
+                .desired_width(f32::INFINITY)
+                .margin(egui::Margin::symmetric(8, 7))
+                .hint_text(Text::CommitMessage.get()),
+        );
+        let commit = if e.reviewing {
+            Text::CommitReview
+        } else {
+            Text::CommitFile
+        };
         if ui
-            .add_enabled(
-                !self.message.trim().is_empty() && !e.conflict,
-                egui::Button::new(if e.reviewing {
-                    Text::CommitReview.get()
-                } else {
-                    Text::CommitFile.get()
-                }),
-            )
-            .clicked()
+            .add_enabled_ui(!self.message.trim().is_empty() && !e.conflict, |ui| {
+                theme::primary(ui, commit.get(), ui.available_width()).clicked()
+            })
+            .inner
         {
             e.flush()?;
             let msg = self.message.trim().to_owned();
@@ -267,11 +373,23 @@ impl Versions {
             });
         }
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding.x = 7.;
+            ui.spacing_mut().item_spacing.x = 5.;
             for (label, pull) in [(Text::Pull.get(), true), (Text::Push.get(), false)] {
                 if ui
                     .add_enabled(
                         self.data.remote && !self.busy() && !e.conflict,
-                        egui::Button::new(label),
+                        egui::Button::new((
+                            toolbar::glyph(
+                                if pull {
+                                    Glyph::ArrowDown
+                                } else {
+                                    Glyph::ArrowUp
+                                },
+                                15.,
+                            ),
+                            label,
+                        )),
                     )
                     .on_hover_text(Text::Upstream.get())
                     .clicked()
@@ -288,21 +406,36 @@ impl Versions {
                     });
                 }
             }
-            if ui.button(Text::Refresh.get()).clicked() {
-                self.loaded = None;
-            }
         });
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
             if self.data.commits.is_empty() {
-                ui.small(Text::NoCommits.get());
+                ui.weak(Text::NoCommits.get());
             }
             let mut selected = None;
             for rev in &self.data.commits {
-                if ui.selectable_label(false, &rev.title).clicked() {
+                if ui
+                    .add(
+                        egui::Button::new((
+                            toolbar::glyph(Glyph::GitCommitHorizontal, 16.).color(colors.green),
+                            rev.title.as_str().atom_shrink(true),
+                        ))
+                        .frame_when_inactive(false)
+                        .truncate(),
+                    )
+                    .on_hover_text(&rev.title)
+                    .clicked()
+                {
                     selected = Some(rev.hash.clone());
                 }
-                ui.small(format!("{}  ·  {}", rev.date, &rev.hash[..8]));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{}  ·  {}", rev.date, &rev.hash[..8]))
+                            .size(12.5)
+                            .color(colors.muted),
+                    )
+                    .truncate(),
+                );
                 ui.separator();
             }
             if let Some(hash) = selected {

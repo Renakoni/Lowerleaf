@@ -65,6 +65,14 @@ pub fn image_limits() -> image::Limits {
     limits
 }
 
+pub(crate) fn curl() -> Option<Command> {
+    #[cfg(windows)]
+    let path = PathBuf::from(env::var_os("SystemRoot")?).join("System32/curl.exe");
+    #[cfg(not(windows))]
+    let path = "curl";
+    Some(command(path))
+}
+
 pub fn command(name: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(windows)]
     {

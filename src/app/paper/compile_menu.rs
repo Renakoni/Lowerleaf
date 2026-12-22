@@ -1,7 +1,7 @@
 //! Compile controls for the source strip and status for a bound preview.
 use crate::i18n::{self, Text};
 use crate::{
-    app::{menus::Command, theme::GREEN, toolbar::Icon},
+    app::{groups::TAB_HEIGHT, menus::Command, theme, toolbar::Icon},
     editor::Editor,
     project::targets::manuscript,
 };
@@ -22,7 +22,6 @@ fn popup(
         .width(width)
         .layout(egui::Layout::top_down_justified(Align::LEFT))
         .show(|ui| {
-            ui.visuals_mut().selection.bg_fill = Color32::from_rgb(42, 80, 74);
             ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             ui.spacing_mut().item_spacing = vec2(3., 2.);
             ui.spacing_mut().button_padding = vec2(9., 4.);
@@ -42,8 +41,12 @@ fn options(ui: &mut Ui, e: &Editor, file: &Path) -> Option<Command> {
     let valid = !target.as_os_str().is_empty() && !e.external_pending();
     if valid {
         ui.add(
-            egui::Label::new(RichText::new(target.display().to_string()).size(12.).weak())
-                .truncate(),
+            egui::Label::new(
+                RichText::new(target.to_string_lossy().as_ref())
+                    .size(13.)
+                    .color(theme::colors(ui).muted),
+            )
+            .truncate(),
         );
         ui.separator();
     }
@@ -68,50 +71,43 @@ fn options(ui: &mut Ui, e: &Editor, file: &Path) -> Option<Command> {
     }
     ui.button(Text::CompilerSettings.get())
         .clicked()
-        .then_some(Command::Settings)
+        .then_some(Command::Settings(crate::app::settings::Section::Compiler))
 }
 
 pub(super) fn status(ui: &mut Ui, e: &Editor) -> Option<Command> {
+    let colors = theme::colors(ui);
     let active = e.compiling();
     let external = e.external_pending();
     let (icon, ink, status) = if external {
-        (Icon::Retry, Color32::GRAY, Text::WaitingExternal.get())
+        (Icon::Retry, colors.muted, Text::WaitingExternal.get())
     } else if e.conflict {
-        (
-            Icon::Retry,
-            Color32::from_rgb(166, 71, 36),
-            Text::ResolveConflict.get(),
-        )
+        (Icon::Retry, colors.danger, Text::ResolveConflict.get())
     } else if active {
-        (Icon::Working, GREEN, Text::Compiling.get())
+        (Icon::Working, colors.green, Text::Compiling.get())
     } else if e.error.is_some() {
-        (
-            Icon::Retry,
-            Color32::from_rgb(166, 71, 36),
-            Text::LastFailed.get(),
-        )
+        (Icon::Retry, colors.danger, Text::LastFailed.get())
     } else if e.pending || e.dirty() || e.pages() == 0 {
-        (Icon::Play, GREEN, Text::Queued.get())
+        (Icon::Play, colors.green, Text::Queued.get())
     } else {
-        (Icon::Check, GREEN, Text::UpToDate.get())
+        (Icon::Check, colors.green, Text::UpToDate.get())
     };
     let enabled = e.has_target() && !e.composing && !e.conflict && !active && !external;
+    let name = e.main.to_string_lossy();
     let hint = if enabled {
-        i18n::compile_hint(e.main.display(), status)
+        i18n::compile_hint(name, status)
     } else {
-        format!("{} · {}", e.main.display(), status)
+        format!("{name} · {status}")
     };
     let (rect, run) = ui.allocate_exact_size(
-        vec2(26., 20.),
+        vec2(27., 27.),
         if enabled {
             Sense::click()
         } else {
             Sense::hover()
         },
     );
-    if run.hovered() && enabled {
-        ui.painter()
-            .rect_filled(rect, 5., Color32::from_rgb(220, 237, 229));
+    if (run.hovered() || run.has_focus()) && enabled {
+        ui.painter().rect_filled(rect, 5., colors.tint);
     }
     let icon = if run.hovered() && enabled {
         Icon::Retry
@@ -121,21 +117,21 @@ pub(super) fn status(ui: &mut Ui, e: &Editor) -> Option<Command> {
     icon.paint(
         ui,
         rect.center(),
-        if e.has_target() { ink } else { Color32::GRAY },
+        if e.has_target() { ink } else { colors.muted },
     );
     run.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &hint));
     (run.on_hover_text(hint).clicked() && enabled).then_some(Command::RefreshProof)
 }
 
-pub(in crate::app) const WIDTH: f32 = 54.;
+pub(in crate::app) const WIDTH: f32 = 64.;
 
 pub(in crate::app) fn source(ui: &mut Ui, e: &Editor, file: &Path) -> Option<Command> {
     let area = ui.available_rect_before_wrap();
     let rect = egui::Rect::from_min_size(
-        egui::pos2(area.right() - WIDTH, area.top() + 4.5),
-        vec2(46., 23.),
+        egui::pos2(area.right() - WIDTH, area.top() + (TAB_HEIGHT - 25.) / 2.),
+        vec2(56., 25.),
     );
-    let (left, right) = rect.split_left_right_at_x(rect.left() + 27.);
+    let (left, right) = rect.split_left_right_at_x(rect.left() + 32.);
     let busy = e.compiling() && e.source_target(file) == e.main;
     let external = e.external_pending();
     let enabled =
@@ -150,24 +146,44 @@ pub(in crate::app) fn source(ui: &mut Ui, e: &Editor, file: &Path) -> Option<Com
         },
     );
     let arrow = ui.interact(right, ui.id().with("compile-options"), Sense::click());
-    let hovered = run.hovered() || arrow.hovered() || run.has_focus() || arrow.has_focus();
-    let fill = if hovered {
-        Color32::from_rgb(47, 89, 83)
+    let colors = theme::colors(ui);
+    let (fill, ink) = if ui.visuals().dark_mode {
+        (colors.tint, colors.green)
     } else {
-        Color32::from_rgb(38, 67, 63)
+        (colors.green, colors.panel)
     };
-    let ink = Color32::from_rgb(148, 220, 200);
-    ui.painter().rect_filled(rect, 5., fill);
+    ui.painter().rect_filled(rect, 7., fill);
+    for half in [&run, &arrow] {
+        if half.hovered() || half.has_focus() {
+            ui.painter().with_clip_rect(half.rect).rect_filled(
+                rect,
+                7.,
+                fill.lerp_to_gamma(colors.ink, 0.12),
+            );
+            if half.has_focus() {
+                ui.painter().rect_stroke(
+                    half.rect.shrink(2.),
+                    5.,
+                    (1., ink),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
     ui.painter().vline(
         left.right(),
-        rect.shrink(5.).y_range(),
-        (1., Color32::from_rgb(71, 107, 100)),
+        rect.shrink(6.).y_range(),
+        (1., ink.gamma_multiply(0.34)),
     );
     let icon = if busy { Icon::Working } else { Icon::Play };
     icon.paint(
         ui,
         left.center(),
-        if enabled || busy { ink } else { Color32::GRAY },
+        if enabled || busy {
+            ink
+        } else {
+            ink.gamma_multiply(0.55)
+        },
     );
     Icon::Down.paint(ui, right.center(), ink);
     let hint = if external {

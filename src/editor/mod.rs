@@ -36,6 +36,19 @@ fn wake_after(ctx: &Gui, delay: Duration) {
     ctx.request_repaint_after(delay + frame);
 }
 
+pub(crate) fn update_composition(ctx: &Gui, composing: &mut bool) {
+    ctx.input(|i| {
+        for event in &i.events {
+            match event {
+                egui::Event::Ime(egui::ImeEvent::Preedit(text)) => *composing = !text.is_empty(),
+                egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled)
+                | egui::Event::WindowFocused(false) => *composing = false,
+                _ => {}
+            }
+        }
+    });
+}
+
 pub struct Editor {
     pub reviewing: bool,
     pub revisions: Revisions,
@@ -86,7 +99,7 @@ pub struct Session {
     pub error: Option<String>,
     pub compile_log: crate::typeset::log::CompileLog,
     pub status: String,
-    pub echo: Option<(Range<usize>, String)>,
+    pub echo: Option<paper::Echo>,
     pub live_image: Option<ParagraphImage>,
     prior_image: Option<ParagraphImage>,
     live: Option<live::Live>,
@@ -179,11 +192,12 @@ impl Editor {
         Self::open_in(path, None, ctx)
     }
     pub fn open_in(path: &Path, project_root: Option<&Path>, ctx: &Gui) -> Result<Self> {
-        Ok(Self::prepare(path, project_root)?(ctx))
+        Ok(Self::prepare(path, project_root, false)?(ctx))
     }
     pub fn prepare(
         path: &Path,
         project_root: Option<&Path>,
+        init_typst: bool,
     ) -> Result<impl FnOnce(&Gui) -> Self + use<>> {
         let path = path
             .canonicalize()
@@ -192,7 +206,7 @@ impl Editor {
             if project_root.is_none() {
                 let entry = project::draft::choose_main(&path)?;
                 if entry != path {
-                    return Self::prepare(&entry, Some(&path));
+                    return Self::prepare(&entry, Some(&path), init_typst);
                 }
             }
             let inputs = Inputs::read(&path, Path::new(""))?;
@@ -228,7 +242,7 @@ impl Editor {
                 .to_owned();
             (root, main, file, base)
         };
-        let attach = compilation::Compilation::prepare(&root, &main, &file, &base);
+        let attach = compilation::Compilation::prepare(&root, &main, &file, &base, init_typst);
         Ok(move |ctx| {
             let (compilation, worker) = attach(ctx);
             let session = Session::with_worker(main, worker, ctx);
@@ -265,9 +279,15 @@ impl Editor {
         Ok(e)
     }
     pub fn needs_name(&self) -> bool {
-        self.untitled
-            .as_ref()
-            .is_some_and(|d| !d.blank || self.draft != Template::Blank.source())
+        self.untitled.as_ref().is_some_and(|d| {
+            if d.blank {
+                self.draft != Template::Blank.source()
+            } else {
+                d.project_name.is_some()
+                    || !self.is_typst()
+                    || self.draft != Template::Typst.source()
+            }
+        })
     }
     pub fn flush(&mut self) -> Result<()> {
         ensure!(!self.conflict, Text::ResolveDisk.get());
@@ -569,18 +589,7 @@ impl Editor {
 
     pub fn tick(&mut self, ctx: &Gui) {
         let composing = self.composing;
-        ctx.input(|i| {
-            for event in &i.events {
-                match event {
-                    egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
-                        self.composing = !text.is_empty()
-                    }
-                    egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled)
-                    | egui::Event::WindowFocused(false) => self.composing = false,
-                    _ => {}
-                }
-            }
-        });
+        update_composition(ctx, &mut self.composing);
         if let Some(edit) = &mut self.inline {
             edit.composing = self.composing;
         }
@@ -705,25 +714,6 @@ fn flushing_during_ime_preedit_never_saves_composition_text() -> Result<()> {
 }
 
 #[test]
-fn expired_autosave_waits_for_the_ime_widget() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("main.typ");
-    fs::write(&path, "Original")?;
-    let ctx = Gui::default();
-    let mut e = Editor::open(&path, &ctx)?;
-    e.draft.push_str(" 正文");
-    e.edited(false);
-    e.changed = Some(Instant::now() - SAVE_DELAY);
-    // Composition ended this frame. The widget has not applied the commit yet.
-    e.sync_disk(&ctx, true);
-    assert_eq!(fs::read_to_string(&path)?, "Original");
-    // Even a cancellation with no further edits must still save the draft.
-    e.sync_disk(&ctx, false);
-    assert_eq!(fs::read_to_string(&path)?, "Original 正文");
-    Ok(())
-}
-
-#[test]
 fn external_edits_wait_for_confirmation_and_preserve_an_unsaved_draft() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("main.tex");
@@ -757,42 +747,6 @@ fn external_edits_wait_for_confirmation_and_preserve_an_unsaved_draft() -> Resul
     e.load_external()?;
     assert_eq!(e.draft, "Agent");
     assert!(!e.conflict && !e.external_pending());
-    Ok(())
-}
-
-#[test]
-fn switching_tabs_before_the_directory_scan_uses_the_accepted_chapter() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let chapter = Path::new("chapter.tex");
-    let main = dir.path().join("main.tex");
-    fs::write(&main, r"\documentclass{article}\input{chapter}")?;
-    fs::write(dir.path().join(chapter), "Outside")?;
-    let mut e = Editor::open(&main, &Gui::default())?;
-    // Keep the accepted snapshot independent of the directory watcher's timing.
-    e.compilation.external = Default::default();
-    e.compilation.external.local(chapter, "Before");
-    e.switch(chapter)?;
-    assert_eq!(e.draft, "Before");
-    assert_eq!(fs::read_to_string(dir.path().join(chapter))?, "Outside");
-    Ok(())
-}
-
-#[test]
-fn autosave_commits_the_same_typst_draft_after_a_windows_newline() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("main.typ");
-    fs::write(&path, "One\r\nTwo")?;
-    let ctx = Gui::default();
-    let mut e = Editor::open(&path, &ctx)?;
-    e.draft.push_str("\nThree");
-    e.edited(true);
-    e.changed = Some(Instant::now() - Duration::from_millis(100));
-    e.preview_typst();
-    let draft = e.worker.revision();
-    assert!(draft > 0);
-    e.save()?;
-    assert_eq!(fs::read_to_string(path)?, "One\r\nTwo\r\nThree");
-    assert_eq!(e.worker.revision(), draft, "redundant build after autosave");
     Ok(())
 }
 

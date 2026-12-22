@@ -1,4 +1,5 @@
 use super::{PaperInput, Target};
+use crate::app::{theme, toolbar};
 use crate::i18n::{self, Text};
 use crate::{editor::Editor, tex::blocks::Context as BlockContext, typeset::mapping};
 use anyhow::{Result, ensure};
@@ -99,7 +100,7 @@ impl PaperForm {
     pub fn show(&mut self, ctx: &egui::Context, e: &mut Editor) -> Result<(bool, bool)> {
         let mut submit = false;
         let mut close = false;
-        let modal = egui::Modal::new("insert-object".into()).show(ctx, |ui| {
+        let modal = crate::app::dialogs::dialog(ctx, "insert-object").show(ctx, |ui| {
             let layer = ui.layer_id();
             let focus = !ui.is_sizing_pass()
                 && ui.memory(|m| m.top_modal_layer() == Some(layer))
@@ -116,16 +117,19 @@ impl PaperForm {
                 .filter(|b| *b == b'\n')
                 .count()
                 + 1;
-            ui.small(i18n::insert_at(
-                if self.kind == PaperInput::Display && self.target.range.is_empty() {
-                    Text::AfterParagraph.get()
-                } else {
-                    Text::OnPage.get()
-                },
-                self.target.file.display(),
-                line,
-            ));
-            ui.separator();
+            ui.label(
+                egui::RichText::new(i18n::insert_at(
+                    if self.kind == PaperInput::Display && self.target.range.is_empty() {
+                        Text::AfterParagraph.get()
+                    } else {
+                        Text::OnPage.get()
+                    },
+                    self.target.file.display(),
+                    line,
+                ))
+                .color(theme::colors(ui).muted),
+            );
+            ui.add_space(9.);
             match self.kind {
                 PaperInput::Math | PaperInput::Display => {
                     ui.label(Text::LaTeXMath.get());
@@ -133,17 +137,15 @@ impl PaperForm {
                         egui::TextEdit::multiline(&mut self.value)
                             .font(egui::TextStyle::Monospace)
                             .desired_width(f32::INFINITY)
-                            .desired_rows(3),
+                            .margin(egui::Margin::same(10))
+                            .desired_rows(4),
                     );
                     if focus {
                         field.request_focus();
                     }
                 }
                 PaperInput::Citation => {
-                    let field = ui.add(
-                        egui::TextEdit::singleline(&mut self.value)
-                            .hint_text(Text::SearchCitations.get()),
-                    );
+                    let field = toolbar::search(ui, &mut self.value, Text::SearchCitations);
                     if focus {
                         field.request_focus();
                     }
@@ -182,21 +184,31 @@ impl PaperForm {
                 }
                 PaperInput::Link => {
                     ui.label(Text::LinkUrl.get());
-                    let field = ui.text_edit_singleline(&mut self.value);
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut self.value)
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(9, 7)),
+                    );
                     if focus {
                         field.request_focus();
                     }
                     ui.label(Text::LinkCaption.get());
-                    ui.text_edit_singleline(&mut self.caption);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.caption)
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(9, 7)),
+                    );
                 }
             }
             if let Some(err) = &self.error {
-                ui.label(err);
+                ui.colored_label(theme::colors(ui).danger, err);
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                submit |= ui.button(Text::Insert.get()).clicked();
-                close = ui.button(Text::Cancel.get()).clicked();
+            ui.add_space(16.);
+            theme::actions(ui, |ui| {
+                submit |= theme::primary(ui, Text::Insert.get(), 100.).clicked();
+                close = ui
+                    .add_sized([86., 34.], egui::Button::new(Text::Cancel.get()))
+                    .clicked();
             });
             if matches!(self.kind, PaperInput::Citation | PaperInput::Link)
                 && !e.composing

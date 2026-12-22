@@ -62,7 +62,6 @@ impl App {
                     | Command::ImportReview
                     | Command::Review
                     | Command::Convert(_)
-                    | Command::Count
             )
         {
             return false;
@@ -100,7 +99,23 @@ impl App {
             return false;
         }
         match cmd {
+            Command::SaveTemplate => {
+                e.has_target()
+                    && !e.composing
+                    && !e.conflict
+                    && !e.external_pending()
+                    && !e.reviewing
+            }
             Command::Save | Command::SaveAs => !e.composing,
+            #[cfg(windows)]
+            Command::SaveOverleaf => {
+                e.has_target()
+                    && crate::project::is_tex(&e.main)
+                    && !e.composing
+                    && !e.reviewing
+                    && !e.conflict
+                    && !e.external_pending()
+            }
             Command::RefreshProof => e.has_target() && !e.composing && !e.conflict,
             Command::Compile | Command::AutoCompile | Command::CleanCompile => {
                 !e.conflict
@@ -178,7 +193,7 @@ impl App {
                             .is_some_and(|(f, s)| f == &e.file && s == &e.draft)
             }
             Command::ToggleReview => !e.composing && !e.conflict,
-            Command::Count => e.edition.is_some() && !e.pending && !e.dirty() && e.error.is_none(),
+            Command::Count => e.proof_ready() && (e.edition.is_some() || e.word_count().is_some()),
             #[cfg(windows)]
             Command::Print => !e.is_typst() && self.enabled(Command::Export),
             Command::Export if e.reviewing => {
@@ -266,7 +281,13 @@ impl App {
             | Command::Separator => {
                 return Ok(());
             }
-            Command::Gallery => self.gallery = true,
+            #[cfg(windows)]
+            Command::Overleaf => self.overleaf = Some(super::overleaf::Projects::default()),
+            #[cfg(windows)]
+            Command::SaveOverleaf => self.save_to_overleaf()?,
+            Command::Gallery | Command::SaveTemplate => {
+                self.show_templates(matches!(cmd, Command::SaveTemplate))
+            }
             Command::OpenFolder => {
                 if let Some(p) = rfd::FileDialog::new()
                     .set_title(Text::OpenProject.get())
@@ -346,10 +367,9 @@ impl App {
                 self.nav.capture_note(e, t.range)?;
                 self.focus = false;
             }
-            Command::Settings => {
+            Command::Settings(section) => {
                 let e = self.editor.as_mut().unwrap();
-                e.flush()?;
-                self.settings = Some(Settings::new(&self.prefs, e)?);
+                self.settings = Some(Settings::new(&self.prefs, e, section));
             }
             Command::Insert(kind) => {
                 let e = self.editor.as_mut().unwrap();
@@ -397,11 +417,9 @@ impl App {
                 self.copy_project(matches!(cmd, Command::Archive))?
             }
             Command::Count => {
-                let doc = self.editor.as_ref().unwrap().edition.as_ref().unwrap();
-                let (words, han) = doc.word_counts();
-                self.info = Some(Info::Count(doc.pages.len(), words, han));
+                let e = self.editor.as_ref().unwrap();
+                self.info = e.word_count().map(|words| Info::Count(e.pages(), words));
             }
-            Command::Shortcuts => self.info = Some(Info::Shortcuts),
             Command::Guide => ctx.open_url(egui::OpenUrl::new_tab(
                 if self.editor.as_ref().is_some_and(|e| e.is_typst()) {
                     "https://typst.app/docs/"

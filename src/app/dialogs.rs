@@ -1,14 +1,62 @@
+pub(super) mod templates;
+
 use super::{
-    App, Info, Next,
-    menus::{MENUS, menu_commands},
+    App, Info, theme,
+    toolbar::{self, Glyph},
 };
 use crate::app::editing::active_widget_id;
 use crate::i18n::{self, Text};
-use crate::project::draft::Template;
-use eframe::egui::{self, Context as Gui, RichText};
+use eframe::egui::{self, Align, Context as Gui, Layout, RichText, vec2};
+
+fn document_name(e: &crate::editor::Editor) -> std::borrow::Cow<'_, str> {
+    e.untitled
+        .as_ref()
+        .and_then(|d| d.project_name.as_deref())
+        .map(std::borrow::Cow::Borrowed)
+        .unwrap_or_else(|| e.main.to_string_lossy())
+}
+
+pub(super) fn save_notice(ctx: &Gui, message: String, seconds: u8) {
+    let expires = ctx.input(|i| i.time) + f64::from(seconds);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("save-notice"), (expires, message)));
+    ctx.request_repaint();
+}
 
 impl App {
     pub fn dialogs(&mut self, ctx: &Gui) {
+        let id = egui::Id::new("save-notice");
+        if let Some((expires, message)) = ctx.data(|d| d.get_temp::<(f64, String)>(id)) {
+            let remaining = expires - ctx.input(|i| i.time);
+            if remaining > 0. {
+                let bottom = if self.gallery.is_some() {
+                    // Keep both rows of template actions reachable on a small screen.
+                    ((ctx.screen_rect().height() - 666.) / 2.).max(18.) + 94.
+                } else {
+                    22.
+                };
+                egui::Area::new(id)
+                    .anchor(egui::Align2::CENTER_BOTTOM, [0., -bottom])
+                    .order(egui::Order::Foreground)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style())
+                            .inner_margin(10)
+                            .show(ui, |ui| {
+                                ui.set_max_width(460.);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        toolbar::glyph(Glyph::CircleCheck, 17.)
+                                            .color(theme::colors(ui).green),
+                                    );
+                                    ui.label(message);
+                                });
+                            });
+                    });
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            } else {
+                ctx.data_mut(|d| d.remove::<(f64, String)>(id));
+            }
+        }
         if let Some(e) = &mut self.editor {
             if let Some(f) = &mut self.form {
                 match f.show(ctx, e) {
@@ -50,6 +98,12 @@ impl App {
                 match settings.show(ctx, e, &mut self.prefs, &mut self.zoom) {
                     Ok(true) => {
                         self.settings = None;
+                        self.bindings = super::menus::bindings(&self.prefs);
+                        self.focus = self.groups.resource.is_none()
+                            && (self.blank_start
+                                || !e.paper_cursor
+                                || e.block.is_some()
+                                || e.inline.is_some());
                         if prior != e.main {
                             self.groups.reveal(&e.file, &e.main);
                             self.view = super::editing::View::Split;
@@ -61,68 +115,53 @@ impl App {
             }
             if let Some(info) = &self.info {
                 let mut close = false;
-                let modal = egui::Modal::new("manuscript-info".into()).show(ctx, |ui| {
-                    ui.set_width(380.);
+                let modal = dialog(ctx, "manuscript-info").show(ctx, |ui| {
+                    ui.set_width(426.);
+                    let (title, icon) = match info {
+                        Info::Properties(_) => (Text::Properties, Glyph::FileText),
+                        Info::Count(..) => (Text::Count, Glyph::WholeWord),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(toolbar::glyph(icon, 20.).color(theme::colors(ui).green));
+                        ui.label(theme::title(title.get(), 19.));
+                    });
+                    ui.add_space(12.);
                     match info {
                         Info::Properties(engine) => {
-                            ui.heading(Text::Properties.get());
-                            egui::Grid::new("file-properties")
-                                .spacing(egui::vec2(16., 7.))
-                                .show(ui, |ui| {
-                                    ui.label(Text::File.get());
-                                    ui.label(e.file.display().to_string());
-                                    ui.end_row();
-                                    ui.label(Text::ProjectLocation.get());
+                            for (label, value) in [
+                                (Text::File, e.file.to_string_lossy().into_owned()),
+                                (
+                                    Text::ProjectLocation,
                                     if e.untitled.is_some() {
-                                        ui.label(Text::Unsaved.get());
+                                        Text::Unsaved.get().to_owned()
                                     } else {
-                                        ui.label(crate::project::display_path(&e.root));
-                                    }
-                                    ui.end_row();
-                                    ui.label(Text::MainFile.get());
-                                    ui.label(e.main.display().to_string());
-                                    ui.end_row();
-                                    ui.label(Text::Typesetter.get());
-                                    ui.label(*engine);
-                                    ui.end_row();
-                                    ui.label(Text::DraftSize.get());
-                                    ui.label(i18n::bytes(e.draft.len()));
-                                    ui.end_row();
-                                });
+                                        crate::project::display_path(&e.root)
+                                    },
+                                ),
+                                (Text::MainFile, e.main.to_string_lossy().into_owned()),
+                                (Text::Typesetter, engine.to_string()),
+                                (Text::DraftSize, i18n::bytes(e.draft.len())),
+                            ] {
+                                super::tools::property(ui, label.get(), &value);
+                            }
                         }
-                        Info::Count(p, w, h) => {
-                            ui.heading(Text::Count.get());
-                            ui.label(i18n::word_count(p, h, w));
-                            ui.small(Text::CountHint.get());
-                        }
-                        Info::Shortcuts => {
-                            ui.heading(Text::Shortcuts.get());
-                            egui::ScrollArea::vertical()
-                                .max_height(ctx.screen_rect().height() * 0.55)
-                                .show(ui, |ui| {
-                                    for &(name, _, items) in MENUS {
-                                        ui.strong(name.get());
-                                        for i in menu_commands(items) {
-                                            if let Some(shortcut) = i.shortcut_text(ctx) {
-                                                ui.horizontal(|ui| {
-                                                    ui.label(i.0.get());
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            ui.monospace(shortcut);
-                                                        },
-                                                    );
-                                                });
-                                            }
-                                        }
-                                        ui.separator();
-                                    }
-                                });
+                        Info::Count(p, w) => {
+                            ui.label(
+                                theme::title(&i18n::word_count(p, w), 17.)
+                                    .color(theme::colors(ui).green),
+                            );
+                            ui.add_space(8.);
+                            ui.label(
+                                RichText::new(Text::CountHint.get()).color(theme::colors(ui).muted),
+                            );
                         }
                     }
-                    close = ui.button(Text::Close.get()).clicked();
+                    ui.add_space(14.);
+                    theme::actions(ui, |ui| {
+                        close = ui
+                            .add_sized([84., 34.], egui::Button::new(Text::Close.get()))
+                            .clicked();
+                    });
                 });
                 if close || modal.should_close() {
                     self.info = None;
@@ -135,110 +174,61 @@ impl App {
                 self.message = Some(err.to_string());
             }
         }
-        if self.gallery {
-            let mut choice = None;
-            let mut import = false;
-            let modal = dialog(ctx, "templates").show(ctx, |ui| {
-                ui.set_width(420.);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(Text::Gallery.get()).size(22.).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(Text::Close.get()).clicked() {
-                            self.gallery = false;
-                        }
-                    });
-                });
-                ui.add_space(12.);
-                for (t, label, info) in [
-                    (
-                        Template::Blank,
-                        Text::BlankDocument.get(),
-                        Text::BlankHint.get(),
-                    ),
-                    (
-                        Template::Typst,
-                        Text::TypstArticle.get(),
-                        Text::TypstHint.get(),
-                    ),
-                    (
-                        Template::Article,
-                        Text::Article.get(),
-                        Text::ArticleHint.get(),
-                    ),
-                    (Template::Notes, Text::Notes.get(), Text::NotesHint.get()),
-                ] {
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 40.],
-                            egui::Button::new(RichText::new(label).strong())
-                                .frame(false)
-                                .shortcut_text(info),
-                        )
-                        .clicked()
-                    {
-                        choice = Some(t);
-                    }
-                }
-                ui.add_space(8.);
-                ui.separator();
-                ui.label(Text::ZipHint.get());
-                ui.horizontal(|ui| {
-                    import = ui.button(Text::ImportTemplate.get()).clicked();
-                    ui.hyperlink_to("Typst Universe ↗", "https://typst.app/universe/");
-                    ui.hyperlink_to(
-                        Text::TemplateGallery.get(),
-                        "https://www.overleaf.com/latex/templates",
-                    );
-                    ui.hyperlink_to(Text::SignInOverleaf.get(), "https://www.overleaf.com/login");
-                });
-            });
-            if modal.should_close() {
-                self.gallery = false;
-            }
-            if !self.gallery {
+        if let Some(mut library) = self.gallery.take() {
+            if library.show(ctx, self) {
+                self.gallery = Some(library);
+            } else {
                 self.focus = true;
             }
-            if import {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter(Text::TemplateZip.get(), &["zip"])
-                    .pick_file()
-                {
-                    self.gallery = false;
-                    let r = self.request(Next::Import(path), ctx);
-                    self.record(r);
-                }
-            } else if let Some(t) = choice {
-                self.gallery = false;
-                let r = self.request(Next::New(t), ctx);
-                self.record(r);
-            }
+        }
+        #[cfg(windows)]
+        if self.overleaf.is_some() {
+            self.overleaf_projects(ctx);
         }
         if self.next.is_some() {
             let mut decision = None;
             let modal = dialog(ctx, "unsaved").show(ctx, |ui| {
-                ui.set_width(330.);
-                ui.heading(Text::SaveQuestion.get());
-                ui.label(Text::SaveHint.get());
-                ui.add_space(9.);
+                ui.set_width(394.);
+                let e = self.editor.as_ref().unwrap();
+                let name = document_name(e);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(Text::SaveDialog.get()).color(egui::Color32::WHITE),
-                            )
-                            .fill(crate::app::theme::GREEN),
-                        )
-                        .clicked()
-                    {
+                    let (icon, _) = ui.allocate_exact_size(vec2(46., 46.), egui::Sense::hover());
+                    ui.painter().rect_filled(icon, 12., theme::colors(ui).tint);
+                    toolbar::paint(
+                        ui,
+                        Glyph::FilePenLine,
+                        icon.center(),
+                        24.,
+                        theme::colors(ui).green,
+                    );
+                    ui.add_space(7.);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.;
+                        ui.label(theme::title(Text::SaveQuestion.get(), 19.));
+                        let hint = i18n::discard_warning(&name);
+                        ui.add(
+                            egui::Label::new(RichText::new(hint).color(theme::colors(ui).muted))
+                                .wrap(),
+                        );
+                    });
+                });
+                ui.add_space(21.);
+                theme::actions(ui, |ui| {
+                    if theme::primary(ui, Text::SaveDialog.get(), 96.).clicked() {
                         decision = Some(true);
                     }
-                    if ui.button(Text::Discard.get()).clicked() {
-                        decision = Some(false);
-                    }
-                    if ui.button(Text::Cancel.get()).clicked() {
+                    if ui
+                        .add_sized([80., 34.], egui::Button::new(Text::Cancel.get()))
+                        .clicked()
+                    {
                         self.next = None;
                         self.focus = true;
                     }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if theme::danger_action(ui, Text::Discard.get()).clicked() {
+                            decision = Some(false);
+                        }
+                    });
                 });
             });
             if modal.should_close() {
@@ -258,11 +248,7 @@ impl App {
             }
         }
         if let Some(e) = &self.editor {
-            let name = if e.untitled.is_some() {
-                Text::Untitled.get().to_owned()
-            } else {
-                e.main.display().to_string()
-            };
+            let name = document_name(e);
             let title = format!(
                 "{}{} · Lowerleaf",
                 if e.needs_name() || e.dirty() {
@@ -280,11 +266,6 @@ impl App {
     }
 }
 
-fn dialog(ctx: &Gui, id: &'static str) -> egui::Modal {
-    egui::Modal::new(id.into()).frame(
-        egui::Frame::popup(&ctx.style())
-            .inner_margin(20)
-            .corner_radius(8)
-            .fill(crate::app::theme::PANEL),
-    )
+pub(super) fn dialog(ctx: &Gui, id: &'static str) -> egui::Modal {
+    theme::modal(ctx, id.into(), 24)
 }

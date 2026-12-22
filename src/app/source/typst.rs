@@ -1,28 +1,28 @@
 //! Keep a whole-file syntax tree so multiline strings, math and comments
 //! are coloured in context. TextEdit still owns the original character stream.
-use eframe::egui::{self, Color32, TextFormat, Ui, text::LayoutJob};
+use eframe::egui::{self, Color32, Ui, text::LayoutJob};
 use std::{ops::Range, sync::Arc};
 use typst_syntax::{LinkedNode, Source, Tag, highlight};
 
-fn colour(tag: Option<Tag>) -> Color32 {
-    let [r, g, b] = match tag {
-        Some(Tag::Comment) => [133, 160, 151],
-        Some(Tag::Function | Tag::Heading | Tag::Strong | Tag::Keyword) => [154, 199, 249],
-        Some(Tag::String | Tag::Link | Tag::Raw | Tag::Emph) => [155, 208, 174],
-        Some(Tag::Error) => [244, 143, 125],
-        Some(Tag::Label | Tag::Ref | Tag::Interpolated | Tag::Number) => [196, 174, 236],
-        Some(_) => [227, 188, 125],
-        None => [222, 229, 237],
-    };
-    Color32::from_rgb(r, g, b)
+fn colour(tag: Option<Tag>, colors: &super::theme::Palette) -> Color32 {
+    match tag {
+        Some(Tag::Comment) => colors.comment,
+        Some(Tag::Function | Tag::Heading | Tag::Strong | Tag::Keyword) => colors.command,
+        Some(Tag::String | Tag::Link | Tag::Raw | Tag::Emph) => colors.green,
+        Some(Tag::Error) => colors.danger,
+        Some(Tag::Label | Tag::Ref | Tag::Interpolated | Tag::Number) => colors.reference,
+        Some(_) => colors.punctuation,
+        None => colors.ink,
+    }
 }
 
 pub(super) fn layout(ui: &Ui, text: &str, width: f32) -> Arc<egui::Galley> {
     super::layout::cached(ui, text, width, true)
 }
 
-pub(super) fn colours(source: &Source, range: Range<usize>) -> Vec<(usize, Color32)> {
+pub(super) fn colours(ui: &Ui, source: &Source, range: Range<usize>) -> Vec<(usize, Color32)> {
     fn visit(
+        colors: &super::theme::Palette,
         node: LinkedNode<'_>,
         parent: Option<Tag>,
         range: &Range<usize>,
@@ -34,7 +34,7 @@ pub(super) fn colours(source: &Source, range: Range<usize>) -> Vec<(usize, Color
         }
         let tag = highlight(&node).or(parent);
         if node.children().next().is_none() {
-            let color = colour(tag);
+            let color = colour(tag, colors);
             if let Some((end, last)) = runs.last_mut()
                 && *last == color
             {
@@ -44,12 +44,18 @@ pub(super) fn colours(source: &Source, range: Range<usize>) -> Vec<(usize, Color
             }
         } else {
             for child in node.children() {
-                visit(child, tag, range, runs);
+                visit(colors, child, tag, range, runs);
             }
         }
     }
     let mut runs = Vec::new();
-    visit(LinkedNode::new(source.root()), None, &range, &mut runs);
+    visit(
+        super::theme::colors(ui),
+        LinkedNode::new(source.root()),
+        None,
+        &range,
+        &mut runs,
+    );
     runs
 }
 
@@ -66,18 +72,14 @@ pub(super) fn syntax(
     let mut pos = 0;
     for &(end, color) in &runs[runs.partition_point(|&(end, _)| end <= start)..] {
         let next = (end - start).min(text.len());
-        job.append(
-            &text[pos..next],
-            0.,
-            TextFormat::simple(font.clone(), color),
-        );
+        job.append(&text[pos..next], 0., super::code(font.clone(), color));
         pos = next;
         if pos == text.len() {
             break;
         }
     }
     if job.sections.is_empty() {
-        job.append("", 0., TextFormat::simple(font, colour(None)));
+        job.append("", 0., super::code(font, super::theme::colors(ui).ink));
     }
     job
 }

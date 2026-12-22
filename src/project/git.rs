@@ -67,7 +67,7 @@ pub struct History {
     pub remote: bool,
     pub commits: Vec<Revision>,
 }
-pub fn history(root: &Path, file: &Path) -> Result<History> {
+pub fn history(root: &Path, file: &Path, limit: u16) -> Result<History> {
     if !repository(root)? {
         return Ok(History::default());
     }
@@ -96,7 +96,7 @@ pub fn history(root: &Path, file: &Path) -> Result<History> {
             root,
             &[
                 "log".as_ref(),
-                "-80".as_ref(),
+                format!("-{limit}").as_ref(),
                 "--format=%H%x09%as%x09%s".as_ref(),
                 "--".as_ref(),
                 file.as_os_str(),

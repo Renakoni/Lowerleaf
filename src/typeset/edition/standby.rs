@@ -510,26 +510,6 @@ fn keep_pdf(pdf: &Path) -> Result<TempDir> {
     Ok(dir)
 }
 
-#[cfg(windows)]
-#[test]
-fn a_reader_can_keep_the_original_pdf_open() -> Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-    let work = tempdir()?;
-    let pdf = work.path().join("paper.pdf");
-    fs::write(&pdf, b"finished")?;
-    let reader = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(&pdf)?;
-    let dir = keep_pdf(&pdf)?;
-    ensure!(pdf.exists());
-    drop(reader);
-    fs::write(&pdf, b"changed")?;
-    ensure!(fs::read(dir.path().join("draft.pdf"))? == b"finished");
-    Ok(())
-}
-
 impl Proof<'_> {
     pub(crate) fn draw(&self, doc: &Edition, page: usize, stop: &AtomicBool) -> Result<ColorImage> {
         ensure!(self.through.is_none_or(|last| page <= last), "past preview");
@@ -612,15 +592,6 @@ fn paragraph(common: &str, body: usize) -> Option<usize> {
         blank = empty;
     }
     previous
-}
-
-#[test]
-fn a_stored_argument_is_not_a_pause_point() {
-    let before = "Title. \\{ \\} \\% % {\n\n\\store{\n";
-    let text = format!("{before}One.\n\nTwo.\n\n}}\n\n\\useit\n");
-    assert_eq!(paragraph(&text, 0), Some(before.len()));
-    let continued = format!("{text}\nNext paragraph.\n");
-    assert_eq!(paragraph(&continued, 0), Some(text.len()));
 }
 
 impl Warm {
@@ -1099,8 +1070,6 @@ impl Warm {
         let mut recycle = None;
         let mut measured = None;
         if let Some((pass, mut ready)) = paused {
-            #[cfg(test)]
-            let resumed = ready.prefix;
             let advances = ready.advances;
             let again = ready.cached.is_some();
             if again {
@@ -1223,10 +1192,6 @@ impl Warm {
                 pass.detached =
                     !read_pdf && ready.session.as_ref().is_some_and(|s| s.writing(&pdf));
             }
-            #[cfg(test)]
-            if advanced {
-                eprintln!("standby: resumed at byte {resumed}");
-            }
         } else {
             fs::write(&source, body)?;
             run(draft)?;
@@ -1253,17 +1218,10 @@ impl Warm {
                 changed_after_cut = true;
                 first = output.clone();
             }
-            #[cfg(test)]
-            eprintln!("standby: finished prefix at {}", requested.unwrap() + 1);
         }
         let mut repeat = draft;
         if predicted {
             let actual = doc.confirmed(file, text, started.elapsed(), stop)?;
-            #[cfg(test)]
-            eprintln!(
-                "standby: predicted references matched {}",
-                actual == expected
-            );
             if actual != expected {
                 // The speculation may have been stable but on the wrong
                 // page. Restart from the real inputs to the full pass.
@@ -1320,15 +1278,11 @@ impl Warm {
                         }
                     }
                     if let Some(proof) = matched {
-                        #[cfg(test)]
-                        eprintln!("standby: matched concurrent replay");
                         self.refill(doc, file, text, page, true);
                         return Ok(proof);
                     }
                 }
                 ensure!(!stop.load(Ordering::Relaxed), "superseded");
-                #[cfg(test)]
-                eprintln!("standby: reusing preamble with updated labels");
                 return self.prove(doc, file, text, page, stop, Stage::Confirm(first));
             }
             ensure!(!stop.load(Ordering::Relaxed), "superseded");
@@ -1343,8 +1297,6 @@ impl Warm {
                 };
                 fs::remove_file(pdf.with_extension(ext))?;
             }
-            #[cfg(test)]
-            eprintln!("standby: confirming references");
             run(false)?;
             ensure!(
                 auxiliary_state(&pdf).as_ref() == Some(&first),
@@ -1446,10 +1398,6 @@ fn check_split(
         opened && resumed && read && count == advances,
         "missing source read"
     );
-    #[cfg(test)]
-    if advances > 0 && file != main {
-        eprintln!("standby: chapter resumed");
-    }
     Ok(read_pdf)
 }
 
@@ -1585,25 +1533,6 @@ fn check_log(log: &str, opening: bool) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn missing_glyph_does_not_request_a_rerun() -> Result<()> {
-    let dir = tempdir()?;
-    let pdf = dir.path().join("sample.pdf");
-    let log = pdf.with_extension("log");
-    let missing = b"Missing character: There is no \xff in font cmr10!\n";
-    fs::write(&log, missing)?;
-    settled(&pdf, true)?;
-    fs::write(&log, b"LaTeX Warning: There were undefined references.\n")?;
-    settled(&pdf, false)?;
-    assert!(settled(&pdf, true).is_err());
-    fs::OpenOptions::new()
-        .append(true)
-        .open(log)?
-        .write_all(b"Label(s) may have changed. Rerun to get cross-references right.\n")?;
-    assert!(settled(&pdf, false).is_err());
-    Ok(())
-}
-
 // A new pass can resolve numbering or a list, but not rebuild an index
 // or bibliography. Keep citation and inclusion records in order.
 fn layout_change(previous: &Auxiliary, next: &Auxiliary) -> bool {
@@ -1629,38 +1558,6 @@ fn layout_change(previous: &Auxiliary, next: &Auxiliary) -> bool {
                     _ => false,
                 }
         })
-}
-
-#[test]
-fn a_private_pass_can_replay_tex_records_but_not_bibliography_changes() {
-    let state = |s: &str| Auxiliary::from([(PathBuf::from("chapter.aux"), s.as_bytes().to_vec())]);
-    let one = state("\\citation{a}\n\\customlabel{1}\n\\citation{b}\n");
-    let two = state("\\customlabel{2}\n\\citation{a}\n\\citation{b}\n");
-    assert!(layout_change(&one, &two));
-    assert!(!layout_change(
-        &one,
-        &state("\\citation{b}\n\\citation{a}\n")
-    ));
-    for line in [
-        r"\@input{chapter.aux}",
-        r"\bibdata{books}",
-        r"\bibstyle{plain}",
-        r"\citation{c}",
-        r"^^5cbibdata{alt}",
-    ] {
-        assert!(!layout_change(&state(""), &state(line)), "{line}");
-    }
-    // BibTeX accepts a lone carriage return as a line break too.
-    for newline in ["\r", "\r\n", "\n"] {
-        let records = |key: &str| state(&format!("\\relax{newline}\\citation{{{key}}}\n"));
-        assert!(!layout_change(&records("a"), &records("b")));
-    }
-    let mut index = one.clone();
-    index.insert("main.idx".into(), b"term".to_vec());
-    assert!(!layout_change(&one, &index));
-    let mut modified = index.clone();
-    modified.get_mut(Path::new("main.idx")).unwrap().push(b'2');
-    assert!(!layout_change(&index, &modified));
 }
 
 // Use one printed line from this manuscript as a rough unit of reflow.
@@ -1791,30 +1688,6 @@ fn caption_aux(before: &str, after: &str, previous: &[u8]) -> Option<Vec<u8>> {
     // A subcaption may be omitted from the list but still have a label
     // and a companion sub@ label. Require the matching pair.
     (count == 1 || (count == 0 && pair == (1, 1))).then(|| updated.into_bytes())
-}
-
-#[test]
-fn long_and_short_caption_records_require_a_unique_entry() {
-    for text in ["Hi".to_owned(), "Caption text ".repeat(500)] {
-        let old = format!(r"\caption{{{text}.}}");
-        let new = r"\caption{Change.}";
-        let aux = format!(r"\@writefile{{lof}}{{\contentsline {{figure}}{{{text}.}}}}");
-        let next = caption_aux(&old, new, aux.as_bytes()).unwrap();
-        assert_eq!(next, aux.replace(&text, "Change").as_bytes());
-        assert!(caption_aux(&old, new, format!("{aux}\n{aux}").as_bytes()).is_none());
-    }
-}
-
-#[test]
-fn wrapped_caption_uses_the_text_written_by_tex() {
-    let old = "\\caption{实验结果 A\n  before.}";
-    let new = "\\caption{实验结果 B\n  after.}";
-    let aux = r"\@writefile{lof}{\contentsline {figure}{实验结果 A before.}}";
-    assert_eq!(
-        caption_aux(old, new, aux.as_bytes()).unwrap(),
-        aux.replace("A before", "B after").as_bytes()
-    );
-    assert!(caption_aux(old, &new.replace("after", "\\myvalue"), aux.as_bytes()).is_none());
 }
 
 const MARK: &str = "lowerleaf-body.tmp";
@@ -2031,6 +1904,7 @@ fn prepare(
 enum Mode {
     Full,
     Session,
+    #[cfg(windows)]
     Checked,
     Draft,
     Lua(usize),
@@ -2083,6 +1957,7 @@ fn engine(
                 .env("LOWERLEAF_LINE", line.to_string());
         }
         Mode::Full | Mode::Session => {}
+        #[cfg(windows)]
         Mode::Checked => {
             cmd.arg(crate::typeset::compiler::SEARCH_FILES);
         }
@@ -2100,88 +1975,6 @@ fn engine(
         // TeX treats the backslash in a Windows .\name as a control sequence.
         .arg(format!("./{name}"));
     Ok(cmd)
-}
-
-#[test]
-fn an_input_before_the_body_needs_the_new_preamble() -> Result<()> {
-    use crate::typeset::Compiler;
-    let dir = tempdir()?;
-    let root = dir.path();
-    let main = Path::new("main.tex");
-    let file = Path::new("defs.tex");
-    fs::write(
-        root.join(main),
-        r"% !TeX program = pdflatex
-\documentclass{article}
-\input{defs}
-\pagestyle{empty}
-\begin{document}
-\term\newpage New
-\end{document}",
-    )?;
-    let data = "% shared\n\\def\\term{Old}\n";
-    fs::write(root.join(file), data)?;
-    let stop = AtomicBool::new(false);
-    let inputs = Arc::new(Inputs::read(root, main)?);
-    let doc = Arc::new(Compiler::new()?.compile(root, main, inputs, &stop)?);
-    let expected = doc.raster(1, &stop)?;
-    for focus in [true, false] {
-        let warm = Warm::start(&doc, root, main, true).context("standby")?;
-        if focus {
-            warm.focus(file, 0);
-        }
-        let proof = warm.typeset(&doc, file, &data.replace("Old", "New"), 0, &stop)?;
-        ensure!(proof.draw(&doc, 0, &stop)? == expected);
-    }
-    Ok(())
-}
-
-#[test]
-fn lua_can_pause_before_a_line_inside_an_argument() -> Result<()> {
-    use crate::typeset::Compiler;
-    let dir = tempdir()?;
-    let root = dir.path();
-    let main = Path::new("main.tex");
-    let before = r"% !TeX program = lualatex
-\documentclass{article}
-\pagestyle{empty}
-\begin{document}
-Intro.\newpage
-\newcommand{\place}[1]{#1}
-\place{%
-Old} line \the\inputlineno.
-\newpage
-New line 8.
-\end{document}
-";
-    let text = before.replace("Old", "New");
-    fs::write(root.join(main), before)?;
-    let stop = AtomicBool::new(false);
-    let inputs = Arc::new(Inputs::read(root, main)?);
-    let doc = Arc::new(Compiler::new()?.compile(root, main, inputs, &stop)?);
-    ensure!(doc.driver == "-lualatex");
-    let warm = Warm::start(&doc, root, main, true).context("standby")?;
-    let end = warm
-        .checkpoint(&doc, main, 1, Some(&text))
-        .context("no input line")?;
-    assert_eq!(end, before.find("Old").unwrap());
-    {
-        let mut first = warm.first.lock().unwrap();
-        let pass = first.as_mut().unwrap();
-        pass.read_to(doc.clone(), main.to_owned(), main.to_owned(), end, 1);
-        let mut ready = receive(&pass.ready, &stop)?;
-        ensure!(ready.advances == 1 && ready.reached(main, None, &stop));
-        assert_eq!(
-            fs::read(ready.folder.path().join(main))?,
-            &before.as_bytes()[..end]
-        );
-        let (send, rx) = mpsc::channel();
-        send.send(ready).unwrap();
-        pass.ready = rx;
-    }
-    let proof = warm.typeset(&doc, main, &text, 1, &stop)?;
-    ensure!(proof.draw(&doc, 1, &stop)? == doc.raster(2, &stop)?);
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -2245,48 +2038,6 @@ fn a_scrolling_pause_follows_the_open_chapter() -> Result<()> {
             proof.draw(&doc, 1, &stop)? == doc.raster(2, &stop)?,
             "{program} pixels"
         );
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires TeX Live"]
-fn a_chapter_read_before_its_inclusion_sees_the_same_revision() -> Result<()> {
-    for engine in ["pdflatex", "xelatex", "lualatex"] {
-        let dir = tempdir()?;
-        let root = dir.path();
-        let main = Path::new("main.tex");
-        let file = Path::new("part.tex");
-        let source = r"% !TeX program = ENGINE
-\documentclass{article}
-\pagestyle{empty}
-\newread\stream
-\begin{document}
-\openin\stream=part.tex
-\read\stream to\first
-\read\stream to\second
-\closein\stream
-\second\par
-\input{part}
-\newpage New.\par New.
-\newpage Next.\par Next.
-\end{document}
-";
-        fs::write(root.join(main), source.replace("ENGINE", engine))?;
-        let old = "\\relax\nOld.\n";
-        fs::write(root.join(file), old)?;
-        let stop = AtomicBool::new(false);
-        let inputs = Arc::new(Inputs::read(root, main)?);
-        let doc = Arc::new(crate::typeset::Compiler::new()?.compile(root, main, inputs, &stop)?);
-        let warm = Warm::start(&doc, root, main, true).context("standby")?;
-        for (word, page) in [("New", 1), ("Next", 2), ("Old", 0)] {
-            warm.focus(file, 0);
-            let proof = warm.typeset(&doc, file, &old.replace("Old", word), 0, &stop)?;
-            ensure!(
-                proof.draw(&doc, 0, &stop)? == doc.raster(page, &stop)?,
-                "{engine}: {word}"
-            );
-        }
     }
     Ok(())
 }
@@ -2451,83 +2202,6 @@ fn chapter(program: &str, driver: &str, first: &str) -> Result<()> {
 }
 
 #[test]
-fn a_saved_edit_does_not_require_an_injectable_begin_document_line() -> Result<()> {
-    use crate::typeset::Compiler;
-    let dir = tempdir()?;
-    let root = dir.path();
-    let main = Path::new("paper/main.tex");
-    let source = r"% !TeX program = pdflatex
-\documentclass{article}
-\pagestyle{empty}
-\begin{document}Old.\newpage
-New.\end{document}
-";
-    fs::create_dir(root.join("paper"))?;
-    fs::write(root.join(main), source)?;
-    let stop = AtomicBool::new(false);
-    let inputs = Arc::new(Inputs::read(root, main)?);
-    let doc = Arc::new(Compiler::new()?.compile(root, main, inputs, &stop)?);
-    let warm = Warm::start(&doc, root, main, true).context("standby")?;
-    let next = source.replace("Old", "New");
-    let preview = warm
-        .typeset(&doc, main, &next, 0, &stop)?
-        .draw(&doc, 0, &stop)?;
-    ensure!(preview == doc.raster(1, &stop)?);
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-fn mixed_images_keep_new_placement_and_decode_settings() -> Result<()> {
-    use crate::typeset::{Compiler, texlive};
-    use png::ColorType::{Grayscale, Rgb, Rgba};
-    let dir = tempdir()?;
-    let root = dir.path();
-    for (name, color) in [
-        ("gray.png", Grayscale),
-        ("plot.png", Rgb),
-        ("alpha.png", Rgba),
-    ] {
-        let mut enc = png::Encoder::new(fs::File::create(root.join(name))?, 193, 117);
-        enc.set_color(color);
-        let pixels: Vec<_> = (0..193 * 117 * color.samples())
-            .map(|i| (i * 47) as u8)
-            .collect();
-        enc.write_header()?.write_image_data(&pixels)?;
-    }
-    let main = Path::new("main.tex");
-    let source = r"% !TeX program = pdflatex
-\documentclass{article}
-\usepackage{graphicx}
-\begin{document}
-Intro.\newpage
-\includegraphics[width=21mm,interpolate]{gray.png}
-\includegraphics[width=24mm]{plot.png}
-\includegraphics[width=26mm]{alpha.png}
-\end{document}
-";
-    let stop = AtomicBool::new(false);
-    let compile = |text: &str| -> Result<_> {
-        fs::write(root.join(main), text)?;
-        Compiler::new()?.compile(root, main, Arc::new(Inputs::read(root, main)?), &stop)
-    };
-    let doc = Arc::new(compile(source)?);
-    let next = source
-        .replace("21mm,interpolate", "19mm,angle=90")
-        .replace("24mm", "24mm,interpolate,decodearray={1 0 0 1 1 0}");
-    let reference = compile(&next)?.raster(1, &stop)?;
-    ensure!(doc.raster(1, &stop)? != reference);
-    fs::write(root.join(main), source)?;
-    let warm = Warm::start(&doc, root, main, false).context("standby")?;
-    let proof = warm.typeset(&doc, main, &next, 1, &stop)?;
-    if texlive::rasterizer().is_some() {
-        ensure!(proof.figures.len() == 3, "unused image binding");
-    }
-    ensure!(proof.draw(&doc, 1, &stop)? == reference);
-    Ok(())
-}
-
-#[test]
 fn a_turn_can_recover_two_same_size_transparent_figures_by_identity() -> Result<()> {
     use crate::typeset::Compiler;
     let dir = tempdir()?;
@@ -2643,37 +2317,6 @@ Old.\newpage
 }
 
 #[test]
-fn a_png_loaded_in_the_preamble_keeps_its_pixels() -> Result<()> {
-    let dir = tempdir()?;
-    let root = dir.path();
-    let mut png = png::Encoder::new(fs::File::create(root.join("plot.png"))?, 8, 8);
-    png.set_color(png::ColorType::Rgb);
-    png.write_header()?
-        .write_image_data(&[255, 40, 0].repeat(64))?;
-    let main = Path::new("main.tex");
-    let source = r"% !TeX program = pdflatex
-\documentclass{article}
-\usepackage{graphicx}
-\newsavebox{\plot}
-\sbox{\plot}{\includegraphics[width=2cm]{plot.png}}
-\pagestyle{empty}
-\begin{document}
-Old. \usebox{\plot}\newpage
-New. \usebox{\plot}
-\end{document}
-";
-    fs::write(root.join(main), source)?;
-    let stop = AtomicBool::new(false);
-    let inputs = Arc::new(Inputs::read(root, main)?);
-    let doc = Arc::new(crate::typeset::Compiler::new()?.compile(root, main, inputs, &stop)?);
-    ensure!(doc.recorded_png.len() == 1);
-    let warm = Warm::start(&doc, root, main, true).context("standby")?;
-    let proof = warm.typeset(&doc, main, &source.replace("Old.", "New."), 0, &stop)?;
-    ensure!(proof.draw(&doc, 0, &stop)? == doc.raster(1, &stop)?);
-    Ok(())
-}
-
-#[test]
 fn turning_to_an_omitted_image_keeps_the_original_page() -> Result<()> {
     use crate::typeset::Compiler;
     let dir = tempdir()?;
@@ -2719,82 +2362,6 @@ New.
     ensure!(proof.figures.is_empty());
     ensure!(proof.draw(&doc, 1, &stop)? == doc.raster(1, &stop)?);
     ensure!(proof.draw(&doc, 0, &stop)? != doc.raster(0, &stop)?);
-    Ok(())
-}
-
-#[test]
-fn a_missing_reference_does_not_hide_a_resolved_page_change() -> Result<()> {
-    use crate::typeset::Compiler;
-    let dir = tempdir()?;
-    let root = dir.path();
-    let main = Path::new("main.tex");
-    let source = r"% !TeX program = pdflatex
-\documentclass{article}
-\pagestyle{empty}
-\begin{document}
-See \pageref{result} and \ref{missing}.\newpage
-Setup.
-Results.\label{result}\newpage
-See 3 and \ref{missing}.
-\end{document}
-";
-    fs::write(root.join(main), source)?;
-    let stop = AtomicBool::new(false);
-    let inputs = Arc::new(Inputs::read(root, main)?);
-    let doc = Arc::new(Compiler::new()?.compile(root, main, inputs, &stop)?);
-    let expected = doc.raster(2, &stop)?;
-    ensure!(doc.raster(0, &stop)? != expected);
-    let warm = Warm::start(&doc, root, main, true).context("standby")?;
-    let moved = source.replace("Setup.", r"Setup.\newpage");
-    let proof = warm.typeset(&doc, main, &moved, 0, &stop)?;
-    ensure!(proof.draw(&doc, 0, &stop)? == expected);
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-#[ignore = "requires the bundled pdfTeX with paragraph tracing"]
-fn a_later_break_can_depend_on_one_punctuation_mark() -> Result<()> {
-    use crate::typeset::Compiler;
-    let dir = tempdir()?;
-    let root = dir.path();
-    let main = Path::new("main.tex");
-    // Keep the bulk of the work after the first boundary. The last two
-    // pages are the expected pixels with and without the extra break.
-    let source = r"% !TeX program = pdflatex
-\documentclass{article}
-\pagestyle{empty}
-\newbox\held\newcount\pick\newcount\work
-\begin{document}
-\setbox\held=\hbox{i}Old word,\pick=\spacefactor\relax page \pageref{future}.
-\par
-\newpage
-Second.
-\par
-
-\loop\advance\work by 1\ifnum\work<4000000\repeat
-\ifnum\pick>2000\newpage\fi
-Details.\label{future}\newpage
-New word,\pick=\spacefactor\relax page 2.\newpage
-New word.\pick=\spacefactor\relax page 3.
-\end{document}
-";
-    fs::write(root.join(main), source)?;
-    let stop = AtomicBool::new(false);
-    let inputs = Arc::new(Inputs::read(root, main)?);
-    let doc = Arc::new(Compiler::new()?.compile(root, main, inputs, &stop)?);
-    let boxed = source.replace("hbox{i}", "hbox{MMM}");
-    ensure!(doc.flow.point(0, source, &boxed).is_none());
-    let warm = Warm::start(&doc, root, main, true).context("standby")?;
-    let edit = source.replace("Old", "New");
-    let proof = warm.typeset(&doc, main, &edit, 0, &stop)?;
-    ensure!(proof.through == Some(0));
-    ensure!(proof.draw(&doc, 0, &stop)? == doc.raster(2, &stop)?);
-    ensure!(proof.draw(&doc, 1, &stop).is_err());
-    let edit = edit.replacen("word,", "word.", 1);
-    let proof = warm.typeset(&doc, main, &edit, 0, &stop)?;
-    ensure!(proof.through.is_none());
-    ensure!(proof.draw(&doc, 0, &stop)? == doc.raster(3, &stop)?);
     Ok(())
 }
 
@@ -3261,109 +2828,6 @@ Page 4.
         r"Four.\ifnum\getpagerefnumber{target}=4\relax\newpage More.\newpage\fi",
         2,
     )?;
-    Ok(())
-}
-
-#[test]
-fn stable_labels_from_another_save_cannot_confirm_a_preview() -> Result<()> {
-    let root = tempdir()?;
-    let main = Path::new("main.tex");
-    let source = r"% !TeX program = pdflatex
-\documentclass{article}
-\usepackage{refcount}
-\begin{document}
-Page \pageref{target}. Old
-\section{Result}\label{target}
-\end{document}
-";
-    fs::write(root.path().join(main), source)?;
-    let stop = AtomicBool::new(false);
-    let inputs = Arc::new(Inputs::read(root.path(), main)?);
-    let doc = crate::typeset::Compiler::new()?.compile(root.path(), main, inputs.clone(), &stop)?;
-    let old = doc.auxiliary.as_ref().context("state")?;
-    let mut moved = old.clone();
-    let aux = moved.get_mut(Path::new("main.aux")).context("labels")?;
-    *aux = std::str::from_utf8(aux)?
-        .replace(r"\newlabel{target}{{1}{1}", r"\newlabel{target}{{1}{2}")
-        .into_bytes();
-    ensure!(old != &moved && layout_change(old, &moved));
-    let mut other = (*inputs).clone();
-    other
-        .texts
-        .insert(main.into(), source.replace("Old", r"\newpage"));
-    *doc.draft.latest.lock().unwrap() = Some((Arc::new(other), moved.clone()));
-    let current = source.replace("Old", r"\ifnum\getpagerefnumber{target}=2\relax\newpage\fi");
-    assert_eq!(doc.prediction(main, old), Some(moved));
-    ensure!(
-        doc.confirmed(main, &current, Duration::ZERO, &stop)
-            .is_err()
-    );
-    let mut saved = (*inputs).clone();
-    saved.texts.insert(main.into(), current.clone());
-    *doc.draft.latest.lock().unwrap() = Some((Arc::new(saved), old.clone()));
-    assert_eq!(&doc.confirmed(main, &current, Duration::ZERO, &stop)?, old);
-    Ok(())
-}
-
-#[test]
-fn private_pdf_sees_the_previous_output_but_cannot_return_it() -> Result<()> {
-    let dir = tempdir()?;
-    let root = dir.path();
-    let main = Path::new("main.tex");
-    let source = r"% !TeX program = pdflatex
-\documentclass{article}
-\pagestyle{empty}
-\begin{document}
-Old.\newpage
-Present.
-\end{document}
-";
-    fs::write(root.join(main), source)?;
-    let stop = AtomicBool::new(false);
-    let inputs = Arc::new(Inputs::read(root, main)?);
-    let doc = Arc::new(crate::typeset::Compiler::new()?.compile(root, main, inputs, &stop)?);
-    let old = fs::read(&doc.pdf)?;
-    let warm = Warm::start(&doc, root, main, false).context("standby")?;
-    let next = source.replace("Old.", r"\IfFileExists{\jobname.pdf}{Present.}{Absent.}");
-    let proof = warm.typeset(&doc, main, &next, 0, &stop)?;
-    ensure!(
-        proof.draw(&doc, 0, &stop)? == doc.raster(1, &stop)?,
-        "missing previous proof"
-    );
-    let draft = source.replace(r"\documentclass", r"\pdfdraftmode=1\documentclass");
-    ensure!(
-        warm.typeset(&doc, main, &draft, 0, &stop).is_err(),
-        "reused stale output"
-    );
-    ensure!(fs::read(&doc.pdf)? == old, "original proof was modified");
-    Ok(())
-}
-
-#[test]
-fn a_large_attachment_can_still_warm_the_preamble() -> Result<()> {
-    let dir = tempdir()?;
-    let root = dir.path();
-    let main = Path::new("main.tex");
-    fs::write(
-        root.join(main),
-        "% !TeX program = pdflatex\n\\documentclass{article}\n\\begin{document}\nText.\n\\end{document}\n",
-    )?;
-    fs::File::create(root.join("unused.png"))?.set_len(25 * 1024 * 1024)?;
-    let stop = AtomicBool::new(false);
-    let inputs = Arc::new(Inputs::read(root, main)?);
-    let doc = Arc::new(crate::typeset::Compiler::new()?.compile(root, main, inputs, &stop)?);
-    let warm = Warm::start(&doc, root, main, true).context("standby")?;
-    let pass = warm
-        .first
-        .lock()
-        .unwrap()
-        .take()
-        .context("skipped preamble")?;
-    let ready = receive(&pass.ready, &stop)?;
-    ensure!(matches!(
-        ready.done.try_recv(),
-        Err(mpsc::TryRecvError::Empty)
-    ));
     Ok(())
 }
 

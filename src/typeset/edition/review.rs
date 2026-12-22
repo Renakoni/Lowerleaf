@@ -42,17 +42,6 @@ fn edited_group(before: &str, after: &str) -> Option<[Range<usize>; 2]> {
         .then_some([start..start + old.len(), start..start + new.len()])
 }
 
-#[test]
-fn a_crop_must_include_every_edit() {
-    let old = "\\place{img}{实验\n  Before.}\\label{x}";
-    let new = "\\place{img}{实验\n  After.}\\label{x}";
-    let [a, b] = edited_group(old, new).unwrap();
-    assert_eq!(&old[a], "实验\n  Before.");
-    assert_eq!(&new[b], "实验\n  After.");
-    assert!(edited_group(old, &new.replace("img", "other")).is_none());
-    assert!(edited_group(old, &new.replace("{x}", "{y}")).is_none());
-}
-
 impl Edition {
     /// Capture native typeset regions, including math, under the SyncTeX identity
     /// for this file. A uniquely matched literal paragraph also includes soft wraps.

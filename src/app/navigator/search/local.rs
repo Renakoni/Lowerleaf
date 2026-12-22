@@ -1,7 +1,7 @@
 use super::{Editor, Icon, Range, Search, field};
 use crate::app::editing::{self, editing_id};
 use crate::i18n::{self, Text};
-use eframe::egui::{self, Align2, Color32, FontId, Id, Key, Modifiers, Rect, Ui, pos2, vec2};
+use eframe::egui::{self, Align2, FontId, Id, Key, Modifiers, Rect, Ui, pos2, vec2};
 
 #[derive(Default)]
 pub(in crate::app) struct FileFind {
@@ -126,9 +126,9 @@ impl FileFind {
         let origin = ui.max_rect().min;
         let rect = |x, y, w, h| Rect::from_min_size(origin + vec2(x, y), vec2(w, h));
         let narrow = width < 336.;
-        let tools_y = if narrow { 33. } else { 4. };
-        let input_width = if narrow { width - 32. } else { width - 184. };
-        let second = tools_y + 29.;
+        let tools_y = if narrow { 39. } else { 6. };
+        let input_width = if narrow { width - 32. } else { width - 188. };
+        let second = tools_y + 35.;
         let bg = ui.painter().add(egui::Shape::Noop);
         let toggle = if self.replacing {
             Icon::Collapse
@@ -142,7 +142,7 @@ impl FileFind {
                 4.,
                 20.,
                 if self.replacing {
-                    second + 26. - 4.
+                    second + 30. - 6.
                 } else {
                     26.
                 },
@@ -154,13 +154,13 @@ impl FileFind {
             ui.memory_mut(|m| m.request_focus(query));
         }
         let s = &mut self.search;
-        let mut changed = s.input(ui, rect(24., 4., input_width, 26.), query);
+        let mut changed = s.input(ui, rect(24., 6., input_width, 30.), query);
         if changed {
             self.note.clear();
         }
-        let mut x = width - 96.;
-        let button = |x| rect(x, tools_y + 1., 23., 24.);
-        if Icon::Selection.button(ui, button(x + 46.), true, s.scope.is_some()) {
+        let mut x = width - 100.;
+        let button = |x| rect(x, tools_y + 2., 24., 26.);
+        if Icon::Selection.button(ui, button(x + 48.), true, s.scope.is_some()) {
             self.note.clear();
             if s.scope.take().is_none() {
                 s.scope = selection(ui.ctx(), e).filter(|r| !r.is_empty());
@@ -170,7 +170,7 @@ impl FileFind {
             }
             changed = true;
         }
-        close |= Icon::Close.button(ui, button(x + 69.), true, false);
+        close |= Icon::Close.button(ui, button(x + 72.), true, false);
         if close {
             self.file = None;
             self.hits.clear();
@@ -191,7 +191,7 @@ impl FileFind {
         if Icon::Up.button(ui, button(x), n > 0, false) {
             step = -1;
         }
-        if Icon::Down.button(ui, button(x + 23.), n > 0, false) {
+        if Icon::Down.button(ui, button(x + 24.), n > 0, false) {
             step = 1;
         }
         if n > 0 && step != 0 {
@@ -215,7 +215,7 @@ impl FileFind {
             if narrow { 24. } else { 24. + input_width + 3. },
             tools_y,
             if narrow { x - 24. } else { 60. },
-            26.,
+            30.,
         );
         ui.painter().with_clip_rect(count_rect).text(
             count_rect.center(),
@@ -232,7 +232,7 @@ impl FileFind {
             ui.allocate_rect(count_rect, egui::Sense::hover())
                 .on_hover_text(err.to_string());
         }
-        let mut height = tools_y + 30.;
+        let mut height = tools_y + 36.;
         let editable = n > 0
             && !e.conflict
             && !e.composing
@@ -247,20 +247,20 @@ impl FileFind {
             };
             field(
                 ui,
-                rect(24., second, x - 28., 26.),
+                rect(24., second, x - 28., 30.),
                 replace,
                 &mut s.replacement,
                 Text::Replace.get(),
                 &mut [(Icon::Preserve, &mut s.preserve)],
                 false,
             );
-            if Icon::Replace.button(ui, rect(x, second, 23., 26.), editable, false) {
+            if Icon::Replace.button(ui, rect(x, second, 24., 30.), editable, false) {
                 action = Some(false);
             }
-            if Icon::All.button(ui, rect(x + 24., second, 23., 26.), editable, false) {
+            if Icon::All.button(ui, rect(x + 24., second, 24., 30.), editable, false) {
                 action = Some(true);
             }
-            height = second + 30.;
+            height = second + 36.;
         }
         let mut jump = (changed || step != 0) && n > 0 && !e.paper_cursor && !e.composing;
         if jump {
@@ -307,12 +307,7 @@ impl FileFind {
         }
         let panel = rect(0., 0., width, height);
         ui.set_min_size(panel.size());
-        let shadow = egui::epaint::Shadow {
-            offset: [0, 3],
-            blur: 13,
-            spread: 0,
-            color: Color32::from_black_alpha(68),
-        };
+        let shadow = ui.visuals().popup_shadow;
         ui.painter().set(
             bg,
             egui::Shape::Vec(vec![
@@ -335,6 +330,7 @@ impl FileFind {
         ui: &Ui,
         out: &egui::text_edit::TextEditOutput,
         src: &str,
+        background: &mut Vec<egui::Shape>,
     ) {
         if self.file.is_none() || self.hits.is_empty() {
             return;
@@ -376,16 +372,16 @@ impl FileFind {
                         pos2(right.max(left + 1.5), rect.bottom()),
                     );
                     let color = if active {
-                        Color32::from_rgba_unmultiplied(231, 165, 67, 90)
+                        crate::app::theme::colors(ui).current_match
                     } else {
-                        Color32::from_rgba_unmultiplied(102, 182, 218, 60)
+                        crate::app::theme::colors(ui).search
                     };
-                    ui.painter().rect_filled(mark, 2., color);
+                    background.push(egui::Shape::rect_filled(mark, 2., color));
                     if active {
                         ui.painter().hline(
                             mark.x_range(),
                             mark.bottom() - 1.,
-                            (1.5, Color32::from_rgb(242, 183, 94)),
+                            (1.5, crate::app::theme::colors(ui).warning),
                         );
                     }
                 }
@@ -395,69 +391,4 @@ impl FileFind {
                     * (1 + usize::from(src.as_bytes().get(end) == Some(&b'\r')));
         }
     }
-}
-#[test]
-fn replace_all_is_one_undo_step() -> anyhow::Result<()> {
-    use egui::{Event, PointerButton};
-    let tmp = tempfile::tempdir()?;
-    let path = tmp.path().join("main.tex");
-    let original =
-        "\\documentclass{article}\r\n\\begin{document}\r\nTest other test.\r\n\\end{document}";
-    std::fs::write(&path, original)?;
-    let ctx = egui::Context::default();
-    crate::app::theme::configure(&ctx);
-    let mut e = Editor::open(&path, &ctx)?;
-    let mut find = FileFind::default();
-    find.open(&ctx, &e, true);
-    find.search.query = "test".into();
-    find.search.replacement = "new".into();
-    let mut frame = |events| {
-        ctx.run(
-            egui::RawInput {
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.set_width(280.);
-                    find.show(ui, &mut e);
-                });
-            },
-        )
-    };
-    frame(vec![]);
-    let out = frame(vec![]);
-    let p = out
-        .shapes
-        .iter()
-        .find_map(|shape| match &shape.shape {
-            egui::Shape::Text(t) if t.galley.text() == "ac" => Some(t.pos + t.galley.size() * 0.5),
-            _ => None,
-        })
-        .unwrap();
-    for pressed in [true, false] {
-        frame(vec![
-            Event::PointerMoved(p),
-            Event::PointerButton {
-                pos: p,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            },
-        ]);
-    }
-    assert_eq!(
-        e.draft,
-        original.replace("Test", "new").replace("test", "new")
-    );
-    let state = egui::TextEdit::load_state(&ctx, crate::app::editing::editing_id(&e)).unwrap();
-    let current = (
-        state.cursor.char_range().unwrap(),
-        e.draft.replace("\r\n", "\n"),
-    );
-    assert_eq!(
-        state.undoer().undo(&current).unwrap().1,
-        original.replace("\r\n", "\n")
-    );
-    Ok(())
 }

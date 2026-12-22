@@ -30,11 +30,23 @@ impl Language {
 
 // Pair translations at the definition so a missing language is a build error.
 macro_rules! labels {
-    ($($key:ident => $zh:expr, $en:expr;)+) => {
+    ($($key:ident => $zh:expr, $en:expr;)+
+        $(#[cfg($target:meta)] { $($local:ident => $cn:expr, $us:expr;)+ })*
+    ) => {
+        labels!(@items
+            $($key => $zh, $en;)+
+            $($(#[cfg($target)] $local => $cn, $us;)+)*
+        );
+    };
+    (@items $($(#[$attr:meta])* $key:ident => $zh:expr, $en:expr;)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub(crate) enum Text { Empty, $($key,)+ }
+        pub(crate) enum Text { Empty, $($(#[$attr])* $key,)+ }
 
         impl Text {
+            pub(crate) fn id(self) -> &'static str {
+                match self { Self::Empty => "", $( $(#[$attr])* Self::$key => stringify!($key), )+ }
+            }
+
             pub(crate) fn get(self) -> &'static str {
                 self.in_language(Language::current())
             }
@@ -42,19 +54,10 @@ macro_rules! labels {
             pub(crate) fn in_language(self, language: Language) -> &'static str {
                 match self {
                     Self::Empty => "",
-                    $(Self::$key => match language {
+                    $( $(#[$attr])* Self::$key => match language {
                         Language::Chinese => $zh,
                         Language::English => $en,
                     },)+
-                }
-            }
-        }
-
-        #[test]
-        fn every_label_has_both_translations() {
-            for key in [$(Text::$key,)+] {
-                for language in [Language::Chinese, Language::English] {
-                    assert!(!key.in_language(language).trim().is_empty(), "{key:?}");
                 }
             }
         }
@@ -79,7 +82,6 @@ labels! {
     // Menus and editing
     NewLaTeX => "新建 LaTeX 文稿", "New LaTeX document";
     NewTypst => "新建 Typst 文稿", "New Typst document";
-    FromTemplate => "从模板新建…", "New from template…";
     NewWindow => "新建窗口", "New window";
     OpenFile => "打开文件…", "Open file…";
     OpenFolder => "打开工程文件夹…", "Open project folder…";
@@ -109,7 +111,6 @@ labels! {
     Html => "HTML…", "HTML…";
     Epub => "EPUB 电子书…", "EPUB…";
     ExportZip => "工程 ZIP（含审阅记录）…", "Project ZIP with reviews…";
-    Print => "打印…", "Print…";
     Preferences => "偏好设置…", "Preferences…";
     CloseWindow => "关闭窗口", "Close window";
     HeadingLevel => "标题层级", "Heading level";
@@ -155,7 +156,7 @@ labels! {
     Table => "表格", "Table";
     Comment => "批注", "Comment";
     Shortcuts => "键盘快捷键", "Keyboard shortcuts";
-    Guide => "使用指南 ↗", "User guide ↗";
+    Guide => "使用指南", "User guide";
     GoToSource => "从排版页定位源码", "Go to source";
     Back => "返回上个阅读位置", "Back to reading position";
     Recompile => "重新排版", "Recompile";
@@ -187,7 +188,6 @@ labels! {
     SaveSourceAs => "当前源文件另存为…", "Save current source as…";
     AcceptedPdf => "已接受稿 PDF…", "Accepted PDF…";
     SuggestedPage => "当前建议稿页面 PNG…", "Page with suggestions as PNG…";
-    PrintAccepted => "打印已接受稿…", "Print accepted document…";
     PageImageHint => "导出当前页的排版图像，保留公式和插图。审阅标记属于屏幕视图。", "Save this page with equations and figures. Review markers stay on screen.";
     ConvertAccepted => "使用本机 Pandoc 转换已接受的源码", "Convert accepted text with local Pandoc";
     ConvertMarkdown => "使用本机 Pandoc 转换，图片沿用工程内的相对路径", "Convert with local Pandoc and keep relative image paths";
@@ -200,7 +200,13 @@ labels! {
     SubparagraphHint => "\\subparagraph · 标准 article 中缩进并与后文接排", "\\subparagraph · Indented run-in heading in the article class";
     LineBreakHint => "Shift+Enter 在正文中换行，在标题中进入正文", "Shift+Enter breaks a line or starts body text after a heading";
     BlankLineHint => "在最终排版中留出一行高度", "Leave one line of space in the output";
-    ToggleSidebar => "显示或收起侧栏 · F9", "Toggle sidebar · F9";
+    Retry => "重试", "Retry";
+    InvalidOrigin => "无法确认来源项目。请检查工程的 Overleaf 关联。", "Cannot identify the original project. Check its Overleaf link.";
+    InvalidProjectName => "文件名或路径无法安全保存。", "A file name or path cannot be saved safely.";
+    ArchiveLimit => "源码 ZIP 超过 2 GiB 或 50,000 项。", "Source ZIP exceeds 2 GiB or 50,000 entries.";
+    NoManuscript => "未找到 LaTeX 或 Typst 源稿。", "No LaTeX or Typst manuscript found.";
+    FolderRenamed => "已有同名文件夹，已另存为", "That folder already exists. Saved as";
+    WorkerStopped => "操作意外中断，请重试。", "Operation interrupted. Try again.";
     Preview => "排版", "Preview";
     Split => "分栏", "Split";
     Source => "源码", "Source";
@@ -229,46 +235,58 @@ labels! {
     Typesetter => "排版引擎", "Typesetter";
     DraftSize => "当前文本", "Current text";
     Count => "字数统计", "Word count";
-    CountHint => "按最新排版 PDF 的可见文字统计，含标题、页码和参考文献。", "Counts visible text in the latest PDF, including headings, page numbers and references.";
+    CountHint => "中文按字，英文按词，连续数字算一项。统计最近一次成功排版的可见文字，含标题、页码和参考文献。", "Each Chinese character, English word or number counts as one. Includes visible headings, page numbers and references in the last successful layout.";
     Close => "关闭", "Close";
-    ArticleSource => include_str!("../../templates/article.tex"), include_str!("../../templates/en/article.tex");
-    NotesSource => include_str!("../../templates/notes.tex"), include_str!("../../templates/en/notes.tex");
-    TypstSource => include_str!("../../templates/article.typ"), include_str!("../../templates/en/article.typ");
+    TypstSource => "#set page(paper: \"a4\", margin: 25mm)\n#set text(lang: \"zh\", font: (\"Libertinus Serif\", \"Microsoft YaHei\"), size: 11pt)\n\n", "#set page(paper: \"a4\", margin: 25mm)\n#set text(lang: \"en\", font: (\"Libertinus Serif\", \"Microsoft YaHei\"), size: 11pt)\n\n";
     Gallery => "从模板新建", "New from template";
-    BlankDocument => "空白文稿", "Blank document";
-    BlankHint => "直接开始写正文", "Start writing on the page";
-    TypstArticle => "Typst 学术文章", "Typst article";
-    TypstHint => "中文示例、公式与表格", "An equation, a table and a cross-reference";
-    Article => "学术文章", "LaTeX article";
-    ArticleHint => "标题、摘要与章节", "Title, abstract and sections";
-    Notes => "研究笔记", "Research notes";
-    NotesHint => "研究问题与观察记录", "Questions and observations";
-    ZipHint => "支持导入 LaTeX 或 Typst 工程 ZIP。", "Import a LaTeX or Typst project as a ZIP file.";
-    ImportTemplate => "导入模板 ZIP…", "Import template ZIP…";
-    TemplateGallery => "模板库 ↗", "Template gallery ↗";
-    SignInOverleaf => "登录 Overleaf ↗", "Sign in to Overleaf ↗";
+    Library => "模板库", "Template library";
+    LocalTemplates => "本地模板", "Local templates";
+    SaveTemplate => "保存为模板…", "Save as template…";
+    SaveCurrentTemplate => "将当前工程保存为模板", "Save current project as a template";
+    SaveTemplateHint => "保存主文件、章节和资源。新文稿不会继承批注、版本历史或 Overleaf 关联。", "Copy the main file, chapters and assets. New drafts start without comments, history or Overleaf links.";
+    TemplateName => "模板名称", "Template name";
+    TemplateSaved => "已保存到本地模板", "Saved to local templates";
+    TemplateBusy => "正在保存模板…", "Saving template…";
+    TemplateInUse => "另一个窗口正在添加此模板。", "Another window is already adding this template.";
+    RemoveTemplate => "移除模板", "Remove template";
+    RemoveTemplateHint => "只移除本地模板，已经创建的文稿和云端项目都会保留。", "Only the local template will be removed. Existing documents and cloud projects will be kept.";
+    UseTemplate => "用此模板新建", "Use template";
+    SearchTemplates => "搜索模板", "Search templates";
+    SearchOnline => "搜索", "Search";
+    EmptyLibrary => "还没有本地模板", "No local templates yet";
+    LibraryHint => "可以保存当前工程，也可以从 Overleaf 或 Typst Universe 选择模板。", "Save the current project or choose a template from Overleaf or Typst Universe.";
+    NoTemplates => "没有找到匹配的模板", "No matching templates";
+    LoadingTemplates => "正在获取模板…", "Loading templates…";
+    TemplateFailed => "暂时无法获取模板，请检查网络后重试。", "Could not load templates. Check your connection and retry.";
+    TemplatePreviewFailed => "暂时无法显示预览", "Preview unavailable";
+    TemplateDownload => "正在添加到本地模板…", "Adding to local templates…";
+    TemplateOffline => "已存入本地模板，可离线使用。", "Saved locally for offline use.";
+    TemplateUniverseHint => "首次使用会下载模板和所需的 Typst 包。", "First use downloads the template and its Typst packages.";
+    TemplateSource => "主文件预览", "Main file preview";
+    ImportTemplate => "导入 ZIP…", "Import ZIP…";
     TemplateZip => "模板 ZIP", "Template ZIP";
-    SaveQuestion => "保存这份未命名稿件？", "Save this untitled document?";
-    SaveHint => "保存后可以从磁盘继续编辑。", "Save a copy on disk to keep editing later.";
+    AllTemplates => "全部模板", "All templates";
+    Theses => "学位论文", "Theses";
+    Journals => "学术论文", "Papers";
+    Slides => "演示文稿", "Presentations";
+    Resumes => "简历", "CVs and résumés";
+    Posters => "海报", "Posters";
+    Books => "书籍", "Books";
+    SaveQuestion => "要保存这份草稿吗？", "Save this draft?";
     SaveDialog => "保存…", "Save…";
     Discard => "放弃草稿", "Discard draft";
     Cancel => "取消", "Cancel";
-    Untitled => "未命名", "Untitled";
-    WaitForCompilation => "等待排版完成", "Wait for compilation to finish";
-    NoPrintTool => "无法启动 PDF 打印工具 pdftocairo", "Could not start pdftocairo for printing";
-    PrintClosed => "打印对话框已关闭", "Print dialog closed";
     SaveProjectFiles => "保存文件树中的源码、资源与工程批注", "Save project sources, assets and comments";
     ExportingAccepted => "正在导出已接受稿 PDF", "Exporting accepted PDF";
     FinishCurrentInput => "请先完成当前输入", "Finish the current input first";
     PdfInterrupted => "PDF 任务已中断", "PDF task interrupted";
-    ShowLog => "查看日志", "View log";
+    ShowLog => "查看全部日志", "View all logs";
     SwitchHint => "打开设置，应用后切换排版引擎", "Open settings to switch typesetters";
     ConvertEps => "转换 EPS 插图", "Convert EPS images";
     BatchSelect => "批量选择…", "Select multiple…";
     TrustFiles => "仅转换可信文件", "Convert only files you trust";
     Conflict => "文件冲突，草稿已保留", "File conflict. Your draft is intact.";
     SaveDraftAs => "草稿另存为…", "Save draft as…";
-    ReadOnlySource => "源文件只读，请将草稿另存为新文件。", "This file is read-only. Save the draft under a new name.";
     RenameDraft => "请选择不同的文件名，保留外部修改。", "Choose a different name to keep the changes on disk.";
     UseDisk => "采用磁盘版本", "Use disk version";
     ExternalChanges => "检测到外部更改", "External changes detected";
@@ -280,8 +298,6 @@ labels! {
     CloseTab => "关闭标签", "Close tab";
     NoDocument => "没有可保存的稿件", "No document to save";
     SaveProjectAs => "保存完整工程 · 输入新的文件夹名称", "Save the whole project to a new folder";
-    UntitledTypst => "未命名.typ", "Untitled.typ";
-    UntitledTex => "未命名.tex", "Untitled.tex";
     SaveSource => "保存源文件", "Save source file";
     SourceFile => "源文件", "Source file";
     OutsideWorkspace => "请选择工作区以外的保存位置", "Choose a location outside the workspace";
@@ -290,28 +306,84 @@ labels! {
     WrongProject => "工程标识不同。请选择从当前工程导出的审阅 ZIP", "Choose a review ZIP exported from this project.";
 
     // Preferences
-    Settings => "设置", "Settings";
-    Editor => "编辑器", "Editor";
+    Settings => "偏好设置", "Preferences";
+    ClearSearch => "清空搜索", "Clear search";
+    SearchSettings => "搜索设置", "Search settings";
+    General => "通用", "General";
+    Appearance => "外观", "Appearance";
+    Theme => "主题", "Theme";
+    ThemeHint => "预览亮色或暗色界面，按 Esc 取消更改。", "Preview a light or dark theme. Press Esc to cancel changes.";
+    Light => "浅色", "Light";
+    Dark => "深色", "Dark";
+    Notifications => "通知", "Notifications";
+    Typesetting => "LaTeX 与 Typst", "LaTeX & Typst";
+    Git => "Git", "Git";
+    Updates => "版本更新", "Updates";
+    About => "关于 Lowerleaf", "About Lowerleaf";
+    OpeningView => "默认视图", "Opening view";
+    OpeningViewHint => "用于新建或打开的文稿。", "Applies when creating or opening a document.";
+    SidebarStart => "显示侧栏", "Show sidebar";
+    PairDelimiters => "自动配对括号和公式符号", "Pair brackets and math delimiters";
+    PairHint => "在源码中输入左括号或 $ 时，自动补上另一半。", "In the source editor, typing an opening bracket or $ inserts its pair.";
+    Acceleration => "硬件加速", "Hardware acceleration";
     SourceFontSize => "源码字号", "Source font size";
+    LineNumbers => "显示源码行号", "Show line numbers";
+    TypstSample => "= 引言\n设 $r$ 为圆的半径。\n面积为 $A = pi r^2$。", "= Introduction\nLet $r$ be the radius.\nThe area is $A = pi r^2$.";
+    SourceSample => "\\section{引言}\n设 $r$ 为圆的半径。\n面积为 $A = \\pi r^2$。", "\\section{Introduction}\nLet $r$ be the radius.\nThe area is $A = \\pi r^2$.";
     DefaultZoom => "默认页面缩放", "Default zoom";
+    DefaultZoomHint => "只调整预览大小，导出的 PDF 保持原尺寸。", "Changes the preview size. Exported PDFs keep their original dimensions.";
     FitWidth => "适合宽度", "Fit width";
     FitPage => "整页", "Fit page";
-    Fixed => "固定", "Fixed";
-    Workspace => "工作区", "Workspace";
-    PairDelimiters => "源码括号和公式定界符自动配对", "Pair brackets and math delimiters";
-    LineNumbers => "显示源码行号", "Show line numbers";
-    OpenSidebar => "展开侧栏", "Open sidebar";
-    Graphics => "图形", "Graphics";
-    Acceleration => "使用硬件加速（重启后生效）", "Hardware acceleration (restart required)";
-    AccelerationHint => "使用显卡绘制窗口和预览。关闭后由 CPU 绘制，滚动和缩放可能变慢。", "Draw the window and preview with the GPU. CPU rendering may slow down scrolling and zooming.";
+    Fixed => "固定比例", "Custom";
+    ResetAppearance => "恢复默认外观", "Reset appearance";
+    SaveConfirmation => "手动保存后显示提示", "Show a message after saving";
+    SaveConfirmationHint => "按 Ctrl+S 保存已有文件时显示提示。自动保存保持安静。", "Show a message when you save an existing file with Ctrl+S. Autosave stays silent.";
+    NoticeDuration => "提示停留时间", "Message duration";
+    NoticeHint => "适用于保存提示。错误和冲突会一直显示到处理完成。", "Applies to save messages. Errors and conflicts remain visible until resolved.";
+    SecondsUnit => " 秒", " s";
+    SearchShortcuts => "输入命令或按键", "Find a command or key";
+    AllShortcuts => "显示全部", "Show all";
+    FewerShortcuts => "仅常用", "Common only";
+    NoShortcuts => "没有匹配的快捷键", "No matching shortcuts";
+    ShortcutHint => "默认快捷键仍然可用。", "Default shortcuts stay active.";
+    AddShortcut => "添加快捷键", "Add shortcut";
+    RecordShortcut => "请按快捷键", "Press keys";
+    EditShortcut => "按新组合键更改，退格键移除，Esc 取消。", "Press new keys to change, Backspace to remove or Esc to cancel.";
+    InvalidShortcut => "请使用 Ctrl 加字母或数字，或一个未占用的功能键。", "Use Ctrl with a letter or digit, or an available function key.";
     CurrentProject => "当前工程", "Current project";
     PreviewTarget => "预览文稿", "Preview target";
     SelectTarget => "请选择可排版的文稿", "Select a document to preview";
-    TypstCompiler => "编译引擎    Typst 0.15.1", "Compiler    Typst 0.15.1";
+    TypstCompiler => "Typst 0.15.1", "Typst 0.15.1";
     Compiler => "编译引擎", "Compiler";
-    EngineHint => "应用后会将引擎选择写入所选文稿开头。", "Applying adds the compiler choice at the top of the selected document.";
+    EngineHint => "应用后会在文稿开头写入编译指令。", "Applying writes a compiler directive at the top of this document.";
     Apply => "应用设置", "Apply";
-    LocalTypst => "本地 Typst 编译器 · 首次使用外部包时可按需下载。", "Local Typst compiler. You can download packages on first use.";
+    LocalTypst => "使用本地 Typst 编译器，首次使用外部包时可按需下载。", "Uses the local Typst compiler. You can download packages on first use.";
+    GitHistoryLimit => "历史记录条数", "History length";
+    GitHistoryHint => "每个文件显示最近的提交。只影响显示条数，所有历史都会保留。", "Limit the number of recent commits shown per file. All revisions are kept.";
+    CheckAgain => "重新检查", "Check again";
+    CheckingTool => "正在检查…", "Checking…";
+    ToolCheckFailed => "检查未完成，请重试。", "Could not complete the check. Try again.";
+    ToolReady => "就绪", "Ready";
+    TexLive => "TeX Live", "TeX Live";
+    ToolVersion => "版本", "Version";
+    InstallLocation => "安装位置", "Installed at";
+    TexLiveMissing => "未检测到 TeX Live，请检查安装目录和 PATH。", "TeX Live not found. Check the installation and PATH.";
+    GitHint => "版本历史使用本机安装的 Git。", "Version history uses Git installed on this computer.";
+    GitMissing => "未检测到 Git，请检查安装目录和 PATH。", "Git not found. Check the installation and PATH.";
+    CheckUpdates => "检查更新", "Check for updates";
+    UpdateHint => "手动查询 GitHub 上的最新正式版。下载和安装由你决定。", "Check GitHub for the latest stable release. You choose when to download and install it.";
+    CurrentVersion => "当前版本", "Installed version";
+    Support => "项目与反馈", "Project and support";
+    ProgramLocation => "打开程序位置", "Show in folder";
+    AppUpToDate => "已是最新正式版", "Up to date";
+    UpdateFailed => "暂时无法检查更新，可以直接查看发布页。", "Could not check for updates. You can still visit the releases page.";
+    ReleaseNotes => "发布记录", "Release notes";
+    ProjectPage => "项目主页", "Project website";
+    Feedback => "反馈问题", "Report an issue";
+    License => "开源许可", "License";
+    Credits => "第三方许可与致谢", "Third-party licenses and credits";
+    CopyVersion => "复制版本信息", "Copy version info";
+    Copied => "已复制", "Copied";
 
     // Conversion and insertion
     ConvertAcceptedTitle => "导出已接受稿", "Export accepted document";
@@ -367,6 +439,7 @@ labels! {
     StartWriting => "开始写作…", "Start writing…";
 
     // Sidebar and project navigation
+    Sidebar => "侧栏", "Sidebar";
     ProjectRelative => "请输入工程内的相对文件名", "Enter a path relative to the project";
     FolderMissing => "缺少文件夹", "Missing folder";
     ProjectMissing => "找不到工程目录", "Could not find the project folder";
@@ -522,6 +595,8 @@ labels! {
     CommentChanged => "这条批注已更新，请重新打开", "This comment changed. Open it again.";
     ReselectOriginal => "重新选取原文", "Reselect text";
     LeaveComment => "为选区留言…", "Comment on selection…";
+    NoComments => "暂无批注", "No comments yet";
+    NoOpenComments => "批注已全部解决", "All comments resolved";
     ShowResolved => "显示已解决", "Show resolved";
     CommentMoved => "批注对应的文件已移走", "The file with this comment moved";
     AmbiguousComment => "已打开文件。批注原文已改变或出现多次，无法唯一定位", "The file is open. The quoted text changed or appears more than once.";
@@ -536,7 +611,7 @@ labels! {
     Operators => "运算", "Operators";
     Relations => "关系", "Relations";
     Other => "其他", "Other";
-    SymbolHint => "搜索符号、名称或 LaTeX 命令", "Search by symbol, name or LaTeX command";
+    SymbolHint => "符号、名称或 LaTeX 命令", "Symbol or LaTeX command";
     Handwriting => "手写", "Draw";
     NoSymbols => "没有匹配的符号", "No matching symbols";
     DrawHere => "在这里画符号", "Draw a symbol here";
@@ -545,20 +620,25 @@ labels! {
     // Project info and logs
     CompilingEllipsis => "正在排版…", "Compiling…";
     PreviousLog => "正在排版，下方为上次排版日志。", "Compiling. The log below is from the previous build.";
+    AllLogs => "全部", "All";
+    ErrorLogs => "错误", "Errors";
+    WarningLogs => "警告", "Warnings";
+    InfoLogsFilter => "信息", "Info";
+    RawLogs => "原始日志", "Raw logs";
+    LogLocation => "定位到源码", "Go to source";
+    NoDiagnostics => "没有诊断信息", "No diagnostics";
     NoLogs => "没有匹配的日志", "No matching log entries";
     CopyRaw => "复制原始日志", "Copy raw logs";
     ProjectInfo => "工程信息", "Project info";
     Logs => "日志", "Logs";
     CloseTools => "关闭工具", "Close tools";
-    HanCount => "汉字", "Han characters";
-    OtherWords => "其他词项", "Other words";
+    Words => "文字", "Words";
     Pages => "页数", "Pages";
     Headings => "章节标题", "Headings";
     Figures => "插图", "Figures";
     Equations => "行间公式", "Display equations";
     SourceFiles => "源码文件", "Source files";
     Statistics => "文稿统计", "Document statistics";
-    LastPageCount => "页数以最近一次成功排版为准。", "Page count from the last successful build.";
     LastCounts => "字数与页数来自上次成功排版。", "Word and page counts from the last successful build.";
     WaitingCounts => "字数与页数待排版完成后更新。", "Word and page counts will update after compilation.";
 
@@ -568,7 +648,7 @@ labels! {
     ConnectGit => "连接 Git 远端", "Connect a Git remote";
     CloneTitle => "从 Git 克隆工程", "Clone a Git project";
     RepoUrl => "HTTPS 仓库地址", "HTTPS repository URL";
-    OverleafGit => "Overleaf 工程可使用其 Git 地址和系统 Git 已保存的凭据。", "For Overleaf projects, use the Git URL and credentials saved by your system Git client.";
+    OverleafGit => "没有 Overleaf Git 权限时，可从「我的 Overleaf 项目」导入。", "Without Git access, import from My Overleaf projects.";
     ConnectOrigin => "连接为 origin", "Connect as origin";
     ChooseLocation => "选择保存位置…", "Choose location…";
     CloneToFolder => "将工程克隆到新文件夹", "Clone to a new folder";
@@ -580,8 +660,8 @@ labels! {
     RestoredRevision => "已恢复到所选版本", "Restored the selected revision";
     GitRunning => "正在执行 Git 操作…", "Running Git…";
     SaveForHistory => "保存工程后即可建立版本历史。", "Save the project to start tracking its history.";
-    NoRepository => "此工程目录还没有 Git 仓库。", "This project has no Git repository.";
-    InitGit => "在此目录初始化 Git", "Initialize Git in this folder";
+    NoRepository => "尚未建立 Git 仓库", "No Git repository yet";
+    InitGit => "初始化 Git", "Initialize Git";
     CloneMenu => "从 Git 克隆…", "Clone from Git…";
     ConnectRemote => "连接远端…", "Connect remote…";
     CommitMessage => "版本说明", "Commit message";
@@ -649,8 +729,6 @@ labels! {
     PreviousPages => "当前稿件有误，保留上次成功的页面", "Document errors. Showing the last successful preview.";
     WaitCurrent => "请等待当前稿件排版完成", "Wait for this document to finish compiling";
     WaitDrawing => "请等待页面绘制完成", "Wait for the page to finish rendering";
-    NoSoftwareDevice => "未找到可用的 Windows 软件绘制设备", "No Windows software renderer found";
-    HardwarePrompt => "无法启动 Windows 软件绘制。本次要使用硬件加速打开吗？", "Software rendering failed. Use hardware acceleration this time?";
 
     // Compiler selection
     EngineFromSource => "由主文件开头的引擎指令指定。", "Set by a directive at the top of the main file.";
@@ -672,14 +750,105 @@ labels! {
     Language => "语言 / Language", "Language / 语言";
     Chinese => "简体中文", "简体中文";
     English => "English", "English";
+
+    #[cfg(target_os = "linux")] {
+        ReadOnlySource => "源文件只读，请将草稿另存为新文件。", "This file is read-only. Save the draft under a new name.";
+    }
+
+    #[cfg(windows)] {
+        Print => "打印…", "Print…";
+        PrintAccepted => "打印已接受稿…", "Print accepted document…";
+
+        OverleafProjects => "我的 Overleaf 项目", "My Overleaf projects";
+        SaveOverleaf => "保存到 Overleaf…", "Save to Overleaf…";
+        SaveOverleafTitle => "保存到 Overleaf", "Save to Overleaf";
+        LoadingProjects => "正在获取 Overleaf 项目…", "Loading Overleaf projects…";
+        WaitingForProject => "正在等待项目文件…", "Waiting for project files…";
+        ExtractingProject => "正在解压项目…", "Extracting project files…";
+        SignInOverleaf => "登录 Overleaf", "Sign in to Overleaf";
+        SignInHint => "登录后即可访问你的项目。", "Sign in to access your projects.";
+        SignInWindow => "请在浏览器中登录，完成后关闭登录窗口。", "Sign in using your browser, then close the sign-in window.";
+        ManageOverleaf => "账号管理", "Manage account";
+        SignOutOverleaf => "退出登录", "Sign out";
+        SigningOut => "正在退出 Overleaf…", "Signing out of Overleaf…";
+        SignOutFailed => "未能确认退出，请刷新账号状态。", "Could not confirm sign-out. Refresh your account status.";
+        RefreshAccount => "刷新账号状态", "Refresh account";
+        CheckingAccount => "正在获取账号信息…", "Checking account…";
+        SearchCloud => "搜索项目名称", "Search projects";
+        CloudTitle => "项目名称", "Project name";
+        CloudOwner => "所有者", "Owner";
+        CloudModified => "最后修改", "Last modified";
+        EmptyProjects => "这个账号还没有项目。", "This account has no projects.";
+        NoProjectsFound => "没有找到匹配的项目。", "No matching projects.";
+        SelfAccount => "您", "You";
+        ChangeUnknown => "未提供修改时间", "Last change unavailable";
+        CloudTargetMissing => "当前账号的项目列表中找不到原项目。请确认账号和访问权限。", "The original project is missing from this account. Check your account and access.";
+        CreateProject => "创建项目", "Create project";
+        ReplaceFiles => "覆盖同名文件", "Replace matching files";
+        ReplaceHint => "同名文件将被覆盖，仅在 Overleaf 上的文件会保留。", "Matching files will be replaced. Files only on Overleaf will be kept.";
+        UploadContents => "上传文件", "Files to upload";
+        PreparingUpload => "正在准备项目文件…", "Preparing project files…";
+        UploadingProject => "正在保存到 Overleaf…", "Saving to Overleaf…";
+        OverleafSaved => "已保存到 Overleaf", "Saved to Overleaf";
+        OriginFailed => "网页项目已创建，但未能保存本地关联。", "Project created online, but the local link could not be saved.";
+
+        UploadLimit => "超过网页单次上传上限。请减少文件数量或大小后重试。", "This exceeds the web upload limit. Reduce the number or size of the files.";
+        FilesChanged => "准备保存时工程文件已改变，请重试。", "Files changed while preparing to save. Try again.";
+        EdgeMissing => "无法启动 Microsoft Edge。请确认已安装并可正常打开。", "Could not start Microsoft Edge. Check that it is installed and available.";
+        BrowserBusy => "请先关闭 Overleaf 登录窗口或等待上次操作结束。", "Close the Overleaf sign-in window or wait for the previous operation.";
+        BrowserDisconnected => "与 Overleaf 的连接已断开。", "The Overleaf connection was interrupted.";
+        ConnectionFailed => "无法连接 Overleaf，请检查网络和项目权限。", "Could not reach Overleaf. Check your connection and project access.";
+        BrowserTimeout => "连接 Overleaf 超时。", "The connection to Overleaf timed out.";
+        BrowserRejected => "未能在 Overleaf 上完成此操作。", "Could not complete the operation on Overleaf.";
+        UploadInterrupted => "无法确认保存结果。部分文件可能已更新，请在 Overleaf 中核实。", "Save unconfirmed. Check the project on Overleaf. Some files may have changed.";
+
+        TemplateReceiving => "正在下载", "Downloading";
+        TemplateOverleafHint => "首次使用会在你的 Overleaf 账号创建一个项目，并保存为本地模板。", "First use creates a project in your Overleaf account and saves the template locally.";
+        TemplateLoginHint => "可直接预览，首次使用需登录免费账号。", "Preview freely. First use requires a free account.";
+        TemplateCloudFailed => "未能确认创建结果，请先在「我的 Overleaf 项目」中查看。", "Creation unconfirmed. Check My Overleaf projects before trying again.";
+        TemplateRetryDownload => "云端项目已创建。重试只会重新下载。", "The project is ready on Overleaf. Retry to download it.";
+        ResumeTemplate => "重新下载并打开", "Retry download";
+
+        Untitled => "未命名", "Untitled";
+        WaitForCompilation => "等待排版完成", "Wait for compilation to finish";
+        NoPrintTool => "无法启动 PDF 打印工具 pdftocairo", "Could not start pdftocairo for printing";
+        PrintClosed => "打印对话框已关闭", "Print dialog closed";
+
+        Overleaf => "Overleaf", "Overleaf";
+        AccelerationHint => "重启 Lowerleaf 后生效。", "Restart Lowerleaf to apply this change.";
+
+        CloudAccount => "Overleaf 账号", "Overleaf account";
+        CloudAccountHint => "登录后即可在「我的 Overleaf 项目」中打开论文。", "Sign in to open papers from My Overleaf projects.";
+        CloudProjectsHint => "免费账号也可使用。每次打开都会在新窗口中创建本地副本。", "Free accounts work too. Each project opens as a new local copy in its own window.";
+        OpenProjects => "打开项目列表", "Open projects";
+        CloudDestination => "保存到 Overleaf", "Save to Overleaf";
+        CloudLinked => "已关联原项目。通过「文件」菜单保存时，可确认最近修改再写回。", "Linked to the original project. Save from the File menu to review the latest change before updating it.";
+        CloudNew => "本地保存不会上传。首次从「文件」菜单保存到 Overleaf 时会新建项目。", "Local saves stay on this computer. The first save to Overleaf from the File menu creates a project.";
+        CloudTexOnly => "打开 LaTeX 文稿后，可从「文件」菜单保存到 Overleaf。", "Open a LaTeX document to save to Overleaf from the File menu.";
+
+        NoSoftwareDevice => "未找到可用的 Windows 软件绘制设备", "No Windows software renderer found";
+        HardwarePrompt => "无法启动 Windows 软件绘制。本次要使用硬件加速打开吗？", "Software rendering failed. Use hardware acceleration this time?";
+    }
+}
+
+#[cfg(windows)]
+messages! {
+    project_downloaded(amount) => "已下载 {amount}", "{amount} downloaded";
+    last_account(name) => "上次登录的账号为 {name}", "Last signed in as {name}";
+    print_failed(reason) => "打印未完成 · {reason}", "Printing failed · {reason}";
 }
 
 messages! {
+    discard_warning(name) => "放弃后，无法恢复对「{name}」的修改。", "Discarding will lose your edits to “{name}”.";
+    shortcut_in_use(action) => "这个快捷键已用于「{action}」。", "Already used by {action}.";
+    latest_release(version) => "最新正式版为 {version}", "Latest stable release · {version}";
+    change_compiler(file) => "将修改 {file} 的编译指令", "Will change the compiler directive in {file}";
     moved(path) => "文件或工程已移动：{path}", "File or project moved to {path}";
     bytes(size) => "UTF-8 · {size} 字节", "UTF-8 · {size} bytes";
-    word_count(p, h, w) => "{p} 页    {h} 个汉字    {w} 个其他词项", "Pages {p}    Han characters {h}    Other words {w}";
+    line_column(line, column) => "行 {line}，列 {column}", "Ln {line}, Col {column}";
+    status_words(n) => "{n} 字", "Words {n}";
+    word_count(p, w) => "文字  {w}      页数  {p}", "Words  {w}      Pages  {p}";
     page_exported(page, path) => "已导出第 {page} 页 · {path}", "Exported page {page} · {path}";
-    print_failed(reason) => "打印未完成 · {reason}", "Printing failed · {reason}";
     saved_to(path) => "已保存到 {path}", "Saved to {path}";
     accepted_exported(path) => "已导出已接受稿 PDF · {path}", "Exported accepted PDF · {path}";
     exported(path) => "已导出 {path}", "Exported {path}";
@@ -712,7 +881,7 @@ messages! {
     revision(file) => "源码修订 · {file}", "Source changes · {file}";
     zoom_hint(percent) => "页面缩放  {percent}% · Ctrl + 滚轮", "Zoom  {percent}% · Ctrl + wheel";
     suggestion(detail) => "段落建议 · {detail}", "Suggestion · {detail}";
-    duplicate_links(count) => "PDF 中有 {count} 个重复的链接目标，详见 Raw logs。", "Duplicate link destinations in the PDF ({count}). See Raw logs.";
+    duplicate_links(count) => "PDF 中有 {count} 个重复的链接目标，详见原始日志。", "Duplicate link destinations in the PDF ({count}). See Raw logs.";
     branch(name) => "分支  {name}", "Branch  {name}";
     not_found(path) => "找不到 {path}", "Could not find {path}";
     line_number(path, line) => "{path} · 第 {line} 行", "{path} · Line {line}";

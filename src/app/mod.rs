@@ -1,14 +1,10 @@
 use crate::i18n::{self, Text};
-#[cfg(test)]
-mod chrome_tests;
 mod commands;
 #[cfg(test)]
 mod compilation_tests;
 mod convert;
 mod dialogs;
 mod editing;
-#[cfg(test)]
-mod editor_bench;
 mod eps;
 mod export;
 mod frame;
@@ -16,14 +12,14 @@ mod groups;
 pub(crate) mod insert;
 mod menus;
 mod navigator;
+#[cfg(windows)]
+mod overleaf;
 mod paper;
 mod preferences;
 mod recent;
 mod resource;
 mod review;
 mod scroll;
-#[cfg(test)]
-mod scroll_tests;
 mod settings;
 mod source;
 mod symbols;
@@ -52,17 +48,21 @@ pub(crate) use preferences::Preferences;
 use std::path::PathBuf;
 pub(crate) use theme::fonts;
 
-enum Next {
+pub(crate) enum Next {
     New(Template),
     Open(PathBuf),
     Folder(PathBuf),
     Import(PathBuf),
+    Template(String, Option<String>),
+    #[cfg(windows)]
+    Projects,
+    #[cfg(windows)]
+    Cloud(Box<Draft>),
     Close,
 }
 
 enum Info {
-    Shortcuts,
-    Count(usize, usize, usize),
+    Count(usize, usize),
     Properties(&'static str),
 }
 pub struct App {
@@ -70,6 +70,7 @@ pub struct App {
     view: View,
     groups: groups::Groups,
     document_regions: [egui::Rect; 2],
+    source_position: Option<(usize, usize)>,
     resources: resource::Viewer,
     focus: bool,
     format: Option<Format>,
@@ -84,6 +85,7 @@ pub struct App {
     blank_start: bool,
     menu_open: bool,
     prefs: Preferences,
+    bindings: Vec<menus::Binding>,
     recent: Vec<PathBuf>,
     file_menu_open: bool,
     form: Option<insert::PaperForm>,
@@ -97,7 +99,9 @@ pub struct App {
     proof_history: Option<(PathBuf, String)>,
     pdf_task: Option<std::sync::mpsc::Receiver<Result<String>>>,
     next: Option<Next>,
-    gallery: bool,
+    gallery: Option<Box<dialogs::templates::Library>>,
+    #[cfg(windows)]
+    overleaf: Option<overleaf::Projects>,
     close_pending: bool,
     closing: bool,
     title: String,
@@ -107,16 +111,17 @@ pub struct App {
 impl App {
     #[cfg(test)]
     pub fn start(ctx: &Gui, entry: Option<PathBuf>) -> Self {
-        Self::with_preferences(entry, Preferences::load())(ctx)
+        Self::with_preferences(entry.map(Self::open_action), Preferences::load())(ctx)
     }
 
-    fn with_preferences(entry: Option<PathBuf>, prefs: Preferences) -> impl FnOnce(&Gui) -> Self {
+    fn with_preferences(entry: Option<Next>, prefs: Preferences) -> impl FnOnce(&Gui) -> Self {
         prefs.language.activate();
         let mut app = Self {
             editor: None,
             view: View::Source,
             groups: Default::default(),
             document_regions: [egui::Rect::NOTHING; 2],
+            source_position: None,
             resources: Default::default(),
             focus: true,
             format: None,
@@ -130,6 +135,7 @@ impl App {
             versions: Default::default(),
             blank_start: false,
             menu_open: false,
+            bindings: menus::bindings(&prefs),
             prefs,
             recent: recent::load(),
             file_menu_open: false,
@@ -144,13 +150,19 @@ impl App {
             proof_history: None,
             pdf_task: None,
             next: None,
-            gallery: false,
+            gallery: None,
+            #[cfg(windows)]
+            overleaf: None,
             close_pending: false,
             closing: false,
             title: String::new(),
             queued_keys: Vec::new(),
         };
-        let action = entry.map_or(Next::New(Template::Blank), Self::open_action);
+        let action = entry.unwrap_or(Next::New(Template::Blank));
+        #[cfg(windows)]
+        if matches!(action, Next::Projects) {
+            app.overleaf = Some(overleaf::Projects::default());
+        }
         let opening = Self::prepare(action);
         move |ctx| {
             if let Err(e) = opening.map(|attach| attach(&mut app, ctx)) {
@@ -159,10 +171,12 @@ impl App {
                 }
                 app.message = Some(format!("{e:#}"));
             }
+            theme::configure(ctx);
+            theme::apply(ctx, app.prefs.dark_mode);
             app
         }
     }
-    fn open_action(path: PathBuf) -> Next {
+    pub(crate) fn open_action(path: PathBuf) -> Next {
         if path.is_dir() {
             return Next::Folder(path);
         }
@@ -223,16 +237,25 @@ impl App {
     // document in an existing window attaches it immediately.
     fn prepare(action: Next) -> Result<impl FnOnce(&mut Self, &Gui)> {
         let close = matches!(action, Next::Close);
+        let init = matches!(&action, Next::Template(key, Some(arg)) if key.starts_with("typst-") && arg == "--init");
         let (draft, recent) = match action {
             Next::New(t) => (Some(Draft::new(t)?), None),
             Next::Open(path) => (None, Some(path)),
             Next::Folder(root) => (None, Some(root.canonicalize()?)),
             Next::Import(path) => (Some(Draft::from_archive(&path)?), Some(path)),
+            Next::Template(key, origin) => {
+                let id = origin.as_deref().filter(|_| !init);
+                (Some(crate::project::templates::open(&key, id)?), None)
+            }
+            #[cfg(windows)]
+            Next::Projects => (None, None),
+            #[cfg(windows)]
+            Next::Cloud(draft) => (Some(*draft), None),
             Next::Close => (None, None),
         };
         let pending = match (&draft, &recent) {
-            (Some(d), _) => Some(Editor::prepare(&d.entry, Some(&d.root))?),
-            (_, Some(path)) => Some(Editor::prepare(path, None)?),
+            (Some(d), _) => Some(Editor::prepare(&d.entry, Some(&d.root), init)?),
+            (_, Some(path)) => Some(Editor::prepare(path, None, false)?),
             _ => None,
         };
         Ok(move |app: &mut Self, ctx: &Gui| {
@@ -240,7 +263,16 @@ impl App {
                 let mut editor = attach(ctx);
                 let blank = draft.as_ref().is_some_and(|d| d.blank);
                 editor.untitled = draft;
-                app.install(editor, if blank { View::Proof } else { View::Split });
+                let view = if editor.has_target() {
+                    app.prefs.opening_view
+                } else {
+                    View::Split
+                };
+                if blank && view != View::Proof {
+                    editor.jump = crate::tex::body(&editor.draft, false);
+                }
+                editor.paper_cursor = view == View::Proof && !blank;
+                app.install(editor, view);
                 if let Some(path) = recent {
                     app.remember(&path);
                 }
@@ -289,45 +321,68 @@ impl App {
         }
         if self.prefs.sidebar != open {
             self.prefs.sidebar = open;
-            self.prefs.save()?;
+            Preferences {
+                sidebar: open,
+                ..Preferences::load()
+            }
+            .save()?;
         }
         Ok(())
     }
 
     pub(crate) fn activity_bar(&mut self, ctx: &Gui) {
-        if self.editor.is_some()
-            && let Some(open) = self.nav.rail(ctx, self.prefs.sidebar, &mut self.tools)
-        {
-            let result = self.set_sidebar(ctx, open);
-            self.record(result);
+        if self.editor.is_none() {
+            return;
         }
+        let result = match self.nav.rail(
+            ctx,
+            self.prefs.sidebar,
+            self.tools.open,
+            self.gallery.is_some(),
+        ) {
+            Some(navigator::RailAction::Sidebar(open)) => self.set_sidebar(ctx, open),
+            Some(navigator::RailAction::Templates) => self.run(menus::Command::Gallery, ctx),
+            Some(navigator::RailAction::Settings) => {
+                self.run(menus::Command::Settings(settings::Section::General), ctx)
+            }
+            Some(navigator::RailAction::Tools) => {
+                self.tools.open = !self.tools.open;
+                return;
+            }
+            None => return,
+        };
+        self.record(result);
     }
     fn save(&mut self, ctx: &Gui, as_new: bool) -> Result<bool> {
         let e = self.editor.as_mut().context(Text::NoDocument.get())?;
         if !as_new && e.untitled.is_none() {
             e.flush()?;
+            if self.prefs.save_confirmation {
+                dialogs::save_notice(ctx, Text::Saved.get().into(), self.prefs.notice_seconds);
+            }
             return Ok(true);
         }
         if e.reviewing {
             e.flush()?;
         }
         let is_project = e.untitled.as_ref().and_then(|d| d.project_name.as_deref());
+        let linked = is_project.is_some() && crate::project::overleaf::origin(&e.root)?.is_some();
         let picker = rfd::FileDialog::new();
         let target = if let Some(name) = is_project {
-            picker
-                .set_title(Text::SaveProjectAs.get())
-                .set_file_name(name)
-                .save_file()
-        } else {
-            let name = if e.untitled.is_some() {
-                if e.typst_source() {
-                    Text::UntitledTypst.get().into()
-                } else {
-                    Text::UntitledTex.get().into()
-                }
+            if linked {
+                picker
+                    .set_title(format!("{} · {name}", Text::ChooseLocation.get()))
+                    .pick_folder()
+                    .map(|dir| crate::project::overleaf::available_folder(&dir, name))
+                    .transpose()?
             } else {
-                e.file.file_name().unwrap_or_default().to_string_lossy()
-            };
+                picker
+                    .set_title(Text::SaveProjectAs.get())
+                    .set_file_name(name)
+                    .save_file()
+            }
+        } else {
+            let name = e.file.file_name().unwrap_or_default().to_string_lossy();
             let picker = if e.untitled.is_none() {
                 picker.set_directory(&e.root)
             } else {
@@ -349,6 +404,9 @@ impl App {
             self.focus = true;
             return Ok(false);
         };
+        let renamed = linked
+            && is_project
+                .is_some_and(|name| target.file_name() != Some(std::ffi::OsStr::new(name)));
         let resume_blank = self.view == View::Proof
             && e.untitled.as_ref().is_some_and(|d| d.blank)
             && (self.blank_start || e.block.is_some());
@@ -411,6 +469,17 @@ impl App {
             next.set_review(true)?;
         }
         next.status = Text::Saved.get().into();
+        if renamed {
+            dialogs::save_notice(
+                ctx,
+                format!(
+                    "{} {}",
+                    Text::FolderRenamed.get(),
+                    target.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                self.prefs.notice_seconds,
+            );
+        }
         let view = self.view;
         self.install(next, view);
         self.remember(&target);

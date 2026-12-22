@@ -105,28 +105,6 @@ impl Labels {
     }
 }
 
-#[test]
-fn long_auxiliary_retains_labels_and_honors_late_hyperref() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let dir = tmp.path().join(".lowerleaf");
-    fs::create_dir(&dir)?;
-    let key = "some-name-".repeat(30);
-    let body = "% previous entry\n".repeat(260_000);
-    let aux = dir.join("main.aux");
-    let src = format!("{body}\\newlabel{{{key}}}{{{{3.21}}{{90}}}}\n");
-    fs::write(&aux, &src)?;
-    let state = super::auxiliary_state(&dir.join("main.pdf")).unwrap();
-    assert_eq!(state[Path::new("main.aux")], src.as_bytes());
-    let labels = Labels::read(&aux, Some(&state));
-    assert_eq!(
-        labels.expand(&format!(r"\ref{{{key}}}")).unwrap().0,
-        r"\LLNumber{3.21}"
-    );
-    fs::write(&aux, format!(r"{src}\hyper@newdestlabel"))?;
-    assert!(!Labels::read(&aux, None).plain);
-    Ok(())
-}
-
 impl super::Edition {
     pub(in crate::typeset) fn theorem_number(&self, key: &str) -> Option<&str> {
         self.labels

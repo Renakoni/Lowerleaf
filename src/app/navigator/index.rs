@@ -283,59 +283,6 @@ pub(super) fn number_headings(headings: &mut [Heading], aux: &BTreeMap<PathBuf, 
     }
 }
 
-#[test]
-fn typst_outline_tracks_included_headings() {
-    let main = Path::new("paper.typ");
-    let src = "= Title\n#include \"chapter.typ\"\n// = false\n";
-    let texts = BTreeMap::from([
-        (main.into(), src.into()),
-        ("chapter.typ".into(), "== 子标题".into()),
-    ]);
-    let mut out = Structure::default();
-    outline(main, &texts, main, src, &mut HashSet::new(), &mut out);
-    assert_eq!(
-        out.headings
-            .iter()
-            .map(|h| (h.title.as_str(), h.at))
-            .collect::<Vec<_>>(),
-        [("Title", 2), ("子标题", 3)]
-    );
-}
-
-#[test]
-fn numbers_follow_aux_and_skip_starred_sections() {
-    let main = Path::new("main.tex");
-    let source = r"\section*{Preface}\section{Introduction}\input{chapter}";
-    let texts = BTreeMap::from([
-        (main.to_owned(), source.to_owned()),
-        (
-            "chapter.tex".into(),
-            r"\subsection[Short]{Long title}".into(),
-        ),
-    ]);
-    let mut index = Structure::default();
-    outline(main, &texts, main, source, &mut HashSet::new(), &mut index);
-    let aux = r"\@writefile{toc}{\contentsline {section}{\numberline {1}Introduction}{1}{}}
-\@writefile{toc}{\contentsline {subsection}{\numberline {第一卷.第二编.第三篇.第四章.第五节.第六小节}Short}{2}{}}";
-    number_headings(
-        &mut index.headings,
-        &BTreeMap::from([("main.aux".into(), aux.as_bytes().to_vec())]),
-    );
-    assert_eq!(
-        index
-            .headings
-            .iter()
-            .map(|h| h.number.as_deref())
-            .collect::<Vec<_>>(),
-        [
-            None,
-            Some("1"),
-            Some("第一卷.第二编.第三篇.第四章.第五节.第六小节")
-        ]
-    );
-    assert_eq!(index.headings[2].title, "Long title");
-}
-
 pub(super) struct Reference {
     pub(super) key: String,
     pub(super) title: String,

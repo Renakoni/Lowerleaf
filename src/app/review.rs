@@ -1,6 +1,10 @@
 use crate::i18n::{self, Text};
 use crate::{
-    app::editing::View,
+    app::{
+        editing::View,
+        theme,
+        toolbar::{self, Glyph},
+    },
     editor::Editor,
     project,
     project::revisions::{Anchor, digest},
@@ -61,32 +65,46 @@ fn location(note: &Note, text: &str) -> Option<(usize, std::ops::Range<usize>)> 
     }
     Some((n, mapping::line_range(text, n)?))
 }
+pub(super) const DECISION_HEIGHT: f32 = 34.;
+
 pub fn decisions(ui: &mut egui::Ui, enabled: bool) -> Option<bool> {
-    let mut decision = None;
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                enabled,
-                egui::Button::new(Text::Accept.get())
-                    .small()
-                    .fill(crate::app::theme::GREEN),
-            )
-            .clicked()
-        {
-            decision = Some(true);
-        }
-        if ui
-            .add_enabled(enabled, egui::Button::new(Text::Reject.get()).small())
-            .clicked()
-        {
-            decision = Some(false);
-        }
-    });
-    decision
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(8., 3.);
+            let compact = ui.available_width() < 132.;
+            let mut decision = None;
+            for (accept, icon, label) in [
+                (true, Glyph::Check, Text::Accept),
+                (false, Glyph::X, Text::Reject),
+            ] {
+                let ink = if accept {
+                    theme::colors(ui).green
+                } else {
+                    theme::colors(ui).danger
+                };
+                let button = if compact {
+                    egui::Button::new(toolbar::glyph(icon, 17.).color(ink))
+                        .min_size(egui::vec2(28., 28.))
+                } else {
+                    egui::Button::new(egui::RichText::new(label.get()).color(ink))
+                        .min_size(egui::vec2(60., 28.))
+                };
+                if ui.add(button).on_hover_text(label.get()).clicked() {
+                    decision = Some(accept);
+                }
+            }
+            decision
+        })
+        .inner
+    })
+    .inner
 }
 
 fn change_list(ui: &mut egui::Ui, e: &mut Editor, view: &mut View) -> Result<()> {
-    ui.strong(i18n::suggestion(e.revisions.pending.len()));
+    ui.label(theme::title(
+        &i18n::suggestion(e.revisions.pending.len()),
+        14.,
+    ));
     let mut go = None;
     for c in &e.revisions.pending {
         let mark = e
@@ -103,7 +121,11 @@ fn change_list(ui: &mut egui::Ui, e: &mut Editor, view: &mut View) -> Result<()>
             &c.new
         };
         if ui
-            .add(egui::Button::new(name).frame(false))
+            .add(
+                egui::Button::new(name)
+                    .frame_when_inactive(false)
+                    .truncate(),
+            )
             .on_hover_text(text.trim())
             .clicked()
         {
@@ -324,7 +346,7 @@ impl Review {
         ui.painter().hline(
             rect.x_range(),
             rect.bottom(),
-            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(202, 146, 41)),
+            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(165, 105, 14)),
         );
         let target = egui::Rect::from_min_max(
             egui::pos2(rect.left(), rect.bottom() - 2.),
@@ -367,7 +389,8 @@ impl Review {
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(260.)
+        .frame(egui::Frame::window(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 12)))
+        .default_width(314.)
         .default_pos(
             self.caret_screen
                 .or_else(|| ctx.pointer_latest_pos())
@@ -375,32 +398,40 @@ impl Review {
                 + egui::vec2(0., 5.),
         )
         .show(ctx, |ui| {
-            ui.set_max_width(330.);
-            ui.add(egui::Label::new(egui::RichText::new(&note.quote).italics()).truncate())
-                .on_hover_text(&note.quote);
+            ui.set_width(314.);
+            ui.add(
+                egui::Label::new(egui::RichText::new(&note.quote).color(theme::colors(ui).muted))
+                    .truncate(),
+            )
+            .on_hover_text(&note.quote);
             if composing {
                 let response = ui.add(
                     egui::TextEdit::multiline(&mut self.comment)
-                        .desired_rows(2)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::same(8))
                         .hint_text(Text::CommentHint.get()),
                 );
                 if std::mem::take(&mut self.focus_note) {
                     response.request_focus();
                 }
-                submit = ui
-                    .add_enabled(
-                        !self.comment.trim().is_empty(),
-                        egui::Button::new(Text::SaveComment.get()),
-                    )
-                    .clicked();
+                ui.add_space(6.);
+                theme::actions(ui, |ui| {
+                    submit = ui
+                        .add_enabled_ui(!self.comment.trim().is_empty(), |ui| {
+                            theme::primary(ui, Text::SaveComment.get(), 120.).clicked()
+                        })
+                        .inner;
+                });
             } else {
                 ui.label(&note.comment);
+                let (icon, label) = if note.resolved {
+                    (Glyph::RotateCcw, Text::Reopen)
+                } else {
+                    (Glyph::CircleCheck, Text::Resolve)
+                };
                 submit = ui
-                    .small_button(if note.resolved {
-                        Text::Reopen.get()
-                    } else {
-                        Text::Resolve.get()
-                    })
+                    .add(egui::Button::new((toolbar::glyph(icon, 15.), label.get())))
                     .clicked();
             }
         });
@@ -443,15 +474,36 @@ impl Review {
             ui.add_space(6.);
             ui.separator();
         }
-        ui.strong(Text::Comment.get());
-        if ui
-            .small_button(if self.target.is_some() {
-                Text::ReselectOriginal.get()
-            } else {
-                Text::LeaveComment.get()
-            })
-            .clicked()
-        {
+        let label = if self.target.is_some() {
+            Text::ReselectOriginal
+        } else {
+            Text::LeaveComment
+        };
+        let empty = self.notes.is_empty();
+        let mut add = false;
+        ui.horizontal(|ui| {
+            ui.label(theme::title(Text::Comment.get(), 14.));
+            if !empty {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    add = toolbar::icon_button(ui, Glyph::MessageSquarePlus, label.get()).clicked();
+                });
+            }
+        });
+        if empty {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.16).min(80.));
+                ui.label(toolbar::glyph(Glyph::MessagesSquare, 33.).color(theme::colors(ui).muted));
+                ui.add_space(5.);
+                ui.label(
+                    egui::RichText::new(Text::NoComments.get()).color(theme::colors(ui).muted),
+                );
+                ui.add_space(8.);
+                add = ui
+                    .add(egui::Button::new(label.get()).min_size(egui::vec2(0., 34.)))
+                    .clicked();
+            });
+        }
+        if add {
             let t = crate::app::insert::Target::capture(
                 ui.ctx(),
                 e,
@@ -463,7 +515,15 @@ impl Review {
             )?;
             self.capture(e, t.range)?;
         }
-        ui.checkbox(&mut self.resolved, Text::ShowResolved.get());
+        if empty {
+            return Ok(());
+        }
+        if self.notes.iter().any(|n| n.resolved) {
+            ui.checkbox(&mut self.resolved, Text::ShowResolved.get());
+            if !self.resolved && self.notes.iter().all(|n| n.resolved) {
+                ui.weak(Text::NoOpenComments.get());
+            }
+        }
         let mut jump = None;
         egui::ScrollArea::vertical()
             .id_salt("reviews")

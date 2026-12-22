@@ -1,8 +1,8 @@
-use super::{Dialog, Navigator, Tab};
+use super::{Dialog, Navigator, Tab, theme, toolbar};
 use crate::i18n::Text;
 use crate::{app::editing::View, editor::Editor, project};
 use anyhow::{Context, Result, ensure};
-use eframe::egui;
+use eframe::egui::{self, AtomExt};
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
@@ -54,21 +54,19 @@ impl Navigator {
         let mut ok = false;
         let mut close = false;
         let mut picked = None;
-        let modal = egui::Modal::new("project-action".into()).show(ctx, |ui| {
-            ui.set_width(420.);
+        let modal = crate::app::dialogs::dialog(ctx, "project-action").show(ctx, |ui| {
+            ui.set_width(458.);
             match dialog {
-                Dialog::Replace(batch) => ok = batch.confirm(ui, &self.search),
+                Dialog::Replace(batch) => batch.confirm(ui, &self.search),
                 Dialog::QuickOpen {
                     query,
                     selected,
                     focus,
                 } => {
                     ui.heading(Text::QuickOpenTitle.get());
-                    let field = ui.add(
-                        egui::TextEdit::singleline(query)
-                            .desired_width(f32::INFINITY)
-                            .hint_text(Text::PathHint.get()),
-                    );
+                    ui.add_space(6.);
+                    let field = toolbar::search(ui, query, Text::PathHint);
+                    ui.add_space(6.);
                     if std::mem::take(focus) {
                         field.request_focus();
                     }
@@ -114,8 +112,21 @@ impl Navigator {
                         .max_height(260.)
                         .show(ui, |ui| {
                             for (i, p) in files.iter().enumerate() {
-                                let row =
-                                    ui.selectable_label(i == *selected, p.display().to_string());
+                                let (icon, ink) = toolbar::file_icon(ui, p);
+                                let name = p.display().to_string();
+                                let row = ui
+                                    .add(
+                                        egui::Button::selectable(
+                                            i == *selected,
+                                            (
+                                                toolbar::glyph(icon, 16.).color(ink),
+                                                name.as_str().atom_shrink(true),
+                                            ),
+                                        )
+                                        .min_size(egui::vec2(ui.available_width(), 34.))
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(name);
                                 if i == *selected && moved {
                                     row.scroll_to_me(None);
                                 }
@@ -127,24 +138,51 @@ impl Navigator {
                 }
                 Dialog::New(name) | Dialog::Import(_, name) => {
                     ui.heading(Text::AddProjectFile.get());
+                    ui.add_space(8.);
                     ui.label(Text::RelativePath.get());
-                    ui.add(egui::TextEdit::singleline(name).hint_text(if e.is_typst() {
+                    let hint = if e.is_typst() {
                         "sections/methods.typ"
                     } else {
                         "sections/methods.tex"
-                    }));
-                    ok = ui.button(Text::Add.get()).clicked();
+                    };
+                    ui.add(
+                        egui::TextEdit::singleline(name)
+                            .hint_text(hint)
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(9, 7)),
+                    );
                 }
                 Dialog::Folder(name) => {
                     ui.heading(Text::NewProjectFolder.get());
+                    ui.add_space(8.);
                     ui.label(Text::RelativePath.get());
-                    ui.text_edit_singleline(name);
-                    ok = ui.button(Text::Create.get()).clicked();
+                    ui.add(
+                        egui::TextEdit::singleline(name)
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(9, 7)),
+                    );
                 }
             }
-            if ui.button(Text::Close.get()).clicked() {
-                close = true;
-            }
+            let action = match dialog {
+                Dialog::Replace(_) => Some(Text::ReplaceAll),
+                Dialog::New(_) | Dialog::Import(..) => Some(Text::Add),
+                Dialog::Folder(_) => Some(Text::Create),
+                Dialog::QuickOpen { .. } => None,
+            };
+            ui.add_space(15.);
+            theme::actions(ui, |ui| {
+                if let Some(action) = action {
+                    ok = theme::primary(ui, action.get(), 108.).clicked();
+                }
+                let label = if action.is_some() {
+                    Text::Cancel
+                } else {
+                    Text::Close
+                };
+                close = ui
+                    .add_sized([86., 34.], egui::Button::new(label.get()))
+                    .clicked();
+            });
         });
         if let Some(p) = picked {
             self.dialog = None;

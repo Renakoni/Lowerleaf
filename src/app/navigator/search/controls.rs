@@ -1,5 +1,11 @@
-use crate::i18n::Text;
-use eframe::egui::{self, Align2, FontId, Id, Rect, Sense, Stroke, Ui, vec2};
+use crate::{
+    app::{
+        theme,
+        toolbar::{self, Glyph},
+    },
+    i18n::Text,
+};
+use eframe::egui::{self, FontId, Id, Rect, Sense, Stroke, Ui, vec2};
 
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
@@ -19,18 +25,12 @@ pub(super) enum Icon {
 }
 
 pub(super) fn chevron(ui: &Ui, center: egui::Pos2, closed: bool, ink: egui::Color32) {
-    let offsets = if closed {
-        [(-2., -4.), (2., 0.), (-2., 4.)]
+    let icon = if closed {
+        Glyph::ChevronRight
     } else {
-        [(-4., -2.), (0., 2.), (4., -2.)]
+        Glyph::ChevronDown
     };
-    ui.painter().add(egui::Shape::line(
-        offsets
-            .into_iter()
-            .map(|(x, y)| center + vec2(x, y))
-            .collect(),
-        (1.25, ink),
-    ));
+    toolbar::paint(ui, icon, center, 15., ink);
 }
 
 impl Icon {
@@ -75,6 +75,14 @@ impl Icon {
                 },
             );
         }
+        if response.has_focus() {
+            p.rect_stroke(
+                rect.shrink(1.),
+                4.,
+                (1., theme::colors(ui).green),
+                egui::StrokeKind::Inside,
+            );
+        }
         let ink = if !enabled {
             ui.visuals().text_color().gamma_multiply(0.36)
         } else if selected {
@@ -84,68 +92,21 @@ impl Icon {
         } else {
             ui.visuals().text_color()
         };
-        let pt = |x, y| rect.center() + vec2(x, y);
-        let line = |x, y, a, b| {
-            p.line_segment([pt(x, y), pt(a, b)], Stroke::new(1.25_f32, ink));
+        let icon = match self {
+            Expand | ProjectExpand => Glyph::ChevronRight,
+            Collapse => Glyph::ChevronDown,
+            Up => Glyph::ArrowUp,
+            Down => Glyph::ArrowDown,
+            Close => Glyph::X,
+            Selection => Glyph::TextSelect,
+            Case => Glyph::CaseSensitive,
+            Word => Glyph::WholeWord,
+            Regex => Glyph::Regex,
+            Preserve => Glyph::CaseUpper,
+            Replace => Glyph::Replace,
+            All => Glyph::ReplaceAll,
         };
-        let text = |x, y, t: &str, size| {
-            p.text(
-                pt(x, y),
-                Align2::CENTER_CENTER,
-                t,
-                FontId::proportional(size),
-                ink,
-            );
-        };
-        match self {
-            Expand | ProjectExpand | Collapse => {
-                chevron(ui, rect.center(), !matches!(self, Collapse), ink)
-            }
-            Up | Down => {
-                let d = if matches!(self, Up) { -1. } else { 1. };
-                line(0., -6., 0., 6.);
-                line(-5., d, 0., 6. * d);
-                line(0., 6. * d, 5., d);
-            }
-            Close => {
-                line(-4.5, -4.5, 4.5, 4.5);
-                line(-4.5, 4.5, 4.5, -4.5);
-            }
-            Selection => {
-                line(-6., -4., 4., -4.);
-                line(-6., 0., 6., 0.);
-                line(-6., 4., 1., 4.);
-            }
-            Case => text(0., 0., "Aa", 13.),
-            Word => {
-                text(0., -1., "ab", 12.);
-                line(-6., 6., 6., 6.);
-            }
-            Regex => {
-                p.circle_filled(pt(-4., 4.), 1.3, ink);
-                text(2., 0., "*", 17.);
-            }
-            Preserve => text(0., 0., "AB", 12.),
-            Replace | All => {
-                let all = matches!(self, All);
-                text(3., -4., if all { "ab" } else { "b" }, 9.);
-                line(-6., -5., -6., 0.);
-                line(-8., -2., -6., 0.);
-                line(-6., 0., -4., -2.);
-                p.rect_filled(
-                    Rect::from_center_size(pt(1., 4.), vec2(if all { 14. } else { 9. }, 9.)),
-                    2.,
-                    ink,
-                );
-                p.text(
-                    pt(1., 4.),
-                    Align2::CENTER_CENTER,
-                    if all { "ac" } else { "c" },
-                    FontId::proportional(9.),
-                    ui.visuals().panel_fill,
-                );
-            }
-        }
+        toolbar::paint(ui, icon, rect.center(), 16., ink);
         let clicked = enabled && response.clicked();
         response.on_hover_text(hint).on_hover_cursor(if enabled {
             egui::CursorIcon::PointingHand
@@ -166,8 +127,9 @@ pub(super) fn field(
     focus: bool,
 ) -> bool {
     let stroke = ui.painter().add(egui::Shape::Noop);
-    let mut input = rect.shrink2(vec2(6., 5.));
-    input.max.x -= buttons.len() as f32 * 22.;
+    let cell = if rect.width() >= 148. { 26. } else { 24. };
+    let mut input = rect.shrink2(vec2(7., 5.));
+    input.max.x -= buttons.len() as f32 * cell;
     if focus {
         ui.memory_mut(|m| m.request_focus(id));
         let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -198,24 +160,24 @@ pub(super) fn field(
     let border = if response.has_focus() {
         ui.visuals().hyperlink_color
     } else {
-        ui.visuals().widgets.noninteractive.bg_stroke.color
+        theme::colors(ui).border
     };
     ui.painter().set(
         stroke,
         egui::epaint::RectShape::new(
             rect,
-            5.,
-            ui.visuals().extreme_bg_color,
+            7.,
+            theme::colors(ui).panel,
             Stroke::new(1_f32, border),
             egui::StrokeKind::Inside,
         ),
     );
     let mut changed = response.changed();
-    let mut x = rect.right() - 13.;
+    let mut x = rect.right() - 2. - cell / 2.;
     for (icon, active) in buttons.iter_mut().rev() {
         if icon.button(
             ui,
-            Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(22., 23.)),
+            Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(cell, 26.)),
             true,
             **active,
         ) {
@@ -223,7 +185,7 @@ pub(super) fn field(
             changed = true;
             response.request_focus();
         }
-        x -= 22.;
+        x -= cell;
     }
     changed
 }

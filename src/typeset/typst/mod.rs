@@ -23,9 +23,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn package(
+    spec: &typst_syntax::package::PackageSpec,
+    stop: &AtomicBool,
+) -> Result<PathBuf> {
+    let mut cmd = crate::platform::command(pipe::executable()?);
+    cmd.arg("--package").arg(spec.to_string());
+    let data = super::process::capture(cmd, std::process::Stdio::null(), stop, 120)?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
 pub(crate) struct Proof {
     pub inputs: Arc<Inputs>,
     pub sizes: Vec<[f32; 2]>,
+    pub words: Option<usize>,
     pub pdf: tempfile::NamedTempFile,
     pub serial: u64,
     pub frame: Option<u64>,
@@ -73,6 +84,7 @@ pub(crate) struct Client {
     requests: mpsc::Sender<(u64, Request)>,
     wake: mpsc::SyncSender<()>,
     download: Arc<AtomicBool>,
+    initial_download: Arc<AtomicBool>,
     process: ChildSlot,
 }
 impl Client {
@@ -109,6 +121,9 @@ impl Client {
     }
     pub fn allow_downloads(&self) {
         self.download.store(true, Ordering::Release);
+    }
+    pub fn init_template(&self) {
+        self.initial_download.store(true, Ordering::Release);
     }
     pub fn stop(&self) {
         if let Some(child) = self.process.lock().unwrap().as_mut() {
@@ -210,6 +225,7 @@ fn layout(pipe: &mut Pipe, inputs: Arc<Inputs>, serial: u64, reply: Reply) -> Re
         Reply::Layout {
             frame,
             sizes,
+            words,
             sources,
             diagnostics,
             missing_package,
@@ -223,6 +239,7 @@ fn layout(pipe: &mut Pipe, inputs: Arc<Inputs>, serial: u64, reply: Reply) -> Re
                 Some(Proof {
                     pdf: pipe.pdf(bytes)?,
                     sizes,
+                    words,
                     sources,
                     inputs,
                     serial,
@@ -276,6 +293,7 @@ impl Scheduler {
             requests,
             wake,
             download: Default::default(),
+            initial_download: Default::default(),
             process: Default::default(),
         };
         let channel = client.clone();
@@ -355,7 +373,8 @@ impl Scheduler {
                                 pipe.as_mut().unwrap(),
                                 inputs,
                                 serial + 1,
-                                client.download.load(Ordering::Acquire),
+                                client.initial_download.swap(false, Ordering::AcqRel)
+                                    || client.download.load(Ordering::Acquire),
                                 page,
                             )?;
                             pending = matches!(update, Update::Preview { .. });

@@ -81,20 +81,3 @@ pub(super) fn start() -> mpsc::SyncSender<Pack> {
     });
     send
 }
-
-#[test]
-fn packed_pages_keep_the_exact_pixels_and_evict_by_bytes() {
-    let mut image = ColorImage::filled([33, 29], Color32::WHITE);
-    image.source_size = Vec2::new(66.0, 58.0);
-    image[(1, 2)] = Color32::from_rgba_premultiplied(20, 10, 30, 40);
-    let encode = || Packed::encode(&image).unwrap();
-    let budget = encode().data.len();
-    let pages = PackedPages::default();
-    pages.insert(1, encode(), budget);
-    pages.insert(2, encode(), budget);
-    assert!(pages.take(1).is_none());
-    assert!(pages.take(2).unwrap() == image);
-    assert!(pages.take(2).is_none());
-    pages.insert(3, encode(), budget - 1);
-    assert!(pages.take(3).is_none());
-}

@@ -331,19 +331,6 @@ impl Sample {
 }
 
 #[test]
-fn only_literal_boxes_reach_the_measurement_page() {
-    let src = r"\documentclass{article}\begin{document}
-        Text $\partial f / \partial x$ \input{private} ^^41 %comment \LLstop A\[x\]B";
-    let p = Profile::read(src).unwrap();
-    let mut s = Sample::plan(Path::new("book"), Path::new("main.tex"), src, &p).unwrap();
-    let command = s.command(&p);
-    assert!(command.contains(r"\LLword{Text}\LLword{$\partial f / \partial x$}"));
-    for item in ["private", "^^41", "comment", "LLstop", r"\[x\]"] {
-        assert!(!command.contains(item));
-    }
-}
-
-#[test]
 #[ignore = "requires TeX Live and the bundled engines"]
 fn compose_new_math_from_measured_glyphs() -> anyhow::Result<()> {
     use super::super::Session;

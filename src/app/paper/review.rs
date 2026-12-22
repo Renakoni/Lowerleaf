@@ -2,7 +2,7 @@
 //! unmodified page, and original excerpts come from the separately typeset accepted PDF.
 use crate::i18n::{self, Text};
 use crate::{
-    app::editing::View,
+    app::{editing::View, review::DECISION_HEIGHT},
     editor::Editor,
     typeset::{Edition, ReviewMark},
 };
@@ -67,7 +67,9 @@ impl<'a> Sheet<'a> {
                 } else {
                     0.
                 };
-                let height = 28. + old_height + fallback.as_ref().map_or(0., |g| g.size().y + 4.);
+                let height = DECISION_HEIGHT
+                    + old_height
+                    + fallback.as_ref().map_or(0., |g| g.size().y + 4.);
                 let mut cut = new.bounds[1];
                 // Leave whole glyphs on one side of a cut, including text in a neighbouring column.
                 while let Some(top) = doc.pages[page]
@@ -160,7 +162,7 @@ impl<'a> Sheet<'a> {
                         .id_salt(&c.id)
                         .max_rect(Rect::from_min_max(
                             pos2(x, top + 2.),
-                            pos2(paper.right() - 4., top + 24.),
+                            pos2(paper.right() - 4., top + DECISION_HEIGHT - 2.),
                         ))
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     |ui| {
@@ -182,7 +184,7 @@ impl<'a> Sheet<'a> {
                         }
                     },
                 );
-                let mut y = top + 25.;
+                let mut y = top + DECISION_HEIGHT;
                 if let Some(g) = &inset.fallback {
                     ui.painter().galley(pos2(x, y), g.clone(), RED);
                 }
@@ -312,7 +314,7 @@ pub(super) fn unplaced_changes(
                 {
                     decision = Some((c.clone(), accept));
                 }
-                if ui.small_button(Text::ViewSource.get()).clicked() {
+                if ui.button(Text::ViewSource.get()).clicked() {
                     jump = Some(c.clone());
                 }
             })

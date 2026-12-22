@@ -1,3 +1,5 @@
+pub(crate) mod overleaf;
+
 use std::{
     ffi::OsStr,
     fs, io,

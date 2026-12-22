@@ -30,7 +30,7 @@ pub(super) fn cached(ui: &Ui, text: &str, width: f32, is_typst: bool) -> Arc<Gal
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let atlas = ui.fonts(|f| Arc::downgrade(&f.texture_atlas()));
     let width = width.round();
-    let key = ui.id().with(is_typst);
+    let key = ui.id().with((is_typst, ui.visuals().dark_mode));
     let old = ui
         .memory_mut(|m| m.caches.cache::<Last>().get(&key).cloned())
         .filter(|p| p.font == font && p.all.job.wrap.max_width == width && p.atlas.ptr_eq(&atlas));
@@ -127,7 +127,7 @@ fn update(
         text = rest;
     }
     let mut parts = old[..head].to_vec();
-    let colours = source.map(|s| typst::colours(s, start..start + text.len()));
+    let colours = source.map(|s| typst::colours(ui, s, start..start + text.len()));
     loop {
         // Cap the number of joins without ever breaking a physical source line.
         let cut = text
@@ -173,7 +173,7 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let actual = typst::layout(ui, &text, 345.);
                     let source = Source::detached(&text);
-                    let runs = typst::colours(&source, 0..text.len());
+                    let runs = typst::colours(ui, &source, 0..text.len());
                     let job = typst::syntax(ui, &text, 345., 0, &runs);
                     let expected = ui.fonts(|f| f.layout_job(job));
                     assert_eq!(actual.text(), text);

@@ -1,19 +1,111 @@
-use eframe::egui::{self, Color32, FontId, vec2};
+use eframe::egui::{self, Color32, FontFamily, FontId, RichText, Stroke, Ui, vec2};
 use std::fs;
 
-pub(super) const INK: Color32 = Color32::from_rgb(35, 45, 42);
-pub(super) const GREEN: Color32 = Color32::from_rgb(30, 109, 87);
-pub(super) const RAIL_WIDTH: f32 = 42.;
-pub(super) const CHROME: Color32 = Color32::from_rgb(24, 27, 30);
-pub(super) const NAVIGATION: Color32 = Color32::from_rgb(31, 34, 37);
-pub(super) const GUTTER: i8 = 4;
-pub(super) const PANEL_EDGE: egui::Stroke = egui::Stroke {
-    width: 1.,
-    color: Color32::from_rgb(47, 51, 54),
+pub(super) const GUTTER: i8 = 5;
+pub(super) const PANEL_RADIUS: u8 = 8;
+pub(super) const RAIL_WIDTH: f32 = 52.;
+
+pub(super) struct Palette {
+    pub ink: Color32,
+    pub muted: Color32,
+    pub green: Color32,
+    pub tint: Color32,
+    pub danger: Color32,
+    pub warning: Color32,
+    pub chrome: Color32,
+    pub navigation: Color32,
+    pub rail: Color32,
+    pub panel: Color32,
+    pub source: Color32,
+    pub tabs: Color32,
+    pub canvas: Color32,
+    pub rule: Color32,
+    pub border: Color32,
+    pub hover: Color32,
+    pub comment: Color32,
+    pub command: Color32,
+    pub punctuation: Color32,
+    pub reference: Color32,
+    pub removed: Color32,
+    pub added: Color32,
+    pub search: Color32,
+    pub current_match: Color32,
+}
+
+impl Palette {
+    pub fn edge(&self) -> Stroke {
+        Stroke::new(1_f32, self.rule)
+    }
+}
+
+pub(super) const LIGHT: Palette = Palette {
+    ink: Color32::from_rgb(31, 45, 46),
+    muted: Color32::from_rgb(90, 106, 109),
+    green: Color32::from_rgb(17, 107, 89),
+    tint: Color32::from_rgb(216, 239, 230),
+    danger: Color32::from_rgb(171, 56, 54),
+    warning: Color32::from_rgb(145, 79, 20),
+    chrome: Color32::from_rgb(244, 247, 246),
+    navigation: Color32::from_rgb(241, 245, 244),
+    rail: Color32::from_rgb(237, 242, 241),
+    panel: Color32::from_rgb(253, 254, 254),
+    source: Color32::from_rgb(251, 253, 252),
+    tabs: Color32::from_rgb(232, 238, 236),
+    canvas: Color32::from_rgb(229, 235, 233),
+    rule: Color32::from_rgb(218, 226, 224),
+    border: Color32::from_rgb(201, 212, 210),
+    hover: Color32::from_rgb(231, 238, 236),
+    comment: Color32::from_rgb(73, 99, 85),
+    command: Color32::from_rgb(39, 84, 165),
+    punctuation: Color32::from_rgb(143, 67, 26),
+    reference: Color32::from_rgb(128, 62, 153),
+    removed: Color32::from_rgb(253, 235, 234),
+    added: Color32::from_rgb(225, 246, 234),
+    search: Color32::from_rgb(214, 237, 248),
+    current_match: Color32::from_rgb(255, 231, 171),
 };
-pub(super) const PANEL_RADIUS: u8 = 7;
-pub(super) const PANEL: Color32 = Color32::from_rgb(37, 41, 44);
-pub(super) const SOURCE: Color32 = Color32::from_rgb(27, 30, 33);
+
+const DARK: Palette = Palette {
+    ink: Color32::from_rgb(225, 233, 236),
+    muted: Color32::from_rgb(163, 177, 182),
+    green: Color32::from_rgb(139, 219, 196),
+    tint: Color32::from_rgb(40, 79, 74),
+    danger: Color32::from_rgb(255, 149, 144),
+    warning: Color32::from_rgb(234, 187, 114),
+    chrome: Color32::from_rgb(23, 26, 28),
+    navigation: Color32::from_rgb(32, 35, 38),
+    rail: Color32::from_rgb(30, 33, 36),
+    panel: Color32::from_rgb(34, 38, 41),
+    source: Color32::from_rgb(27, 30, 33),
+    tabs: Color32::from_rgb(38, 42, 45),
+    canvas: Color32::from_rgb(22, 25, 28),
+    rule: Color32::from_rgb(52, 58, 62),
+    border: Color32::from_rgb(70, 80, 85),
+    hover: Color32::from_rgb(49, 56, 60),
+    comment: Color32::from_rgb(146, 180, 166),
+    command: Color32::from_rgb(148, 201, 255),
+    punctuation: Color32::from_rgb(234, 202, 141),
+    reference: Color32::from_rgb(214, 173, 245),
+    removed: Color32::from_rgb(75, 42, 46),
+    added: Color32::from_rgb(30, 59, 49),
+    search: Color32::from_rgb(41, 70, 93),
+    current_match: Color32::from_rgb(96, 73, 37),
+};
+
+pub(super) fn colors(ui: &Ui) -> &'static Palette {
+    if ui.visuals().dark_mode {
+        &DARK
+    } else {
+        &LIGHT
+    }
+}
+
+pub(super) fn current(ctx: &egui::Context) -> &'static Palette {
+    match ctx.theme() {
+        egui::Theme::Light => &LIGHT,
+        egui::Theme::Dark => &DARK,
+    }
+}
 
 pub(crate) fn fonts() -> &'static egui::FontDefinitions {
     static FONTS: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
@@ -25,7 +117,7 @@ fn load_fonts() -> egui::FontDefinitions {
     #[cfg(windows)]
     let system_font = std::env::var_os("WINDIR").and_then(|dir| {
         let fonts = std::path::Path::new(&dir).join("Fonts");
-        ["Deng.ttf", "msyh.ttc", "simsun.ttc"]
+        ["msyh.ttc", "Deng.ttf", "simsun.ttc"]
             .iter()
             .find_map(|name| fs::read(fonts.join(name)).ok())
     });
@@ -100,49 +192,222 @@ fn load_fonts() -> egui::FontDefinitions {
     fonts
         .families
         .insert(egui::FontFamily::Name("paper".into()), paper_fonts);
+    // Keep UI font changes out of the PDF editing fallback chain.
+    let mut heading = Vec::new();
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("WINDIR") {
+        let dir = std::path::Path::new(&dir).join("Fonts");
+        for (name, family) in [
+            ("segoeui.ttf", FontFamily::Proportional),
+            ("CascadiaMono.ttf", FontFamily::Monospace),
+        ] {
+            if let Ok(bytes) = fs::read(dir.join(name)) {
+                fonts
+                    .font_data
+                    .insert(name.into(), egui::FontData::from_owned(bytes).into());
+                fonts
+                    .families
+                    .get_mut(&family)
+                    .unwrap()
+                    .insert(0, name.into());
+            }
+        }
+        for name in ["seguisb.ttf", "msyhbd.ttc"] {
+            if let Ok(bytes) = fs::read(dir.join(name)) {
+                fonts
+                    .font_data
+                    .insert(name.into(), egui::FontData::from_owned(bytes).into());
+                heading.push(name.to_owned());
+            }
+        }
+    }
+    heading.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
     fonts
+        .families
+        .insert(FontFamily::Name("heading".into()), heading);
+    fonts.font_data.insert(
+        "lucide".into(),
+        egui::FontData::from_static(lucide_icons::LUCIDE_FONT_BYTES)
+            .tweak(egui::FontTweak {
+                // Align the icon strokes with Segoe UI and YaHei, including at 150% DPI.
+                y_offset_factor: 0.06,
+                ..Default::default()
+            })
+            .into(),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Name("lucide".into()), vec!["lucide".into()]);
+    fonts
+}
+
+pub(super) fn heading(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("heading".into()))
+}
+
+pub(super) fn title(text: &str, size: f32) -> RichText {
+    RichText::new(text).font(heading(size))
 }
 
 pub(super) fn configure(ctx: &egui::Context) {
     ctx.set_fonts(fonts().clone());
-    let mut style = (*ctx.style()).clone();
-    style.visuals = egui::Visuals::dark();
-    let widgets = &mut style.visuals.widgets;
-    for w in [
-        &mut widgets.inactive,
-        &mut widgets.hovered,
-        &mut widgets.active,
-        &mut widgets.open,
-    ] {
-        w.corner_radius = 5.into();
-        w.expansion = 0.;
+    for (mode, colors) in [(egui::Theme::Light, &LIGHT), (egui::Theme::Dark, &DARK)] {
+        ctx.style_mut_of(mode, |style| {
+            configure_style(style, mode.default_visuals(), colors)
+        });
     }
-    widgets.inactive.weak_bg_fill = Color32::from_rgb(48, 53, 57);
-    widgets.hovered.weak_bg_fill = Color32::from_rgb(58, 65, 69);
-    widgets.active.weak_bg_fill = Color32::from_rgb(69, 78, 82);
-    widgets.hovered.bg_stroke = egui::Stroke::NONE;
-    widgets.active.bg_stroke = egui::Stroke::NONE;
-    style.visuals.window_corner_radius = 8.into();
-    style.visuals.menu_corner_radius = 7.into();
-    style.visuals.panel_fill = PANEL;
-    style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(213, 223, 231);
-    style.visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(225, 232, 237);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(53, 59, 64);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(65, 73, 79);
-    style.visuals.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(65, 72, 78);
-    style.visuals.extreme_bg_color = Color32::from_rgb(27, 31, 35);
-    style.visuals.hyperlink_color = Color32::from_rgb(134, 215, 192);
-    style.visuals.text_cursor.stroke.color = Color32::from_rgb(141, 226, 199);
-    style.visuals.selection.bg_fill = Color32::from_rgb(44, 83, 79);
-    style.visuals.selection.stroke.color = Color32::from_rgb(160, 226, 206);
-    style.visuals.window_fill = PANEL;
+}
+
+pub(super) fn apply(ctx: &egui::Context, dark: bool) {
+    ctx.set_theme(egui::Theme::from_dark_mode(dark));
+    let window = if dark {
+        egui::SystemTheme::Dark
+    } else {
+        egui::SystemTheme::Light
+    };
+    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(window));
+}
+
+fn configure_style(style: &mut egui::Style, mut v: egui::Visuals, colors: &Palette) {
+    let w = &mut v.widgets;
+    for state in [
+        &mut w.noninteractive,
+        &mut w.inactive,
+        &mut w.hovered,
+        &mut w.active,
+        &mut w.open,
+    ] {
+        state.corner_radius = 7.into();
+        state.expansion = 0.;
+        state.fg_stroke = Stroke::new(1.4_f32, colors.ink);
+        state.bg_stroke = Stroke::new(1_f32, colors.border);
+    }
+    w.noninteractive.bg_stroke = colors.edge();
+    w.noninteractive.bg_fill = colors.navigation;
+    w.noninteractive.weak_bg_fill = colors.chrome;
+    w.inactive.bg_fill = colors.canvas;
+    w.inactive.weak_bg_fill = colors.panel;
+    w.hovered.bg_fill = colors.hover;
+    w.hovered.weak_bg_fill = colors.hover;
+    w.hovered.bg_stroke = Stroke::new(1_f32, colors.border.lerp_to_gamma(colors.ink, 0.28));
+    for state in [&mut w.active, &mut w.open] {
+        state.bg_fill = colors.tint;
+        state.weak_bg_fill = colors.tint;
+        state.bg_stroke = Stroke::new(1_f32, colors.green);
+        state.fg_stroke.color = colors.green;
+    }
+    v.weak_text_color = Some(colors.muted);
+    v.hyperlink_color = colors.green;
+    v.error_fg_color = colors.danger;
+    v.warn_fg_color = colors.warning;
+    v.text_cursor.stroke.color = colors.green;
+    v.selection.bg_fill = colors.tint;
+    v.selection.stroke = Stroke::new(1_f32, colors.green);
+    v.faint_bg_color = colors.chrome;
+    v.extreme_bg_color = colors.navigation;
+    v.text_edit_bg_color = Some(colors.panel);
+    v.code_bg_color = colors.navigation;
+    v.window_corner_radius = 14.into();
+    v.window_highlight_topmost = false;
+    v.menu_corner_radius = 10.into();
+    v.panel_fill = colors.panel;
+    v.window_fill = colors.panel;
+    v.window_stroke = colors.edge();
+    v.popup_shadow = egui::Shadow {
+        offset: [0, 5],
+        blur: 22,
+        spread: 0,
+        color: Color32::from_black_alpha(36),
+    };
+    v.window_shadow = egui::Shadow {
+        offset: [0, 12],
+        blur: 42,
+        spread: 2,
+        color: Color32::from_black_alpha(48),
+    };
+    v.interact_cursor = Some(egui::CursorIcon::PointingHand);
+    style.visuals = v;
+    style.animation_time = 0.14;
     style.spacing.item_spacing = vec2(7., 5.);
-    style.spacing.button_padding = vec2(10., 5.);
+    style.spacing.button_padding = vec2(11., 5.);
+    style.spacing.interact_size.y = 28.;
+    style.spacing.menu_margin = egui::Margin::same(6);
+    style.spacing.window_margin = egui::Margin::same(20);
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, FontId::proportional(12.5));
     style
         .text_styles
         .insert(egui::TextStyle::Body, FontId::proportional(14.));
     style
         .text_styles
         .insert(egui::TextStyle::Button, FontId::proportional(14.));
-    ctx.set_style(style);
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, heading(19.));
+}
+
+pub(super) fn actions<R>(ui: &mut Ui, draw: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 34.),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 10.;
+            draw(ui)
+        },
+    )
+}
+
+pub(super) fn danger_action<'a>(ui: &mut Ui, label: impl egui::IntoAtoms<'a>) -> egui::Response {
+    let colors = colors(ui);
+    ui.scope(|ui| {
+        ui.visuals_mut().override_text_color = Some(colors.danger);
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.hovered.weak_bg_fill = colors.danger.lerp_to_gamma(colors.panel, 0.93);
+        widgets.hovered.bg_stroke = Stroke::NONE;
+        widgets.active.weak_bg_fill = colors.danger.lerp_to_gamma(colors.panel, 0.90);
+        widgets.active.bg_stroke = Stroke::new(1_f32, colors.danger);
+        ui.add(
+            egui::Button::new(label)
+                .min_size(vec2(0., 34.))
+                .frame_when_inactive(false),
+        )
+    })
+    .inner
+}
+
+pub(super) fn primary(ui: &mut Ui, text: &str, width: f32) -> egui::Response {
+    filled(ui, text, width, colors(ui).green)
+}
+
+pub(super) fn filled(ui: &mut Ui, text: &str, width: f32, color: Color32) -> egui::Response {
+    let colors = colors(ui);
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = color;
+        w.hovered.weak_bg_fill = color.lerp_to_gamma(colors.ink, 0.18);
+        w.active.weak_bg_fill = color.lerp_to_gamma(colors.ink, 0.28);
+        let label = RichText::new(text).font(heading(14.)).color(colors.panel);
+        let response = ui.add_sized([width, 34.], egui::Button::new(label).stroke(Stroke::NONE));
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect.expand(2.),
+                9.,
+                (1., color),
+                egui::StrokeKind::Outside,
+            );
+        }
+        response
+    })
+    .inner
+}
+
+pub(super) fn modal(ctx: &egui::Context, id: egui::Id, padding: i8) -> egui::Modal {
+    egui::Modal::new(id)
+        .backdrop_color(if ctx.theme() == egui::Theme::Dark {
+            Color32::from_black_alpha(128)
+        } else {
+            Color32::from_rgba_unmultiplied(14, 33, 32, 95)
+        })
+        .frame(egui::Frame::window(&ctx.style()).inner_margin(padding))
 }

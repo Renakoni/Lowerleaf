@@ -82,7 +82,7 @@ impl Convert {
             }
             Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!(Text::ConversionStopped.get()),
             Err(mpsc::TryRecvError::Empty) => {
-                egui::Modal::new("convert".into()).show(ctx, |ui| {
+                crate::app::dialogs::dialog(ctx, "convert").show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(Text::Exporting.get());

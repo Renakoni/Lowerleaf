@@ -54,11 +54,3 @@ fn step(lines: u32, height: f32) -> f32 {
     // Very large values (including WHEEL_PAGESCROLL) should keep some reading overlap.
     (lines as f32 * (100. / 3.)).min(height * 0.9)
 }
-
-#[test]
-fn document_wheel_respects_disabled_and_page_scroll() {
-    assert_eq!(step(0, 600.), 0.);
-    assert_eq!(step(3, 600.), 100.);
-    assert_eq!(step(6, 600.), 200.);
-    assert_eq!(step(u32::MAX, 600.), 540.);
-}

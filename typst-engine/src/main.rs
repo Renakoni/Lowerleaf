@@ -1,6 +1,8 @@
 //! Private child process. Keep Typst caches and the latest layout here,
 //! separate from the editor's event loop and the TeX pipeline.
 mod band;
+#[path = "../../src/count.rs"]
+mod count;
 mod protocol;
 mod warm;
 mod world;
@@ -15,13 +17,24 @@ use typst::{
     World, WorldExt,
     diag::{Severity, SourceDiagnostic},
     introspection::PagedPosition,
-    layout::{Abs, Point},
+    layout::{Abs, Frame, FrameItem, Point},
     syntax::VirtualRoot,
     utils::Scalar,
 };
 use typst_ide::{Jump, jump_from_click, jump_from_cursor};
 use typst_layout::{Page, PagedDocument};
 use world::{Project, file_id};
+
+fn word_count(frame: &Frame) -> usize {
+    frame
+        .items()
+        .map(|(_, item)| match item {
+            FrameItem::Group(group) => word_count(&group.frame),
+            FrameItem::Text(run) => count::words(&run.text),
+            _ => 0,
+        })
+        .sum()
+}
 
 fn diagnostic(project: &Project, d: &SourceDiagnostic) -> Diagnostic {
     let mut message = d.message.to_string();
@@ -319,6 +332,11 @@ impl Session {
             Reply::Layout {
                 frame,
                 sizes,
+                words: self
+                    .document
+                    .as_ref()
+                    .filter(|_| !bytes.is_empty())
+                    .map(|doc| doc.pages().iter().map(|p| word_count(&p.frame)).sum()),
                 diagnostics: notes,
                 sources: self.world.sources(),
                 missing_package: self.world.missing(),
@@ -453,11 +471,23 @@ impl Session {
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1).map(PathBuf::from);
-    let root = args
-        .next()
-        .context("missing project root")?
-        .canonicalize()?;
+    let root = args.next().context("missing project root")?;
     let entry = args.next().context("missing main file")?;
+    if root.as_os_str() == "--package" {
+        let spec = entry
+            .to_str()
+            .context("invalid package")?
+            .parse::<typst::syntax::package::PackageSpec>()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        ensure!(spec.namespace == "preview", "expected a Universe package");
+        let packages = world::packages(typst_kit::downloader::SystemDownloader::new(
+            "Lowerleaf/Typst",
+        ));
+        let package = packages.obtain(&spec)?;
+        serde_json::to_writer(io::stdout(), package.path())?;
+        return Ok(());
+    }
+    let root = root.canonicalize()?;
     let mut session = Session::new(Project::new(root, &entry));
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
@@ -504,7 +534,7 @@ Start.
         }
     };
     let (first, _) = session.respond(build("yes", None))?;
-    assert!(matches!(first, Reply::Layout { sizes, .. } if sizes.len() == 2));
+    assert!(matches!(first, Reply::Layout { sizes, words: Some(3), .. } if sizes.len() == 2));
     let page = |index, active| Request::Page {
         index,
         edge: 480,

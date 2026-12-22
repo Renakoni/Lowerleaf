@@ -18,8 +18,6 @@ pub(crate) struct Patch {
     #[cfg(test)]
     sent: Option<([usize; 2], Arc<ColorImage>)>,
     #[cfg(test)]
-    pub(crate) erased: Vec<[f32; 4]>,
-    #[cfg(test)]
     mask: Option<Arc<ColorImage>>,
 }
 
@@ -91,8 +89,6 @@ impl Patch {
             changed,
             #[cfg(test)]
             sent: None,
-            #[cfg(test)]
-            erased: frame.regions(frame.old).collect(),
             #[cfg(test)]
             mask: (frame.surface != Surface::Column).then(|| frame.image.clone()),
         })

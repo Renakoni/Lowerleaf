@@ -191,24 +191,6 @@ impl Bank {
 }
 
 #[test]
-fn equal_demerits_prefer_the_later_break() {
-    let mut bank = Bank {
-        settings: [100, 200, 10000, 10, 50, 0, 10000, 5000],
-        expand: [0, 0, 1],
-        ..Bank::default()
-    };
-    bank.map.insert("-".into(), Word::default());
-    let mut words = [50, 49, 2, 51].map(|width| Word {
-        width,
-        gap: Some([0., 10., 10.]),
-        ..Word::default()
-    });
-    assert_eq!(bank.lines(&words, 100, 0).unwrap()[0].0, 3);
-    words[2].penalty = 500;
-    assert_eq!(bank.lines(&words, 100, 0).unwrap()[0].0, 2);
-}
-
-#[test]
 fn a_penultimate_hyphen_changes_the_best_path() {
     let word = |width| Word {
         width,

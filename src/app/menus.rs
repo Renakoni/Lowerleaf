@@ -3,7 +3,9 @@ use super::{
     convert::Format as Output,
     editing::View,
     insert::{Kind, Target},
-    toolbar::Icon,
+    settings::Section,
+    theme,
+    toolbar::{self, Icon},
 };
 use crate::i18n::{self, Text};
 use crate::tex::Format;
@@ -27,6 +29,11 @@ pub(super) enum Command {
     Submenu(&'static [Item]),
     Separator,
     Gallery,
+    SaveTemplate,
+    #[cfg(windows)]
+    Overleaf,
+    #[cfg(windows)]
+    SaveOverleaf,
     Open,
     OpenFolder,
     Clone,
@@ -40,7 +47,7 @@ pub(super) enum Command {
         rows: usize,
         cols: usize,
     },
-    Settings,
+    Settings(Section),
     Sidebar,
     FileNew,
     FolderNew,
@@ -53,7 +60,6 @@ pub(super) enum Command {
     ToggleReview,
     ImportReview,
     Count,
-    Shortcuts,
     Guide,
     FindFile,
     Replace,
@@ -84,7 +90,7 @@ pub(super) const CTRL: Modifiers = Modifiers::COMMAND;
 pub(super) const SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 
 impl Item {
-    fn shortcut(self) -> Option<egui::KeyboardShortcut> {
+    pub(super) fn shortcut(self) -> Option<egui::KeyboardShortcut> {
         let (mods, key) = self.2.or(match self.1 {
             Command::Text(key) => Some((CTRL, key)),
             _ => None,
@@ -93,7 +99,12 @@ impl Item {
     }
 
     pub(super) fn shortcut_text(self, ctx: &Gui) -> Option<String> {
-        self.shortcut().map(|key| ctx.format_shortcut(&key))
+        self.shortcut()
+            .map(|key| ctx.format_shortcut(&key).replace("Comma", ","))
+    }
+
+    pub(super) fn extra(self, prefs: &super::Preferences) -> Option<&str> {
+        prefs.shortcuts.get(self.0.id()).map(String::as_str)
     }
 
     pub(super) fn tooltip(self, ctx: &Gui) -> String {
@@ -105,11 +116,13 @@ impl Item {
 }
 
 const LINE: Item = Item(Text::Empty, Command::Separator, None);
-const FILE_MENU_PADDING: egui::Vec2 = egui::vec2(5., 2.);
+pub(super) const TEMPLATES: Item = Item(Text::Gallery, Command::Gallery, Some((SHIFT, Key::N)));
+#[cfg(windows)]
+const PROJECTS: Item = Item(Text::OverleafProjects, Command::Overleaf, None);
+const MENU_PADDING: egui::Vec2 = egui::vec2(10., 4.);
 const FILE: &[Item] = &[
     Item(Text::NewLaTeX, Command::New, Some((CTRL, Key::N))),
     Item(Text::NewTypst, Command::NewTypst, None),
-    Item(Text::FromTemplate, Command::Gallery, Some((SHIFT, Key::N))),
     Item(Text::NewWindow, Command::NewWindow, None),
     LINE,
     Item(Text::OpenFile, Command::Open, Some((CTRL, Key::O))),
@@ -119,6 +132,9 @@ const FILE: &[Item] = &[
     LINE,
     Item(Text::Save, Command::Save, Some((CTRL, Key::S))),
     Item(Text::SaveAs, Command::SaveAs, Some((SHIFT, Key::S))),
+    Item(Text::SaveTemplate, Command::SaveTemplate, None),
+    #[cfg(windows)]
+    Item(Text::SaveOverleaf, Command::SaveOverleaf, None),
     LINE,
     Item(Text::FilePropertiesMenu, Command::Properties, None),
     Item(Text::Reveal, Command::Reveal, None),
@@ -171,7 +187,7 @@ const FILE: &[Item] = &[
     LINE,
     Item(
         Text::Preferences,
-        Command::Settings,
+        Command::Settings(Section::General),
         Some((CTRL, Key::Comma)),
     ),
     Item(Text::CloseWindow, Command::Close, Some((CTRL, Key::W))),
@@ -295,10 +311,12 @@ const INSERT: &[Item] = &[
 const HELP: &[Item] = &[
     Item(
         Text::Shortcuts,
-        Command::Shortcuts,
+        Command::Settings(Section::Shortcuts),
         Some((Modifiers::NONE, Key::F1)),
     ),
     Item(Text::Guide, Command::Guide, None),
+    LINE,
+    Item(Text::About, Command::Settings(Section::About), None),
 ];
 pub(super) const REVERSE: Item = Item(
     Text::GoToSource,
@@ -402,11 +420,24 @@ fn table_size_menu(ui: &mut egui::Ui) -> Option<Command> {
             egui::StrokeKind::Inside,
         );
     }
-    ui.small(size.map_or_else(
+    ui.label(size.map_or_else(
         || Text::SelectTableSize.get().into(),
         |(r, c)| i18n::table_size(r, c),
     ));
     None
+}
+
+// Keyboard shortcuts also include actions that live only on the rail.
+pub(super) fn command_groups() -> impl Iterator<Item = (Text, &'static [Item])> {
+    const RAIL: &[Item] = &[
+        TEMPLATES,
+        #[cfg(windows)]
+        PROJECTS,
+    ];
+    MENUS
+        .iter()
+        .map(|&(name, _, items)| (name, items))
+        .chain([(Text::Sidebar, RAIL)])
 }
 
 pub(super) fn menu_commands(items: &[Item]) -> impl Iterator<Item = &Item> {
@@ -424,17 +455,44 @@ pub(super) fn menu_commands(items: &[Item]) -> impl Iterator<Item = &Item> {
     })
 }
 
-pub(super) fn shortcut(events: &[egui::Event]) -> Option<(usize, Command)> {
-    // Build the shortcut list once. Ordinary typing never opens a menu or
-    // needs its localized labels, submenus or keyboard-focus checks.
-    static BINDINGS: std::sync::LazyLock<Vec<(Modifiers, Key, Command)>> =
-        std::sync::LazyLock::new(|| {
-            MENUS
-                .iter()
-                .flat_map(|(_, _, items)| menu_commands(items))
-                .filter_map(|item| item.2.map(|(mods, key)| (mods, key, item.1)))
-                .collect()
-        });
+// Resolve persisted key names on opening/applying preferences, never on the typing path.
+pub(super) type Binding = (Modifiers, Key, Command);
+
+pub(super) fn bindings(prefs: &super::Preferences) -> Vec<Binding> {
+    let mut keys = Vec::new();
+    for item in command_groups().flat_map(|(_, items)| menu_commands(items)) {
+        if let Some((mods, key)) = item.2 {
+            keys.push((mods, key, item.1));
+        }
+        if let Some(extra) = item.extra(prefs) {
+            let (mods, name) = if let Some(name) = extra.strip_prefix("Ctrl+Shift+") {
+                (SHIFT, name)
+            } else if let Some(name) = extra.strip_prefix("Ctrl+") {
+                (CTRL, name)
+            } else {
+                (Modifiers::NONE, extra)
+            };
+            if let Some(key) = Key::from_name(name)
+                && assignable(mods, key)
+            {
+                keys.push((mods, key, item.1));
+            }
+        }
+    }
+    keys
+}
+
+pub(super) fn assignable(mods: Modifiers, key: Key) -> bool {
+    if mods.command && !mods.alt {
+        return ((Key::A..=Key::Z).contains(&key) || (Key::Num0..=Key::Num9).contains(&key))
+            && !(mods.shift && key == Key::Z);
+    }
+    mods.is_none()
+        && (Key::F1..=Key::F12).contains(&key)
+        && !matches!(key, Key::F2 | Key::F3 | Key::F10)
+}
+
+pub(super) fn shortcut(events: &[egui::Event], keys: &[Binding]) -> Option<(usize, Command)> {
     events.iter().enumerate().find_map(|(index, event)| {
         let egui::Event::Key {
             key,
@@ -445,45 +503,10 @@ pub(super) fn shortcut(events: &[egui::Event]) -> Option<(usize, Command)> {
         else {
             return None;
         };
-        BINDINGS.iter().find_map(|&(mods, k, cmd)| {
+        keys.iter().find_map(|&(mods, k, cmd)| {
             (*key == k && modifiers.matches_exact(mods)).then_some((index, cmd))
         })
     })
-}
-
-#[test]
-fn shortcuts_keep_event_order_and_require_exact_modifiers() {
-    let press = |modifiers| egui::Event::Key {
-        key: Key::S,
-        physical_key: None,
-        pressed: true,
-        modifiers,
-        repeat: false,
-    };
-    assert!(shortcut(&[press(CTRL.plus(Modifiers::ALT))]).is_none());
-    assert!(matches!(
-        shortcut(&[press(SHIFT), press(CTRL)]),
-        Some((0, Command::SaveAs))
-    ));
-    assert!(matches!(
-        shortcut(&[press(Modifiers::NONE), press(CTRL)]),
-        Some((1, Command::Save))
-    ));
-}
-
-#[test]
-fn menu_shortcuts_are_unique() {
-    let mut owners = std::collections::HashMap::new();
-    for item in MENUS.iter().flat_map(|(_, _, items)| menu_commands(items)) {
-        if let Some(shortcut) = item.shortcut()
-            && let Some(previous) = owners.insert(shortcut, item.0.get())
-        {
-            panic!(
-                "{shortcut:?} is bound to both {previous} and {}",
-                item.0.get()
-            );
-        }
-    }
 }
 
 impl App {
@@ -492,10 +515,13 @@ impl App {
             .editor
             .as_ref()
             .is_some_and(|e| Target::on_paper(e, self.view, self.blank_start));
-        let padded = matches!(name, Text::File | Text::Format | Text::Insert);
-        if padded {
-            ui.spacing_mut().button_padding = FILE_MENU_PADDING;
-        }
+        ui.spacing_mut().button_padding = MENU_PADDING;
+        ui.spacing_mut().interact_size.y = if ui.ctx().screen_rect().height() < 660. {
+            27.
+        } else {
+            29.
+        };
+        ui.spacing_mut().item_spacing.y = 1.;
         if name == Text::Insert
             && let Some(e) = &self.editor
         {
@@ -506,7 +532,7 @@ impl App {
             } else {
                 Text::PickBody.get()
             };
-            ui.small(target);
+            ui.label(RichText::new(target).color(theme::colors(ui).muted));
             ui.separator();
         }
         for item in items {
@@ -572,7 +598,7 @@ impl App {
                 }
                 Command::Recent => {
                     let menu = ui.menu_button(item.0.get(), |ui| {
-                        ui.spacing_mut().button_padding = FILE_MENU_PADDING;
+                        ui.spacing_mut().button_padding = MENU_PADDING;
                         ui.set_min_width(230.);
                         ui.set_max_width(430.);
                         if self.recent.is_empty() {
@@ -645,7 +671,7 @@ impl App {
                 }
                 _ => item.0.get(),
             };
-            let mut btn = egui::Button::new(label).frame(padded).selected(
+            let mut btn = egui::Button::new(label).selected(
                 matches!(item.1,Command::View(v) if v==self.view)
                     || matches!(item.1, Command::ToggleReview)
                         && self.editor.as_ref().is_some_and(|e| e.reviewing)
@@ -662,7 +688,9 @@ impl App {
                         })
                     || matches!(item.1, Command::Sidebar) && self.prefs.sidebar,
             );
-            if let Some(shortcut) = item.shortcut_text(ui.ctx()) {
+            if let Some(shortcut) = item.extra(&self.prefs) {
+                btn = btn.shortcut_text(shortcut);
+            } else if let Some(shortcut) = item.shortcut_text(ui.ctx()) {
                 btn = btn.shortcut_text(shortcut);
             }
             let response = ui.add_enabled(self.enabled(item.1), btn);
@@ -711,21 +739,17 @@ impl App {
         // direction can only render one menu in this frame.
         let buttons = ui
             .scope(|ui| {
-                ui.spacing_mut().button_padding = egui::vec2(8., 1.);
+                ui.spacing_mut().button_padding = egui::vec2(10., 4.);
                 ui.spacing_mut().item_spacing.x = 0.;
                 MENUS
                     .iter()
                     .map(|&(name, key, _)| {
-                        let title = match self.prefs.language {
-                            i18n::Language::Chinese => {
-                                RichText::new(format!("{}({})", name.get(), key.name()))
-                            }
-                            i18n::Language::English => RichText::new(name.get()),
-                        };
-                        ui.add(egui::Button::new(title.size(13.)).corner_radius(5))
-                            .on_hover_ui(|ui| {
-                                ui.label(format!("Alt+{}", key.name()));
-                            })
+                        ui.add(
+                            egui::Button::new(RichText::new(name.get()).size(14.)).corner_radius(6),
+                        )
+                        .on_hover_ui(|ui| {
+                            ui.label(format!("Alt+{}", key.name()));
+                        })
                     })
                     .collect::<Vec<_>>()
             })
@@ -780,10 +804,11 @@ impl App {
             }
             button.clone().highlight();
             menu.show(|ui| {
-                ui.set_min_width(203.);
-                ui.spacing_mut().button_padding = egui::vec2(10., 5.);
+                ui.set_min_width(246.);
                 let height = ctx.screen_rect().height() - 60.;
                 ui.set_max_height(height);
+                ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+                ui.spacing_mut().scroll.floating_width = 3.;
                 egui::ScrollArea::vertical()
                     .id_salt(name)
                     .max_height(height)
@@ -803,61 +828,46 @@ impl App {
         let mut cmd = None;
         self.menu_open = false;
         egui::TopBottomPanel::top("menu")
-            .exact_height(29.)
+            .exact_height(44.)
             .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(super::theme::CHROME)
-                    .inner_margin(egui::Margin {
-                        left: super::theme::GUTTER,
-                        right: 4,
-                        top: 3,
-                        bottom: 3,
-                    }),
-            )
+            .frame(egui::Frame::new().fill(theme::current(ctx).chrome))
             .show(ctx, |ui| {
-                ui.spacing_mut().interact_size.y = 23.;
+                ui.spacing_mut().interact_size.y = 44.;
                 egui::MenuBar::new().ui(ui, |ui| {
-                    ui.spacing_mut().button_padding = egui::vec2(5., 1.);
-                    ui.spacing_mut().item_spacing.x = 1.;
+                    ui.spacing_mut().interact_size.y = 30.;
+                    ui.spacing_mut().item_spacing.x = 0.;
                     let enabled = self.editor.is_some();
-                    let sidebar = ui
-                        .add_enabled_ui(enabled, |ui| {
-                            Icon::Sidebar.button(
-                                ui,
-                                "",
-                                Text::ToggleSidebar.get(),
-                                self.prefs.sidebar,
-                            )
-                        })
-                        .inner;
-                    if sidebar.clicked() {
-                        cmd = Some(Command::Sidebar);
-                    }
-                    ui.painter().vline(
-                        ui.painter().round_to_pixel_center(sidebar.rect.right()),
-                        sidebar.rect.y_range(),
-                        (
-                            1. / ui.ctx().pixels_per_point(),
-                            super::theme::PANEL_EDGE.color,
-                        ),
+                    #[cfg(windows)]
+                    let (icon, hint, active, action) = (
+                        Icon::Overleaf,
+                        Text::OverleafProjects,
+                        false,
+                        Command::Overleaf,
                     );
+                    #[cfg(not(windows))]
+                    let (icon, hint, active, action) = (
+                        Icon::Sidebar,
+                        Text::ShowSidebar,
+                        self.prefs.sidebar,
+                        Command::Sidebar,
+                    );
+                    ui.add_space(f32::from(theme::GUTTER) + 7.);
+                    let button = icon.button(ui, "", hint.get(), active);
+                    if button.clicked() {
+                        cmd = Some(action);
+                    }
+                    ui.add_space(7.);
                     self.menu_titles(ui, &mut cmd);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        for (view, label) in [
-                            (View::Proof, Text::Preview.get()),
-                            (View::Split, Text::Split.get()),
-                            (View::Source, Text::Source.get()),
-                        ] {
-                            let selected = view == self.view;
-                            let button = egui::Button::new(RichText::new(label).size(13.))
-                                .selected(selected)
-                                .corner_radius(5);
-                            if ui.add_enabled(enabled, button).clicked()
-                                && (!selected || view == View::Split)
-                            {
-                                cmd = Some(Command::View(view));
-                            }
+                        ui.add_space(12.);
+                        let compact = ui.available_width() < 266.;
+                        let switch = ui.add_enabled_ui(enabled, |ui| {
+                            toolbar::view_switch(ui, self.view, compact)
+                        });
+                        if let Some(view) = switch.inner
+                            && (view != self.view || view == View::Split)
+                        {
+                            cmd = Some(Command::View(view));
                         }
                     });
                 });

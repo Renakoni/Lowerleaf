@@ -99,8 +99,6 @@ impl Cache {
         {
             return None;
         }
-        #[cfg(test)]
-        eprintln!("standby: reused image samples on page {}", page + 1);
         Some((plot.rgb.clone(), plot.mask.clone()))
     }
 }

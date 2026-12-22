@@ -7,6 +7,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub struct Echo {
+    pub words: Range<usize>,
+    pub before: String,
+    pub text: String,
+    pub from_paper: bool,
+}
+
 pub struct Inline {
     pub docked: bool,
     pub words: Range<usize>,
@@ -412,7 +419,12 @@ impl Editor {
             edit.text.clone_from(&edit.printed);
         }
         self.draft = edit.draft_source();
-        let echo = (edit.text != edit.proof_text).then(|| (edit.words.clone(), edit.text.clone()));
+        let echo = (edit.text != edit.proof_text).then(|| Echo {
+            words: edit.words.clone(),
+            before: edit.proof_text.clone(),
+            text: edit.text.clone(),
+            from_paper: !edit.docked,
+        });
         self.pending |= self.dirty();
         self.save()?;
         self.echo = echo;

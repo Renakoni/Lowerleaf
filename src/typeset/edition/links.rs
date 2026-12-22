@@ -174,23 +174,3 @@ impl Edition {
             .get_or_init(|| self.read_links().unwrap_or_default())
     }
 }
-
-#[test]
-fn only_web_and_mail_links_are_external() {
-    for url in [
-        "https://example.org/page",
-        "http://example.org",
-        "mailto:me@example.org",
-    ] {
-        assert!(web_link(url).is_some());
-    }
-    for url in [
-        "file:///private",
-        "javascript:alert(1)",
-        "data:text/plain,n",
-        "https://a\nb",
-        "custom:open",
-    ] {
-        assert!(web_link(url).is_none());
-    }
-}

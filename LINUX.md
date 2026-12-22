@@ -45,7 +45,7 @@ sudo apt install --no-install-recommends poppler-utils poppler-data texlive-xete
 首次构建需要联网获取 Rust 依赖。保留 `--workspace`，让 Cargo 一次构建编辑器和 Typst 引擎。
 
 ```sh
-git clone --branch linux-x86_64 https://github.com/Renakoni/Lowerleaf.git
+git clone --branch main https://github.com/Renakoni/Lowerleaf.git
 cd Lowerleaf
 cargo build --workspace --release --locked
 ./target/release/lowerleaf
@@ -55,7 +55,7 @@ cargo build --workspace --release --locked
 
 ## Running from source
 
-On Ubuntu 24.04 x86_64, install the build tools above and use current stable Rust. If Rust is already installed, you can skip the rustup commands. Follow the Git commands above to check out `linux-x86_64` and build both executables with `--workspace`. Run `./target/release/lowerleaf` on a Wayland or X11 desktop with a working OpenGL driver. You can pass a document path as the first argument. Press **Ctrl+,** and choose **Language → English**.
+On Ubuntu 24.04 x86_64, install the build tools above and use current stable Rust. If Rust is already installed, you can skip the rustup commands. Follow the Git commands above to check out `main` and build both executables with `--workspace`. Run `./target/release/lowerleaf` on a Wayland or X11 desktop with a working OpenGL driver. You can pass a document path as the first argument. Press **Ctrl+,** and choose **Language → English**.
 
 The runtime lists cover desktop libraries, Chinese fonts and a file dialog fallback, followed by optional LaTeX dependencies. Typst works without TeX Live or Poppler. Install the fonts required by your project. The Chinese LuaLaTeX templates use `luatexja` from `texlive-lang-japanese`. If you already use upstream TeX Live, add `poppler-utils` and `poppler-data` and check that the engine, `kpsewhich` and `synctex` are on your launcher's `PATH`. Some templates need newer packages or Biber. EPS conversion uses `epstopdf` and Ghostscript, available in Ubuntu's `texlive-font-utils` and `ghostscript` packages.
 

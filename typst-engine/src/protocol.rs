@@ -53,6 +53,8 @@ pub enum Reply {
     Layout {
         frame: Option<u64>,
         sizes: Vec<[f32; 2]>,
+        #[serde(default)]
+        words: Option<usize>,
         sources: Vec<PathBuf>,
         diagnostics: Vec<Diagnostic>,
         missing_package: bool,

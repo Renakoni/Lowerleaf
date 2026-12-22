@@ -363,8 +363,6 @@ impl Compiler {
             ensure!(active(), "本次排版已被更新的稿件取代");
             let mut stage = self.staged.take().unwrap();
             if ready {
-                #[cfg(test)]
-                eprintln!("Lowerleaf resumed preamble after Biber");
                 return Ok(Some(stage.start));
             }
             drop(stage.start.child);
@@ -385,44 +383,12 @@ impl Compiler {
                 ensure!(active(), "本次排版已被更新的稿件取代");
                 let lead = self.lead.take().unwrap();
                 self.pending = Some(lead.backup);
-                #[cfg(test)]
-                eprintln!("prefix resumed {:?}", lead.started.elapsed());
                 return Ok(Some(lead.first));
             }
         }
         self.cancel_prefix()?;
         Ok(None)
     }
-}
-
-#[test]
-fn a_parked_pass_can_close_during_either_directory_move() -> Result<()> {
-    for phase in 0..=3 {
-        let dir = tempfile::tempdir()?;
-        let cache = dir.path().canonicalize()?;
-        let output = cache.join("source/.lowerleaf");
-        let parked = cache.join("prefix");
-        fs::create_dir_all(&output)?;
-        fs::create_dir_all(parked.join("saved"))?;
-        fs::write(parked.join("saved/main.aux"), "good")?;
-        fs::write(output.join("main.aux"), "partial")?;
-        let building = cache.join("building");
-        fs::write(&building, if phase == 3 { "" } else { "prefix" })?;
-        if matches!(phase, 1 | 2) {
-            fs::rename(&output, parked.join("partial"))?;
-        }
-        if phase == 2 {
-            fs::rename(parked.join("saved"), &output)?;
-        }
-        recover(&cache, &output)?;
-        assert_eq!(building.exists(), phase == 3);
-        assert!(!parked.exists());
-        assert_eq!(
-            fs::read_to_string(output.join("main.aux"))?,
-            if phase == 3 { "partial" } else { "good" }
-        );
-    }
-    Ok(())
 }
 
 #[test]

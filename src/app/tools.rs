@@ -1,9 +1,15 @@
-use super::{navigator::Navigator, settings::engine_name};
+use super::{
+    navigator::Navigator,
+    settings::engine_name,
+    theme,
+    toolbar::{self, Glyph},
+};
 use crate::i18n::Text;
 use crate::{editor::Editor, project, typeset::log::Level};
-use eframe::egui::{self, Align2, FontId, Rect, RichText, Ui, vec2};
+use eframe::egui::{self, Align, Layout, RichText, Ui, vec2};
 
 mod logs;
+mod status;
 
 #[derive(Default)]
 pub(super) struct Tools {
@@ -26,18 +32,21 @@ impl Tools {
         let header = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.;
             ui.spacing_mut().button_padding.x = 3.;
-            let tabs = (width - 30.).clamp(0., 138.);
+            let tabs = (width - 36.).clamp(0., 176.);
             for (logs, label, w) in [
                 (false, Text::ProjectInfo.get(), tabs * 0.6),
                 (true, Text::Logs.get(), tabs * 0.4),
             ] {
                 let active = self.logs == logs;
                 let text = if active {
-                    RichText::new(label).strong()
+                    theme::title(label, 14.)
                 } else {
-                    RichText::new(label).weak()
+                    RichText::new(label).color(theme::colors(ui).muted)
                 };
-                let tab = ui.add_sized([w, 38.], egui::Button::new(text).frame(false));
+                let tab = ui.add_sized(
+                    [w, super::groups::TAB_HEIGHT],
+                    egui::Button::new(text).frame(false),
+                );
                 if tab.clicked() {
                     self.logs = logs;
                 }
@@ -45,19 +54,13 @@ impl Tools {
                     ui.painter().hline(
                         tab.rect.x_range().shrink(8.),
                         tab.rect.bottom() - 1.,
-                        (2., ui.visuals().hyperlink_color),
+                        (2., theme::colors(ui).green),
                     );
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_sized(
-                        [30., 30.],
-                        egui::Button::new(RichText::new("×").size(18.)).frame(false),
-                    )
-                    .on_hover_text(Text::CloseTools.get())
-                    .clicked()
-                {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(6.);
+                if toolbar::icon_button(ui, Glyph::X, Text::CloseTools.get()).clicked() {
                     self.open = false;
                 }
             });
@@ -83,19 +86,18 @@ impl Tools {
 }
 
 fn summary(ui: &mut Ui, e: &Editor, nav: &mut Navigator) {
-    let counts = e.edition.as_ref().map(|doc| doc.word_counts());
+    let words = e.word_count();
     let [headings, figures, tables, equations] = nav.structure(e);
     let source = e.inputs.as_ref();
     let values = [
-        (Text::HanCount.get(), counts.map(|n| n.1)),
-        (Text::OtherWords.get(), counts.map(|n| n.0)),
-        (Text::Pages.get(), (e.pages() > 0).then(|| e.pages())),
-        (Text::Headings.get(), source.map(|_| headings)),
-        (Text::Figures.get(), source.map(|_| figures)),
-        (Text::Table.get(), source.map(|_| tables)),
-        (Text::Equations.get(), source.map(|_| equations)),
+        (Text::Words, words),
+        (Text::Pages, (e.pages() > 0).then(|| e.pages())),
+        (Text::Headings, source.map(|_| headings)),
+        (Text::Figures, source.map(|_| figures)),
+        (Text::Table, source.map(|_| tables)),
+        (Text::Equations, source.map(|_| equations)),
         (
-            Text::SourceFiles.get(),
+            Text::SourceFiles,
             source.map(|s| {
                 s.texts
                     .keys()
@@ -103,57 +105,73 @@ fn summary(ui: &mut Ui, e: &Editor, nav: &mut Navigator) {
                     .count()
             }),
         ),
-        (Text::ProjectFiles.get(), source.map(|s| s.paths().count())),
+        (Text::ProjectFiles, source.map(|s| s.paths().count())),
     ];
-    ui.label(RichText::new(Text::Statistics.get()).size(17.).strong());
+    ui.label(theme::title(Text::Statistics.get(), 17.));
     ui.add_space(6.);
     let width = ui.available_width();
-    let columns = if width >= 388. {
-        3
-    } else if width >= 192. {
+    let gap = 8.;
+    let columns = if width >= 472. {
+        4
+    } else if width >= 232. {
         2
     } else {
         1
     };
-    let gap = 8.;
-    let card = (width + gap) / columns as f32 - gap;
-    let pad = if card < 120. { 12. } else { 17. };
-    for row in values.chunks(columns) {
-        let (_, area) = ui.allocate_space(vec2(width, 82.));
-        for (col, (title, value)) in row.iter().enumerate() {
-            let origin = area.min + vec2(col as f32 * (card + gap), 0.);
-            let rect = Rect::from_min_size(origin, vec2(card, area.height()));
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 8., ui.visuals().extreme_bg_color);
-            painter.text(
-                origin + vec2(pad, 15.),
-                Align2::LEFT_TOP,
-                title,
-                FontId::proportional(12.),
-                ui.visuals().text_color(),
-            );
-            let text = value.map_or_else(|| "—".to_owned(), |n| n.to_string());
-            painter.text(
-                origin + vec2(pad, 39.),
-                Align2::LEFT_TOP,
-                text,
-                FontId::proportional(20.),
-                ui.visuals().strong_text_color(),
-            );
+    let cell_width = (width + gap) / columns as f32 - gap;
+    let inline = columns < 4 && cell_width >= 164.;
+    let narrow = cell_width < 132.;
+    let colors = theme::colors(ui);
+    let fill = if ui.visuals().dark_mode {
+        colors.tabs
+    } else {
+        colors.navigation
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        for row in values.chunks(columns) {
+            ui.columns(columns, |cells| {
+                for (cell, (title, value)) in cells.iter_mut().zip(row) {
+                    let text = value.map_or_else(|| "—".to_owned(), |n| n.to_string());
+                    let block = egui::Frame::new()
+                        .fill(fill)
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(if narrow { 8 } else { 12 }, 9))
+                        .show(cell, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 4.;
+                            let label = RichText::new(title.get())
+                                .size(if narrow { 12. } else { 13. })
+                                .color(colors.muted);
+                            let value = theme::title(&text, if inline { 17. } else { 20. });
+                            if inline {
+                                ui.horizontal(|ui| {
+                                    ui.label(label);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(value);
+                                    });
+                                });
+                            } else {
+                                ui.add(egui::Label::new(label).truncate());
+                                ui.label(value);
+                            }
+                        });
+                    if *title == Text::Words {
+                        block.response.on_hover_text(Text::CountHint.get());
+                    }
+                }
+            });
         }
-        ui.add_space(gap - ui.spacing().item_spacing.y);
-    }
-    if e.pending || e.error.is_some() || e.dirty() {
-        ui.weak(if e.is_typst() {
-            Text::LastPageCount.get()
-        } else if counts.is_some() {
+    });
+    if e.pending || e.error.is_some() || e.dirty() || e.conflict {
+        ui.weak(if words.is_some() {
             Text::LastCounts.get()
         } else {
             Text::WaitingCounts.get()
         });
     }
     ui.add_space(14.);
-    ui.label(RichText::new(Text::Project.get()).size(17.).strong());
+    ui.label(theme::title(Text::Project.get(), 17.));
     ui.add_space(4.);
     let engine = if source.is_none() {
         "—"
@@ -165,7 +183,7 @@ fn summary(ui: &mut Ui, e: &Editor, nav: &mut Navigator) {
             .map_or("—", |s| engine_name(e, s))
     };
     for (name, value) in [
-        (Text::MainFile.get(), e.main.display().to_string()),
+        (Text::MainFile.get(), e.main.to_string_lossy().into_owned()),
         (Text::Typesetter.get(), engine.to_owned()),
         (
             Text::ProjectLocation.get(),
@@ -176,9 +194,26 @@ fn summary(ui: &mut Ui, e: &Editor, nav: &mut Navigator) {
             },
         ),
     ] {
-        ui.label(RichText::new(name).weak().size(12.));
-        ui.add(egui::Label::new(&value).truncate())
-            .on_hover_text(value);
+        property(ui, name, &value);
+    }
+}
+
+pub(super) fn property(ui: &mut Ui, label: &str, value: &str) {
+    let show = |ui: &mut Ui| {
+        ui.add(egui::Label::new(value).truncate());
+    };
+    let label = RichText::new(label).color(theme::colors(ui).muted);
+    if ui.available_width() >= 330. {
+        ui.horizontal(|ui| {
+            ui.allocate_ui(vec2(124., 30.), |ui| {
+                ui.set_min_width(124.);
+                ui.label(label);
+            });
+            show(ui);
+        });
+    } else {
+        ui.label(label);
+        show(ui);
         ui.add_space(5.);
     }
 }

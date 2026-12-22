@@ -1,5 +1,5 @@
-use super::{PANEL, SOURCE};
-use eframe::egui::{self, Color32, Rect, Sense, Ui, pos2, vec2};
+use crate::app::theme;
+use eframe::egui::{self, Rect, Sense, Ui, pos2, vec2};
 
 // The active tab meets the editor at the bottom, with an inside curve on each side.
 pub(super) fn connect(ui: &Ui, tab: Rect, has_left: bool) {
@@ -15,8 +15,9 @@ pub(super) fn connect(ui: &Ui, tab: Rect, has_left: bool) {
         } else {
             radius.sw = 6;
         }
-        ui.painter().rect_filled(end, 0., SOURCE);
-        ui.painter().rect_filled(end, radius, PANEL);
+        ui.painter().rect_filled(end, 0., theme::colors(ui).source);
+        ui.painter()
+            .rect_filled(end, radius, theme::colors(ui).tabs);
     }
 }
 
@@ -57,7 +58,7 @@ pub(super) fn scrollbar(ui: &mut Ui, tabs: egui::scroll_area::ScrollAreaOutput<(
         ui.ctx().request_repaint();
     }
     if bar.dragged() || ui.rect_contains_pointer(view.union(track)) {
-        let alpha = if bar.dragged() {
+        let alpha: u8 = if bar.dragged() {
             160
         } else if bar.hovered() {
             123
@@ -67,7 +68,9 @@ pub(super) fn scrollbar(ui: &mut Ui, tabs: egui::scroll_area::ScrollAreaOutput<(
         ui.painter().rect_filled(
             handle(state.offset.x),
             2.,
-            Color32::from_rgba_unmultiplied(191, 200, 204, alpha),
+            theme::colors(ui)
+                .muted
+                .gamma_multiply(f32::from(alpha) / 255.),
         );
     }
 }

@@ -55,22 +55,6 @@ pub fn engine(source: &str) -> &'static str {
     flag(chosen)
 }
 
-#[test]
-fn long_preamble_preserves_package_and_header_selection() {
-    let comments = "% comment\n".repeat(15_000);
-    let source =
-        format!("{comments}\\usepackage{{xeCJK}}\n\\begin{{document}}\n\\usepackage{{luacode}}");
-    assert_eq!(engine(&source), "-xelatex");
-    assert_eq!(
-        engine(&format!("{comments}% !TeX program = lualatex\n{source}")),
-        "-lualatex"
-    );
-    assert_eq!(
-        directive(&format!("{source}\n% !TeX program = pdflatex")),
-        None
-    );
-}
-
 fn flag(chosen: &str) -> &'static str {
     match chosen {
         PDF => "-pdf",

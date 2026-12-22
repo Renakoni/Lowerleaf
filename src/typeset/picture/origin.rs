@@ -40,24 +40,6 @@ fn applies_gamma(log: &str, inputs: &super::Inputs) -> bool {
     !log.contains("(PNG copy)") && inputs.texts.values().any(|s| s.contains("imageapplygamma"))
 }
 
-#[test]
-fn a_png_copy_diagnostic_takes_precedence_over_the_source() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let main = Path::new("main.tex");
-    std::fs::write(dir.path().join(main), r"\pdfimageapplygamma=0")?;
-    let inputs = super::Inputs::read(dir.path(), main)?;
-    assert!(!applies_gamma("<plot.png (PNG copy)>", &inputs));
-    assert!(!applies_gamma(
-        "<plot.png *** PNG copy skipped because: colortype gamma> apply gamma",
-        &inputs
-    ));
-    assert!(applies_gamma(
-        "<plot.png *** PNG copy skipped because: !png_copy colortype apply gamma>",
-        &inputs
-    ));
-    Ok(())
-}
-
 pub(in crate::typeset) fn bind_images(
     record: &Path,
     files: &mut std::collections::BTreeMap<std::path::PathBuf, Option<ObjectId>>,

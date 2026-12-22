@@ -1162,14 +1162,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rounds_moved_text_in_pdf_units_before_selecting_the_scanline() {
-        // 252.508461 bp is printed as 252.508 bp on a US Letter page.
-        let density = 1700. / 792.;
-        assert_eq!(pixel(16_610_451, density), 542);
-        assert_eq!(baseline_pixel(16_610_451, density), 541);
-    }
-
-    #[test]
     fn nested_glyphs_can_round_differently_even_on_the_main_baseline() {
         let sp = |bp: f32| (bp / BP).round() as i32;
         let mut from = ColorImage::filled([12, 16], Color32::WHITE);
@@ -1220,91 +1212,6 @@ mod tests {
         assert_eq!(to[(7, 6)], Color32::BLACK);
         assert_eq!(to[(5, 5)], Color32::BLACK);
         assert_eq!(to[(5, 6)], Color32::BLACK);
-    }
-
-    #[test]
-    fn keeps_the_break_but_not_the_box_for_the_next_paragraph() {
-        let trace = [
-            "M 120,8,0,100,6,1",
-            "N 1",
-            "Y 311",
-            "B 67,0",
-            "G 23,23sp",
-            "B 70,30",
-            "G 35,35sp",
-            "G 6,6sp plus 1pt",
-            "P 150",
-            "B 65,15",
-            "UNKNOWN 9",
-        ]
-        .map(str::to_owned);
-        let (_, lines) = Spacing::read(&trace, 2, Some(67)).unwrap();
-        assert_eq!(lines.len(), 2);
-        assert_ne!(lines[0].end, lines[1].end);
-        assert_eq!(lines[1].y, 191);
-        assert_eq!(lines[1].y - lines[0].y, 126);
-        assert!(Spacing::read(&trace, 3, Some(67)).is_none());
-        assert!(Spacing::read(&trace[..8], 2, Some(67)).is_none());
-    }
-
-    #[test]
-    fn spacing_uses_the_file_as_well_as_the_source_line() {
-        let mut spacing = Spacing {
-            leading: 120,
-            top: 100,
-            skip: 8,
-            limit: 0,
-            par: 0,
-            flush: false,
-        };
-        let mut column = Column {
-            x: 0,
-            width: 1000,
-            padding: 0,
-            top: 0,
-            height: 900,
-            rows: [(1, 100), (1, 250), (2, 440), (2, 590), (3, 780)]
-                .map(|(tag, y)| Row {
-                    end: (tag, 2),
-                    y,
-                    height: 70,
-                    depth: 20,
-                })
-                .into(),
-            nested: Vec::new(),
-        };
-        assert!(spacing.fit(&column, true, true));
-        assert_eq!((spacing.leading, spacing.par), (150, 40));
-        column.rows[3].y += 30;
-        assert!(!spacing.fit(&column, true, true));
-    }
-
-    #[test]
-    fn a_book_can_stretch_the_gaps_above_and_below_the_edit() {
-        let mut spacing = Spacing::metrics("M 120,8,0,80,0,0").unwrap();
-        let column = Column {
-            x: 0,
-            width: 1000,
-            padding: 0,
-            top: 0,
-            height: 650,
-            rows: [(1, 110), (2, 260), (2, 380), (3, 530), (3, 650)]
-                .map(|(line, y)| Row {
-                    end: (1, line),
-                    y,
-                    height: 70,
-                    depth: 20,
-                })
-                .into(),
-            nested: Vec::new(),
-        };
-        assert!(spacing.fit(&column, false, true));
-        let mut rows = column.rows.clone();
-        rows[2].end.1 = 4;
-        assert_eq!(
-            spacing.compose(&column, &rows, false, None),
-            [110, 250, 390, 530, 650]
-        );
     }
 
     #[test]

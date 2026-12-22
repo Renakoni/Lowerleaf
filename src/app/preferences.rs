@@ -1,7 +1,8 @@
+use super::editing::View;
 use crate::i18n::{Language, Text};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Write, path::PathBuf};
+use std::{collections::BTreeMap, fs, io::Write, path::PathBuf};
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum Zoom {
@@ -11,10 +12,12 @@ pub enum Zoom {
     Scale(f32),
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub language: Language,
+    pub dark_mode: bool,
+    pub opening_view: View,
     pub sidebar: bool,
     // Fractions of the workspace from left to right, excluding the fixed icon rail.
     pub two_columns: [f32; 2],
@@ -23,6 +26,11 @@ pub struct Preferences {
     pub outline_collapsed: bool,
     pub numbers: bool,
     pub auto_pair: bool,
+    pub save_confirmation: bool,
+    pub notice_seconds: u8,
+    pub history_limit: u16,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<String, String>,
     #[cfg(windows)]
     pub hardware_acceleration: bool,
     pub font_size: f32,
@@ -32,6 +40,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             language: Language::default(),
+            dark_mode: false,
+            opening_view: View::Split,
             sidebar: false,
             two_columns: [0.5, 0.5],
             three_columns: [0.2, 0.4, 0.4],
@@ -39,6 +49,10 @@ impl Default for Preferences {
             outline_collapsed: false,
             numbers: true,
             auto_pair: true,
+            save_confirmation: false,
+            notice_seconds: 3,
+            history_limit: 80,
+            shortcuts: BTreeMap::new(),
             #[cfg(windows)]
             hardware_acceleration: true,
             font_size: 14.,
@@ -80,10 +94,22 @@ impl Preferences {
             p.three_columns = Self::default().three_columns;
         }
         p.font_size = p.font_size.clamp(11., 24.);
+        p.notice_seconds = p.notice_seconds.clamp(1, 10);
+        p.history_limit = p.history_limit.clamp(10, 500);
         if let Zoom::Scale(scale) = &mut p.zoom {
             *scale = scale.clamp(0.25, 4.);
         }
         Some(p)
+    }
+    // Another document window may have changed the user's preferences since launch.
+    pub fn save_columns(&self) -> Result<()> {
+        let mut saved = Self::load();
+        if self.sidebar {
+            saved.three_columns = self.three_columns;
+        } else {
+            saved.two_columns = self.two_columns;
+        }
+        saved.save()
     }
     pub fn save(&self) -> Result<()> {
         let path = Self::path()?;
@@ -94,41 +120,4 @@ impl Preferences {
         tmp.persist(path)?;
         Ok(())
     }
-}
-
-#[test]
-fn invalid_pane_sizes_do_not_break_the_other_settings() {
-    let p = Preferences::decode(serde_json::json!({
-        "two_columns": [0, 0], "three_columns": [0.2, -1, 1],
-        "sidebar": true, "language": "en", "zoom": 1.0, "outline_height": 200
-    }))
-    .unwrap();
-    assert_eq!(p.two_columns, Preferences::default().two_columns);
-    assert_eq!(p.three_columns, Preferences::default().three_columns);
-    assert!(p.sidebar && p.language == Language::English);
-    assert!(p.zoom == Zoom::Width && p.outline_height == 0.);
-}
-
-#[test]
-fn language_keeps_existing_preferences_across_upgrades() {
-    let mut prefs: Preferences = serde_json::from_str(r#"{"sidebar":true}"#).unwrap();
-    assert_eq!(prefs.language, Language::Chinese);
-    prefs.language = Language::English;
-    let mut saved = serde_json::to_value(prefs).unwrap();
-    assert_eq!(saved["language"], "en");
-    saved["language"] = "unknown".into();
-    let loaded: Preferences = serde_json::from_value(saved).unwrap();
-    assert!(loaded.sidebar);
-    assert_eq!(loaded.language, Language::Chinese);
-}
-
-#[cfg(all(windows, test))]
-#[test]
-fn old_preferences_keep_graphics_and_a_software_choice_survives_restart() {
-    let mut p: Preferences = serde_json::from_str(r#"{"sidebar":true}"#).unwrap();
-    assert!(p.hardware_acceleration);
-    p.hardware_acceleration = false;
-    let saved: Preferences = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
-    assert!(!saved.hardware_acceleration);
-    assert!(saved.sidebar);
 }

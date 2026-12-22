@@ -1,10 +1,14 @@
 use super::BLANK_SIZE;
 use crate::i18n::{self, Text};
 use crate::{
-    app::{preferences::Zoom, theme::GREEN, toolbar::Icon},
+    app::{
+        preferences::Zoom,
+        theme,
+        toolbar::{self, Glyph, Icon},
+    },
     editor::Editor,
 };
-use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, RichText, Ui, Vec2, vec2};
+use eframe::egui::{self, Align2, FontId, Key, Modifiers, RichText, Ui, Vec2, vec2};
 
 const PRESETS: [u16; 10] = [25, 50, 75, 100, 125, 150, 200, 250, 300, 400];
 
@@ -110,11 +114,10 @@ pub(super) fn control(
         zoom.step(scale, 1.);
     }
     let id = ui.make_persistent_id("zoom-menu");
-    let (rect, button) = ui.allocate_exact_size(vec2(58., 20.), egui::Sense::click());
+    let (rect, button) = ui.allocate_exact_size(vec2(60., 27.), egui::Sense::click());
     button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
     if button.hovered() || button.has_focus() || egui::Popup::is_id_open(ui.ctx(), id) {
-        ui.painter()
-            .rect_filled(rect, 5., Color32::from_rgb(230, 238, 233));
+        ui.painter().rect_filled(rect, 5., theme::colors(ui).hover);
     }
     let ink = ui.visuals().widgets.inactive.fg_stroke.color;
     ui.painter().text(
@@ -125,10 +128,7 @@ pub(super) fn control(
         ink,
     );
     let p = rect.right_center() - vec2(10., 0.);
-    ui.painter().add(egui::Shape::line(
-        vec![p - vec2(3., 1.5), p + vec2(0., 1.5), p + vec2(3., -1.5)],
-        (1.35, ink),
-    ));
+    toolbar::paint(ui, Glyph::ChevronDown, p, 13., ink);
     let button = button
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(i18n::zoom_hint(percent));
@@ -143,12 +143,7 @@ pub(super) fn control(
     {
         zoom.step(scale, -1.);
     }
-    // Popup creates a new layer with the app's dark defaults before drawing its children.
-    let frame = egui::Frame::popup(ui.style())
-        .fill(super::toolbar::SURFACE)
-        .stroke(egui::Stroke::new(1_f32, Color32::from_rgb(205, 214, 209)))
-        .corner_radius(8)
-        .inner_margin(6);
+    let frame = egui::Frame::popup(ui.style()).inner_margin(6);
     egui::Popup::from_response(&button)
         .frame(frame)
         .id(id)
@@ -156,22 +151,19 @@ pub(super) fn control(
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .layout(egui::Layout::top_down_justified(egui::Align::LEFT))
         .align(egui::RectAlign::BOTTOM_START)
-        .width(156.)
+        .width(186.)
         .show(|ui| {
-            *ui.visuals_mut() = egui::Visuals::light();
-            ui.visuals_mut().override_text_color = Some(ink);
-            ui.visuals_mut().selection.bg_fill = Color32::from_rgb(222, 239, 231);
-            ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_rgb(236, 242, 238);
             ui.spacing_mut().item_spacing = vec2(4., 2.);
             ui.spacing_mut().button_padding = vec2(10., 4.);
             ui.spacing_mut().interact_size.y = 24.;
-            ui.set_width(144.);
+            ui.set_width(174.);
             let mut input = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
             let mut choice = None;
             ui.horizontal(|ui| {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut input)
-                        .desired_width(64.)
+                        .desired_width(74.)
+                        .margin(egui::Margin::symmetric(7, 5))
                         .char_limit(5),
                 );
                 ui.label("%");
@@ -180,8 +172,11 @@ pub(super) fn control(
                 if ui
                     .add_enabled(
                         value.is_some(),
-                        egui::Button::new(RichText::new(Text::ApplyZoom.get()).color(GREEN))
-                            .frame(false),
+                        egui::Button::new(
+                            RichText::new(Text::ApplyZoom.get()).color(theme::colors(ui).green),
+                        )
+                        .min_size(vec2(62., 28.))
+                        .frame_when_inactive(false),
                     )
                     .clicked()
                     || enter
@@ -191,39 +186,51 @@ pub(super) fn control(
             });
             ui.data_mut(|d| d.insert_temp(id, input));
             ui.separator();
-            egui::ScrollArea::vertical()
-                .max_height((ui.ctx().screen_rect().height() - 156.).clamp(100., 368.))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                        let mut row = |ui: &mut Ui, mode, label| {
-                            if ui
-                                .selectable_label(*zoom == mode, RichText::new(label).size(13.))
-                                .clicked()
-                            {
-                                choice = Some(mode);
-                            }
-                        };
-                        row(ui, Zoom::Width, Text::FitWidth.get().to_owned());
-                        row(ui, Zoom::Page, Text::FitWholePage.get().to_owned());
-                        ui.separator();
-                        present = ui
-                            .add_enabled(
-                                can_present,
-                                egui::Button::selectable(
-                                    false,
-                                    RichText::new(Text::Presentation.get()).size(13.),
-                                )
-                                .shortcut_text("F5"),
+            for (mode, icon, label) in [
+                (Zoom::Width, Glyph::MoveHorizontal, Text::FitWidth),
+                (Zoom::Page, Glyph::Scan, Text::FitWholePage),
+            ] {
+                if ui
+                    .add(egui::Button::selectable(
+                        *zoom == mode,
+                        (toolbar::glyph(icon, 15.), label.get()),
+                    ))
+                    .clicked()
+                {
+                    choice = Some(mode);
+                }
+            }
+            present = ui
+                .add_enabled(
+                    can_present,
+                    egui::Button::selectable(
+                        false,
+                        (
+                            toolbar::glyph(Glyph::Presentation, 15.),
+                            Text::Presentation.get(),
+                        ),
+                    )
+                    .shortcut_text("F5"),
+                )
+                .on_disabled_hover_text(Text::WaitToPresent.get())
+                .clicked();
+            ui.separator();
+            for pair in PRESETS.chunks(2) {
+                ui.horizontal(|ui| {
+                    for &n in pair {
+                        let mode = Zoom::Scale(n as f32 / 100.);
+                        if ui
+                            .add_sized(
+                                [85., 26.],
+                                egui::Button::selectable(*zoom == mode, format!("{n}%")),
                             )
-                            .on_disabled_hover_text(Text::WaitToPresent.get())
-                            .clicked();
-                        ui.separator();
-                        for n in PRESETS {
-                            row(ui, Zoom::Scale(n as f32 / 100.), format!("{n}%"));
+                            .clicked()
+                        {
+                            choice = Some(mode);
                         }
-                    });
+                    }
                 });
+            }
             if let Some(mode) = choice {
                 *zoom = mode;
             }

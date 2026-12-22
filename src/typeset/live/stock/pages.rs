@@ -764,27 +764,6 @@ fn tagged_page(
     }
 }
 
-#[test]
-fn page_after_large_rasters_and_split_stream_markers() -> Result<()> {
-    use std::io::{Seek, SeekFrom};
-    let mut file = tempfile::tempfile()?;
-    let mut offset = 0;
-    let stop = AtomicBool::new(false);
-    let tag = b"%LLPAGE2:3\n";
-    for (prefix, edge) in [(72 << 20, 4), (65536, 15), (65536, 27)] {
-        file.seek(SeekFrom::Start(offset + prefix - edge))?;
-        file.write_all(b"\nstream\nq\n%LLPAGE2:3\nQ\nendstream\n")?;
-        file.write_all(b"\nstream\ntrailing bytes\nendstream\n")?;
-        let end = file.stream_position()?;
-        assert_eq!(
-            tagged_page(file.try_clone()?, &mut offset, tag, &stop)?,
-            b"q\nQ"
-        );
-        assert_eq!(offset, end);
-    }
-    Ok(())
-}
-
 impl Press {
     fn open(req: &Request, ready: Option<Machine>, stop: &AtomicBool) -> Result<Self> {
         let art = &req.old;

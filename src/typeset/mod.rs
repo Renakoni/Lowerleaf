@@ -29,5 +29,6 @@ pub use edition::{Edition, Hit, ReviewMark};
 pub(crate) use edition::{caption, digits, han, links, standby};
 pub use engine::engine;
 pub(crate) use engine::{Selection, directive, project_selection};
+pub(crate) use process::capture;
 pub(crate) use worker::Repaint;
 pub use worker::{Event, Worker};

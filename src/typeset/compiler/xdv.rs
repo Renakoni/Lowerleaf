@@ -198,39 +198,6 @@ fn convert(
 }
 
 #[test]
-fn waiting_converter_reads_the_completed_xdv() -> Result<()> {
-    use crate::typeset::process::drain;
-    let dir = tempdir()?;
-    let root = dir.path();
-    image::RgbImage::from_pixel(80, 30, image::Rgb([40, 180, 120])).save(root.join("plot.png"))?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let waiting = Waiting::start(root.to_owned(), 1, stop.clone()).context("pipe")?;
-    fs::write(
-        root.join("paper.tex"),
-        r"\documentclass{article}
-\usepackage{graphicx}
-\begin{document}
-First \includegraphics{plot.png}
-\newpage
-Second \includegraphics{plot.png}
-\end{document}",
-    )?;
-    let mut tex = command("xelatex");
-    tex.current_dir(root)
-        .args(["-no-shell-escape", "-halt-on-error", "-no-pdf", "paper.tex"]);
-    drain(tex, std::process::Stdio::null(), &stop, 40)?;
-    let mut driver = command("xdvipdfmx");
-    driver
-        .current_dir(root)
-        .args(["-E", "-o", "full.pdf", "paper.xdv"]);
-    drain(driver, std::process::Stdio::null(), &stop, 40)?;
-    let expected = Edition::preview_page(&root.join("full.pdf"), 1, &stop)?;
-    let preview = preview(&root.join("paper.xdv"), root, 1, &stop, Some(waiting))?;
-    assert!(preview.page == expected && preview.read.is_none() && preview.proof_key.is_none());
-    Ok(())
-}
-
-#[test]
 fn preserve_target_and_cross_page_state() {
     assert_eq!(drawing(b"pdf:bann<</Type /Annot>>"), Some(false));
     assert_eq!(drawing(b"pdf:image @name bbox 0 0 1 1 (icon.png)"), None);

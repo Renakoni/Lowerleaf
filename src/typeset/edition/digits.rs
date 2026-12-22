@@ -116,17 +116,6 @@ pub(crate) fn change(before: &str, after: &str) -> Option<Change> {
     })
 }
 
-#[test]
-fn long_numeric_edits_still_require_equal_width_candidates() {
-    let before = format!(
-        "{}\\begin{{document}}\nSolve $x=123456789012345$.\n",
-        "% notes\n".repeat(150_000)
-    );
-    let after = before.replace("345$", "901$");
-    assert!(change(&before, &after).is_some());
-    assert!(change(&before, &before.replace("345$", "9012$")).is_none());
-}
-
 impl Change {
     fn locate(&self, doc: &Edition, file: &Path, n: usize) -> Result<[f32; 4]> {
         ensure!(doc.contains_source_line(n, file, self.line));

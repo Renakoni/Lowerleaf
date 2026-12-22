@@ -1,10 +1,26 @@
 use crate::{
-    app::{editing::editing_id, theme::INK},
+    app::{editing::editing_id, theme::LIGHT},
     editor::Editor,
-    typeset::mapping::{self, Page},
+    typeset::{
+        Edition,
+        live::PaperFonts,
+        mapping::{self, Page},
+    },
 };
 use anyhow::Result;
 use eframe::egui::{self, Color32, FontId, Rect, pos2, vec2};
+use std::sync::{Arc, LazyLock};
+
+pub(super) static FACES: LazyLock<PaperFonts> =
+    LazyLock::new(|| PaperFonts::new(crate::app::fonts()));
+
+#[derive(Clone)]
+struct Insertion {
+    key: egui::Id,
+    texture: egui::TextureHandle,
+    bounds: Rect,
+    advances: Arc<[f32]>,
+}
 
 /// Calibrate the editable font from the PDF advances at the current zoom.
 /// Unmodified text continues to use the original PDF pixels.
@@ -12,6 +28,9 @@ pub(super) struct PaperLine {
     pub(super) ink: Rect,
     pub(super) field: Rect,
     pub(super) font: FontId,
+    paper: Rect,
+    baseline: f32,
+    em: Option<f32>,
 }
 impl PaperLine {
     pub(super) fn new(
@@ -37,7 +56,7 @@ impl PaperLine {
                     let word = f.layout_no_wrap(
                         mapping::printed(&w.text),
                         FontId::new(32., family.clone()),
-                        INK,
+                        LIGHT.ink,
                     );
                     glyphs = glyphs.union(word.mesh_bounds);
                     word.size().x
@@ -45,6 +64,12 @@ impl PaperLine {
                 .sum()
         });
         let advances: f32 = row.iter().map(|w| bounds(w).width()).sum();
+        let em = row
+            .iter()
+            .map(|w| FACES.width(&w.text))
+            .sum::<Option<f32>>()
+            .map(|width| advances / width)
+            .filter(|em| (ink.height() * 0.5..=ink.height() * 2.).contains(em));
         let font = FontId::new(
             (32. * advances / measured.max(1.)).clamp(ink.height() * 0.55, ink.height() * 1.8),
             family,
@@ -59,27 +84,178 @@ impl PaperLine {
         } else {
             height * 0.5
         };
+        let baseline = page
+            .paint
+            .get()
+            .and_then(|p| p.glyphs(row[0].bounds))
+            .and_then(|g| g.first().copied())
+            .map_or_else(
+                || {
+                    let probe = ui.fonts(|f| f.layout_no_wrap("A".into(), font.clone(), LIGHT.ink));
+                    ink.center().y - center + probe.rows[0].glyphs[0].pos.y
+                },
+                |p| paper.top() + p[1] * scale,
+            );
         let field = Rect::from_min_size(
-            pos2(ink.left(), ink.center().y - center),
+            pos2(ink.left(), ink.center().y - height / 2.),
             vec2((right - ink.left()).max(ink.width()), height),
         );
         // Include antialiasing at the raster edge within the verified clear band.
         let ink = ink.expand(scale.min(1. / ui.ctx().pixels_per_point()));
-        Self { ink, field, font }
+        Self {
+            ink,
+            field,
+            font,
+            paper,
+            baseline,
+            em,
+        }
+    }
+
+    // Rasterize only new letters, at the proof's resolution and subpixel
+    // origin. Keep the last small texture across caret blinks and scrolling.
+    fn insertion(&self, ui: &egui::Ui, text: &str, left: f32) -> Option<(Insertion, f32)> {
+        let density = Edition::RASTER_EDGE as f32 / self.paper.size().max_elem();
+        let em = self.em? * density;
+        let at = (pos2(self.field.left() + left, self.baseline) - self.paper.min) * density;
+        let key = egui::Id::new((text, em.to_bits(), at.x.to_bits(), at.y.to_bits()));
+        let slot = egui::Id::new("paper-insertion");
+        if let Some(last) = ui.data(|d| d.get_temp::<Insertion>(slot))
+            && last.key == key
+        {
+            return Some((last, density));
+        }
+        let (frame, advances) = FACES.insert(text, em, at.into())?;
+        let [l, t, r, b] = frame.new;
+        let insert = Insertion {
+            key,
+            texture: ui.ctx().load_texture(
+                "paper-insertion",
+                frame.image,
+                egui::TextureOptions::LINEAR,
+            ),
+            bounds: Rect::from_min_max(pos2(l, t), pos2(r, b)),
+            advances: advances.into(),
+        };
+        ui.data_mut(|d| d.insert_temp(slot, insert.clone()));
+        Some((insert, density))
+    }
+
+    // Keep one complete row for TextEdit (including selection and IME), but
+    // give it ink only for the insertion. Move the suffix on the original
+    // page texture by whole device pixels so it keeps its antialiasing.
+    pub(super) fn draft(
+        &self,
+        ui: &egui::Ui,
+        texture: egui::TextureId,
+        proof: &egui::Galley,
+        text: &str,
+    ) -> (Arc<egui::Galley>, egui::Shape) {
+        let (old, new) = mapping::changed_bytes(proof.text(), text);
+        let first = proof.text()[..old.start].chars().count();
+        let last = first + proof.text()[old].chars().count();
+        let row = &proof.rows[0];
+        let (left, right) = (row.x_offset(first), row.x_offset(last));
+        let insert = &text[new];
+        let mut galley =
+            ui.fonts(|f| f.layout_no_wrap(insert.to_owned(), self.font.clone(), Color32::BLACK));
+        let g = Arc::make_mut(&mut galley);
+        let draft = Arc::make_mut(&mut g.rows[0].row);
+        let mut ink = None;
+        let mut end = left + draft.size.x;
+        if end <= self.field.width()
+            && !insert.is_empty()
+            && let Some((image, density)) = self.insertion(ui, insert, left)
+        {
+            // Poppler rounds the short edge up to a whole pixel. The page
+            // texture and the insertion need the same stretch at every zoom.
+            let size = ui
+                .ctx()
+                .tex_manager()
+                .read()
+                .meta(texture)
+                .map(|t| vec2(t.size[0] as f32, t.size[1] as f32))
+                .unwrap_or(self.paper.size() * density);
+            let point = |p: egui::Pos2| self.paper.min + p.to_vec2() * self.paper.size() / size;
+            let rect = Rect::from_min_max(point(image.bounds.min), point(image.bounds.max));
+            ink = Some(egui::Shape::image(
+                image.texture.id(),
+                rect,
+                Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+                Color32::WHITE,
+            ));
+            draft.visuals = Default::default();
+            draft.visuals.mesh_bounds = rect.translate(-self.field.min.to_vec2());
+            g.num_indices = 0;
+            g.num_vertices = 0;
+            end = left;
+            for (glyph, &advance) in draft.glyphs.iter_mut().zip(image.advances.iter()) {
+                glyph.pos.x = end;
+                glyph.advance_width = advance / density;
+                end += glyph.advance_width;
+            }
+        } else {
+            let dy = draft
+                .glyphs
+                .first()
+                .map_or(0., |c| self.baseline - self.field.top() - c.pos.y);
+            let offset = vec2(left, dy);
+            draft.visuals.mesh.translate(offset);
+            draft.visuals.mesh_bounds = draft.visuals.mesh_bounds.translate(offset);
+            for c in &mut draft.glyphs {
+                c.pos.x += left;
+            }
+        }
+        g.mesh_bounds = draft.visuals.mesh_bounds;
+        let density = ui.ctx().pixels_per_point();
+        let shift = ((end - right) * density).round() / density;
+        draft
+            .glyphs
+            .splice(0..0, row.glyphs[..first].iter().copied());
+        draft.glyphs.extend(row.glyphs[last..].iter().map(|&c| {
+            let mut c = c;
+            c.pos.x += shift;
+            c
+        }));
+        draft.size.x = row.size.x + shift;
+        g.rect.set_width(draft.size.x);
+        g.job = Arc::new(egui::text::LayoutJob::simple_singleline(
+            text.to_owned(),
+            self.font.clone(),
+            Color32::BLACK,
+        ));
+
+        let mut erase = self.ink;
+        if first > 0 {
+            erase.min.x = self.field.left() + left;
+        }
+        let mut shapes = vec![egui::Shape::rect_filled(erase, 0., Color32::WHITE)];
+        if last < row.glyphs.len() {
+            let mut tail = self.ink;
+            tail.min.x = self.field.left() + right;
+            let uv = |p| egui::Pos2::ZERO + (p - self.paper.min) / self.paper.size();
+            shapes.push(egui::Shape::image(
+                texture,
+                tail.translate(vec2(shift, 0.)),
+                Rect::from_min_max(uv(tail.min), uv(tail.max)),
+                Color32::WHITE,
+            ));
+        }
+        shapes.extend(ink);
+        (galley, egui::Shape::Vec(shapes))
     }
 }
 
 // The unmodified proof is already painted. Give the invisible TextEdit the
 // same caret stops for hit-testing, double-click selection and IME placement.
-fn proof_layout(
+pub(super) fn proof_layout(
     ui: &egui::Ui,
     page: &Page,
     words: std::ops::Range<usize>,
     text: &str,
     font: FontId,
     scale: f32,
-) -> std::sync::Arc<egui::Galley> {
-    use std::sync::Arc;
+) -> Arc<egui::Galley> {
     let mut galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, Color32::TRANSPARENT));
     let row = &page.words[words];
     let left = row[0].bounds[0];
@@ -121,7 +297,7 @@ fn proof_layout(
                 f.layout_no_wrap(
                     token,
                     FontId::new(32., egui::FontFamily::Name("paper".into())),
-                    INK,
+                    LIGHT.ink,
                 )
             });
             positions.extend(
@@ -157,20 +333,18 @@ pub(super) fn inline_input(
     edit: &mut crate::editor::Inline,
     font: FontId,
     width: f32,
-    proof: Option<(&Page, f32)>,
+    proof: Option<(&Page, f32, &PaperLine, egui::TextureId)>,
 ) -> (bool, bool, bool) {
-    let fixed = proof
-        .filter(|_| !edit.docked && edit.text == edit.proof_text)
-        .map(|(page, scale)| {
-            proof_layout(
-                ui,
-                page,
-                edit.words.clone(),
-                &edit.text,
-                font.clone(),
-                scale,
-            )
-        });
+    let fixed = proof.filter(|_| !edit.docked).map(|(page, scale, ..)| {
+        proof_layout(
+            ui,
+            page,
+            edit.words.clone(),
+            &edit.proof_text,
+            font.clone(),
+            scale,
+        )
+    });
     if fixed.is_some() {
         ui.visuals_mut().selection.bg_fill = Color32::from_rgba_unmultiplied(55, 150, 234, 76);
     }
@@ -179,7 +353,7 @@ pub(super) fn inline_input(
         use egui::text::{CCursor, CCursorRange};
         let caret = if let Some(g) = &fixed {
             let row = &g.rows[0];
-            let right = if let Some((page, scale)) = proof
+            let right = if let Some((page, scale, ..)) = proof
                 && edit.words.len() == 1
             {
                 let [l, _, r, _] = page.words[edit.words.start].bounds;
@@ -191,7 +365,7 @@ pub(super) fn inline_input(
             row.char_at(x).clamp(offset, offset + count)
         } else {
             let token: String = edit.printed.chars().skip(offset).take(count).collect();
-            let galley = ui.fonts(|f| f.layout_no_wrap(token, font.clone(), INK));
+            let galley = ui.fonts(|f| f.layout_no_wrap(token, font.clone(), LIGHT.ink));
             offset
                 + galley
                     .cursor_from_pos(vec2(fraction * galley.size().x, galley.size().y / 2.))
@@ -207,22 +381,20 @@ pub(super) fn inline_input(
     let commit_key =
         !edit.composing && !ui.input(|i| i.events.iter().any(|v| matches!(v, egui::Event::Ime(_))));
     let mut candidate = crate::app::writing::candidate(ui, id, edit.composing, &edit.text);
-    let original = &edit.proof_text;
+    let mask = ui.painter().add(egui::Shape::Noop);
+    let mut background = egui::Shape::Noop;
     let mut layout = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
         let text = text.as_str();
-        if let Some(g) = &fixed
-            && text == original
-        {
-            return g.clone();
+        if let (Some(g), Some((_, _, line, texture))) = (&fixed, proof) {
+            if text == g.text() {
+                background = egui::Shape::Noop;
+                return g.clone();
+            }
+            let (galley, shape) = line.draft(ui, texture, g, text);
+            background = shape;
+            return galley;
         }
-        let color = if !edit.docked && text == original {
-            Color32::TRANSPARENT
-        } else if edit.docked {
-            ui.visuals().text_color()
-        } else {
-            Color32::BLACK
-        };
-        ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), color))
+        ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), ui.visuals().text_color()))
     };
     let text = candidate.as_mut().map_or(&mut edit.text, |c| &mut c.text);
     let editor = egui::TextEdit::singleline(text)
@@ -233,6 +405,7 @@ pub(super) fn inline_input(
         .return_key(None)
         .desired_width(width);
     let out = crate::app::writing::show_editor(ui, id, opening.is_some(), editor);
+    ui.painter().set(mask, background);
 
     if let Some(c) = candidate {
         ui.data_mut(|d| d.insert_temp(id, c));

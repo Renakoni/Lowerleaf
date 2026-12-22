@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
+mod count;
 mod editor;
 mod i18n;
 #[cfg(windows)]
@@ -35,9 +36,13 @@ fn software(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
 }
 
 fn main() -> eframe::Result<()> {
+    let file = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    #[cfg(windows)]
+    let projects = file.as_deref() == Some(std::path::Path::new("--overleaf"));
+    #[cfg(not(windows))]
+    let projects = false;
     // The window and graphics context can start while TeX Live locates the fonts.
     std::thread::spawn(app::fonts);
-    let file = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     let icon = image::load_from_memory(include_bytes!("../assets/lowerleaf.ico"))
         .expect("bundled icon")
         .into_rgba8();
@@ -51,7 +56,11 @@ fn main() -> eframe::Result<()> {
             .iter()
             .any(|key| std::env::var_os(key).is_some_and(|s| !s.is_empty())),
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1400., 840.])
+            .with_inner_size(if projects {
+                [840., 560.]
+            } else {
+                [1400., 840.]
+            })
             .with_icon(eframe::egui::IconData {
                 width: icon.width(),
                 height: icon.height(),
@@ -63,7 +72,20 @@ fn main() -> eframe::Result<()> {
     };
     let prefs = app::Preferences::load();
     let run = |options| {
-        let launch = app::App::launch(file.clone(), prefs.clone());
+        let entry = file.clone().map(|path| {
+            if path.as_os_str() == "--template" {
+                let mut args = std::env::args_os()
+                    .skip(2)
+                    .map(|arg| arg.to_string_lossy().into_owned());
+                return app::Next::Template(args.next().unwrap_or_default(), args.next());
+            }
+            #[cfg(windows)]
+            if projects {
+                return app::Next::Projects;
+            }
+            app::App::open_action(path)
+        });
+        let launch = app::App::launch(entry, prefs.clone());
         eframe::run_native(
             "Lowerleaf",
             options,

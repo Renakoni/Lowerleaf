@@ -10,7 +10,20 @@ use anyhow::Result;
 use eframe::egui::{self, Color32, Rect, Sense, Vec2, pos2, vec2};
 use std::{sync::Arc, time::Duration};
 
-const GAP: f32 = 2.;
+const GAP: f32 = 4.;
+
+// An editable sheet always represents white paper, including during preedit.
+fn paper_ink(ui: &mut egui::Ui) {
+    if ui.visuals().dark_mode {
+        *ui.visuals_mut() = ui.ctx().style_of(egui::Theme::Light).visuals.clone();
+    }
+}
+
+fn sheet(ui: &egui::Ui, rect: Rect) {
+    let edge = egui::Stroke::new(1_f32, crate::app::theme::colors(ui).border);
+    ui.painter()
+        .rect(rect, 0., Color32::WHITE, edge, egui::StrokeKind::Outside);
+}
 
 fn scroll_area(ui: &egui::Ui, e: &Editor) -> (egui::Id, egui::ScrollArea) {
     let id = ui.make_persistent_id(("paper-scroll", &e.root, &e.main));
@@ -30,6 +43,7 @@ pub(super) fn first_page(
     paper: Vec2,
     paint: impl FnOnce(&mut egui::Ui, &mut Editor, Rect),
 ) {
+    ui.shrink_clip_rect(ui.available_rect_before_wrap());
     let available = ui.available_size();
     let pointer = zoom.wheel(ui, |_| paper);
     let width = zoom.width(paper, available);
@@ -57,8 +71,11 @@ pub(super) fn first_page(
                 },
             )
         });
+        paper_ink(ui);
         ui.set_min_size(size);
-        paint(ui, e, page.translate(ui.max_rect().min.to_vec2()));
+        let rect = page.translate(ui.max_rect().min.to_vec2());
+        sheet(ui, rect);
+        paint(ui, e, rect);
     });
 }
 
@@ -133,6 +150,7 @@ pub(super) fn show(
     format: Option<Format>,
     notes: &mut Review,
 ) -> Result<()> {
+    ui.shrink_clip_rect(ui.available_rect_before_wrap());
     let available = ui.available_size();
     let (id, mut scroll) = scroll_area(ui, e);
     let anchor_id = id.with("position");
@@ -214,6 +232,7 @@ pub(super) fn show(
 
     scroll
         .show_viewport(ui, |ui, viewport| {
+            paper_ink(ui);
             let origin = ui.max_rect().min;
             ui.set_min_size(vec2(width, height));
             let page_at = |y| {
@@ -340,14 +359,7 @@ pub(super) fn show(
                 let rect = Rect::from_min_size(whole.min, vec2(paper.width, paper.height));
                 let ui = &mut ui.new_child(egui::UiBuilder::new().id_salt(i).max_rect(whole));
                 let response = ui.interact(whole, ui.id().with("page"), Sense::click());
-                if i > 0 {
-                    ui.painter().hline(
-                        whole.x_range(),
-                        whole.top() - GAP / 2.,
-                        (1., Color32::from_gray(215)),
-                    );
-                }
-                ui.painter().rect_filled(whole, 0., Color32::WHITE);
+                sheet(ui, whole);
                 if e.is_typst()
                     && let Some(texture) = e.typst_page(i)
                 {

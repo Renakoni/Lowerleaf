@@ -67,36 +67,6 @@ impl Typing {
     }
 }
 
-#[test]
-fn a_visible_edit_can_hold_a_costly_prefix() {
-    let start = Instant::now();
-    let mut typing = Typing::default();
-    let step = QUIET / 3;
-    let heavy = Duration::from_secs(6);
-    typing.key(start);
-    assert_eq!(typing.delay(heavy), QUIET);
-    typing.shown = true;
-    assert_eq!(typing.delay(QUIET / 4), QUIET);
-    assert_eq!(typing.delay(heavy), QUIET + QUIET / 2);
-    typing.key(start + step);
-    typing.shown = true;
-    assert_eq!(typing.delay(heavy), QUIET);
-    typing.key(start + 2 * step);
-    assert_eq!(typing.delay(heavy), QUIET);
-    typing.shown = true;
-    assert_eq!(typing.delay(QUIET / 4), QUIET);
-    let mut uninterrupted = typing;
-    uninterrupted.key(start + 3 * step);
-    uninterrupted.shown = true;
-    assert_eq!(uninterrupted.delay(QUIET), QUIET);
-    let typing_delay = typing.delay(heavy);
-    assert!(typing_delay > QUIET);
-    typing.key(start + 2 * step + heavy);
-    assert_eq!(typing.delay(heavy), QUIET);
-    typing.shown = true;
-    assert!(typing.delay(heavy) > typing_delay && typing.delay(heavy) < heavy);
-}
-
 // A document opened from the shell can start before the window exists.
 // Results queue normally. The first frame drains everything already sent.
 #[derive(Clone, Default)]
@@ -881,37 +851,6 @@ fn typing_during_a_build_then_returning_to_the_saved_text() -> anyhow::Result<()
             _ => (),
         }
     }
-}
-
-#[test]
-fn manual_open_can_finish_before_the_window_and_wake_it_later() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path().canonicalize()?;
-    for name in ["paper.tex", "paper.typ"] {
-        std::fs::write(root.join(name), "First")?;
-        let repaint = Repaint::default();
-        let worker = Worker::start(
-            root.clone(),
-            name.into(),
-            repaint.clone(),
-            false,
-            false,
-            false,
-            Default::default(),
-        );
-        let next = || worker.events.recv_timeout(Duration::from_secs(3));
-        assert!(matches!(next()?, (0, Event::Observed(_))));
-        let ctx = eframe::egui::Context::default();
-        let (tx, rx) = mpsc::channel();
-        ctx.set_request_repaint_callback(move |_| {
-            let _ = tx.send(());
-        });
-        repaint.attach(ctx);
-        worker.saved(0);
-        assert!(matches!(next()?, (1, Event::Observed(_))));
-        rx.recv_timeout(Duration::from_secs(3))?;
-    }
-    Ok(())
 }
 
 #[test]

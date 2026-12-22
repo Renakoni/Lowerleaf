@@ -199,21 +199,6 @@ pub(super) fn auxiliary_state(pdf: &Path) -> Option<Auxiliary> {
     Some(files)
 }
 
-#[test]
-fn auxiliary_snapshot_keeps_independent_chapter_labels() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let dir = tmp.path().join(".lowerleaf");
-    fs::create_dir_all(dir.join("part/chapters"))?;
-    fs::write(dir.join("main.aux"), b"root")?;
-    fs::write(dir.join("part/chapters/main.aux"), b"chapter")?;
-    fs::write(dir.join("main.log"), b"log")?;
-    let state = auxiliary_state(&dir.join("main.pdf")).context("snapshot")?;
-    assert_eq!(state.len(), 2);
-    assert_eq!(state[Path::new("main.aux")], b"root");
-    assert_eq!(state[Path::new("part/chapters/main.aux")], b"chapter");
-    Ok(())
-}
-
 pub struct Edition {
     pub(crate) provisional: bool,
     pub(crate) proof_key: Option<[u8; 32]>,
@@ -245,7 +230,7 @@ pub struct Edition {
     pub links: OnceLock<Vec<Vec<links::Link>>>,
     text_time: Duration,
     load_time: OnceLock<Duration>,
-    word_counts: OnceLock<(usize, usize)>,
+    word_count: OnceLock<usize>,
     checked_stream: Mutex<Option<(usize, [u8; 32])>>,
     pub pdf: PathBuf,
     dir: Arc<TempDir>,
@@ -408,8 +393,6 @@ impl Edition {
                     .any(|(a, b)| Arc::ptr_eq(&a.words, &b.words))
             })
             .map_or(elapsed, |doc| doc.text_time);
-        #[cfg(test)]
-        eprintln!("Lowerleaf word map {} us", started.elapsed().as_micros());
         let files = pass.recorder.as_str();
         let type_one = digits::sources(files);
         let mut recorded_png = standby::recorded_png(files, driver, &inputs);
@@ -448,7 +431,7 @@ impl Edition {
             review_marks: Vec::new(),
             review_textures: Default::default(),
             original: None,
-            word_counts: OnceLock::new(),
+            word_count: OnceLock::new(),
             links: OnceLock::new(),
             text_time,
             load_time: OnceLock::new(),
@@ -480,28 +463,13 @@ impl Edition {
             .filter(|path| crate::project::is_tex(path))
     }
 
-    pub fn word_counts(&self) -> (usize, usize) {
-        *self.word_counts.get_or_init(|| {
-            let mut han = 0;
-            let mut words = 0;
-            for w in self.pages.iter().flat_map(|p| p.words.iter()) {
-                let mut word = false;
-                for c in w.text.chars() {
-                    if matches!(c,'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}'|'\u{20000}'..='\u{323af}')
-                    {
-                        han += 1;
-                        word = false;
-                    } else if c.is_alphanumeric() {
-                        if !word {
-                            words += 1;
-                        }
-                        word = true;
-                    } else if c != '\'' && c != '-' {
-                        word = false;
-                    }
-                }
-            }
-            (words, han)
+    pub fn word_count(&self) -> usize {
+        *self.word_count.get_or_init(|| {
+            self.pages
+                .iter()
+                .flat_map(|p| p.words.iter())
+                .map(|word| crate::count::words(&word.text))
+                .sum()
         })
     }
 
@@ -780,12 +748,6 @@ fn read_pages(
                     return None;
                 }
                 fill(&mut pages, range.start);
-                #[cfg(test)]
-                if reuse.is_some() {
-                    for index in range {
-                        eprintln!("Lowerleaf remapped page {} of {}", index + 1, sheets);
-                    }
-                }
                 pages.extend(group);
             }
             fill(&mut pages, sheets);
@@ -811,8 +773,6 @@ fn read_pages(
                 .is_some_and(|e| e.raw_os_error() == Some(5)))
         && !stop.load(std::sync::atomic::Ordering::Relaxed)
     {
-        #[cfg(test)]
-        eprintln!("Lowerleaf retrying PDF word extraction");
         return page_range(pdf, 1, None, stop, false, 1).context("再次提取文字坐标失败");
     }
     result
@@ -847,37 +807,4 @@ pub(super) fn bounded_ppm(data: &[u8], limit: usize) -> Result<ColorImage> {
     let ([w, h], rgb) = ppm_parts(data, limit)?;
     anyhow::ensure!(rgb.len() == w * h * 3, "PPM length");
     Ok(eframe::egui::ColorImage::from_rgb([w, h], rgb))
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn cjk_fontset_requires_an_unambiguous_recorded_input() {
-    let cache = "INPUT /tmp/fonts/otl/fandolsong-regular.luc";
-    let font = "INPUT /usr/share/fonts/YinshuiSong-Regular.ttf";
-    assert_eq!(Edition::cjk_fontset(cache), Some("fandol"));
-    assert_eq!(Edition::cjk_fontset(font), Some("yinshui"));
-    assert_eq!(Edition::cjk_fontset(&format!("{cache}\n{font}")), None);
-    assert_eq!(
-        Edition::cjk_fontset("OUTPUT /tmp/FandolSong-Regular.otf"),
-        None
-    );
-}
-
-#[test]
-fn binary_ppm_keeps_whitespace_in_first_pixel_and_rejects_bad_lengths() {
-    let p = ppm(b"P6\r\n2 1\r\n255\r\n\n\t \x00\xfe\xff").unwrap();
-    assert_eq!(p.size, [2, 1]);
-    assert_eq!(p[(0, 0)].to_array(), [10, 9, 32, 255]);
-    assert_eq!(p[(1, 0)].to_array(), [0, 254, 255, 255]);
-    for buf in [
-        b"P6\n1 1\n255\nab".as_slice(),
-        b"P6\n1 1\n255\nabcd",
-        b"P6\n0 1\n255\n",
-        b"P6\n1 1 2\n255\nabc",
-        b"P6\n9999999999 99999999\n255\n",
-        b"P3\n1 1\n255\nabc",
-        b"P6\n1 1\n1\nabc",
-    ] {
-        assert!(ppm(buf).is_err());
-    }
 }

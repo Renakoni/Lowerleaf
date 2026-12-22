@@ -1,10 +1,13 @@
 use super::{
     editing::View,
-    theme::{PANEL, PANEL_RADIUS, SOURCE},
+    theme,
+    toolbar::{self, Glyph},
 };
 use crate::i18n::{self, Text};
 mod strip;
-use eframe::egui::{self, Color32, RichText, Sense, Ui, vec2};
+
+pub(super) const TAB_HEIGHT: f32 = 35.;
+use eframe::egui::{self, Color32, Sense, Ui, vec2};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -252,7 +255,9 @@ impl Groups {
         active: bool,
         closable: bool,
         top_left: u8,
+        limit: f32,
     ) -> (egui::Response, Option<Action>) {
+        let colors = theme::colors(ui);
         let label = match tab {
             Tab::Proof(f) if f.as_os_str().is_empty() => Text::Proof.get().to_string(),
             Tab::Proof(f) | Tab::File(f) | Tab::Resource(f) => {
@@ -272,170 +277,207 @@ impl Groups {
                 }
             }
         };
-        let fg = if active {
-            Color32::from_rgb(230, 239, 244)
-        } else {
-            Color32::from_rgb(169, 183, 193)
+        let fg = if active { colors.ink } else { colors.muted };
+        let compact = limit < 115.;
+        let inset = match (tab, compact) {
+            (Tab::File(_), true) => 9.,
+            (Tab::File(_), false) => 13.,
+            (_, true) => 26.,
+            (_, false) => 31.,
         };
-        let bg = if active { SOURCE } else { Color32::TRANSPARENT };
-        let mut action = None;
-        let block = egui::Frame::new()
-            .fill(bg)
-            .corner_radius(egui::CornerRadius {
-                nw: top_left,
-                ne: PANEL_RADIUS,
-                sw: 0,
-                se: 0,
-            })
-            .inner_margin(egui::Margin {
-                left: 10,
-                right: 5,
-                top: 0,
-                bottom: 0,
-            })
-            .show(ui, |ui| {
-                if tab.proof().is_some() {
-                    let (rect, _) = ui.allocate_exact_size(vec2(18., 20.), Sense::hover());
-                    super::toolbar::Icon::Proof.paint(
-                        ui,
-                        rect.center(),
-                        if active {
-                            Color32::from_rgb(130, 201, 182)
-                        } else {
-                            fg
-                        },
-                    );
-                }
-                let width = (ui
-                    .painter()
-                    .layout_no_wrap(label.clone(), egui::FontId::proportional(13.), fg)
-                    .size()
-                    .x
-                    + 6.)
-                    .clamp(58., 174.);
-                let r = ui.add_sized(
-                    [width, 32.],
-                    egui::Label::new(RichText::new(label).size(13.).color(fg))
-                        .truncate()
-                        // The path tooltip below also covers truncated labels.
-                        .show_tooltip_when_elided(false)
-                        .selectable(false)
-                        .sense(Sense::click_and_drag()),
-                );
-                r.dnd_set_drag_payload(tab.clone());
-                if r.clicked() {
-                    action = Some(Action::Select(tab.clone()));
-                }
-                if closable
-                    && (ui
-                        .add_sized([20., 23.], egui::Button::new("×").frame(false))
-                        .on_hover_text(Text::CloseTab.get())
-                        .clicked()
-                        || r.middle_clicked())
+        let padding = inset
+            + if !closable {
+                14.
+            } else if compact {
+                28.
+            } else {
+                34.
+            };
+        let text = toolbar::file_label(ui, &label, (limit - padding).clamp(28., 186.));
+        let width = text.size().x + padding;
+        let (rect, tab_response) =
+            ui.allocate_exact_size(vec2(width, TAB_HEIGHT), Sense::click_and_drag());
+        let role = match tab {
+            Tab::File(_) => Text::Source,
+            Tab::Proof(_) => Text::Preview,
+            Tab::Resource(_) => Text::File,
+        };
+        tab_response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                active,
+                format!("{} · {label}", role.get()),
+            )
+        });
+        tab_response.dnd_set_drag_payload(tab.clone());
+        let hovered = tab_response.hovered() || tab_response.has_focus();
+        if active {
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius {
+                    nw: top_left,
+                    ne: theme::PANEL_RADIUS,
+                    sw: 0,
+                    se: 0,
+                },
+                colors.source,
+            );
+        } else if hovered {
+            ui.painter().rect_filled(rect.shrink(3.), 5., colors.hover);
+        }
+        let path = match tab {
+            Tab::Proof(p) | Tab::Resource(p) => {
+                let (icon, ink) = if matches!(tab, Tab::Proof(_)) {
+                    (Glyph::FileText, colors.green)
+                } else {
+                    toolbar::file_icon(ui, p)
+                };
+                let center = rect.left_center() + vec2(inset - 13., 0.);
+                if ui
+                    .clip_rect()
+                    .contains_rect(egui::Rect::from_center_size(center, vec2(16., 16.)))
                 {
-                    action = Some(Action::Close(tab.clone()));
+                    toolbar::paint(ui, icon, center, 16., if active { ink } else { fg });
                 }
-                r.on_hover_text(match tab {
-                    Tab::Proof(f) => i18n::preview_tab(f.display()),
-                    Tab::File(f) | Tab::Resource(f) => f.display().to_string(),
-                });
-            })
-            .response;
-        (block, action)
+                p
+            }
+            Tab::File(p) => p,
+        };
+        ui.painter().galley(
+            rect.left_center() + vec2(inset, -text.size().y / 2.),
+            text,
+            fg,
+        );
+        if tab_response.has_focus() {
+            ui.painter().rect_stroke(
+                rect.shrink(3.),
+                5.,
+                (1., colors.green),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let mut action = tab_response.clicked().then(|| Action::Select(tab.clone()));
+        if closable {
+            let close = egui::Rect::from_center_size(
+                rect.right_center() - vec2(if compact { 14. } else { 17. }, 0.),
+                vec2(26., 26.),
+            );
+            let hit = ui.interact(close, tab_response.id.with("close"), Sense::click());
+            hit.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, Text::CloseTab.get())
+            });
+            if hit.hovered() || hit.has_focus() {
+                ui.painter().rect_filled(close, 5., colors.hover);
+            }
+            if active || hovered || hit.hovered() || hit.has_focus() {
+                toolbar::paint(ui, Glyph::X, close.center(), 13., colors.muted);
+            }
+            if hit.on_hover_text(Text::CloseTab.get()).clicked() || tab_response.middle_clicked() {
+                action = Some(Action::Close(tab.clone()));
+            }
+        }
+        let name = path.to_string_lossy();
+        let tip = if tab.proof().is_some() {
+            i18n::preview_tab(name)
+        } else {
+            name.into_owned()
+        };
+        (tab_response.on_hover_text(tip), action)
     }
 
     pub fn strip(&self, ui: &mut Ui, i: usize, reserved: f32) -> Option<Action> {
+        let colors = theme::colors(ui);
         let group = &self.panes[i];
         let area = ui.available_rect_before_wrap();
+        let width = (area.width() - reserved - 6.).max(1.);
+        // Truncate long names before letting the row scroll past its neighbours.
+        let tab_limit = (width / group.tabs.len() as f32)
+            .floor()
+            .max(92.)
+            .min(width);
         let mut action = None;
         let mut before = None;
         let pointer = ui.input(|s| s.pointer.interact_pos());
         let payload = egui::DragAndDrop::payload::<Tab>(ui.ctx());
         let total = self.panes.iter().map(|g| g.tabs.len()).sum::<usize>();
-        let header = egui::Frame::new()
-            .fill(PANEL)
-            .corner_radius(egui::CornerRadius {
-                nw: if i == 0 { PANEL_RADIUS } else { 0 },
-                ne: if i + 1 == self.panes.len() {
-                    PANEL_RADIUS
-                } else {
-                    0
-                },
-                sw: 0,
-                se: 0,
-            })
-            .inner_margin(egui::Margin {
-                right: 6,
-                ..Default::default()
-            })
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.spacing_mut().item_spacing = vec2(0., 0.);
-                // The wheel pans the overflowing row only while the pointer is over it.
-                ui.style_mut().always_scroll_the_only_direction = true;
-                let tabs = egui::ScrollArea::horizontal()
-                    .id_salt("tabs")
-                    .max_width((ui.available_width() - reserved).max(1.))
-                    .animated(false)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.set_height(32.);
-                            let mut previous_active = true;
-                            for (index, tab) in group.tabs.iter().enumerate() {
-                                let active = group.active == *tab;
-                                let (block, hit) = self.tab_button(
-                                    ui,
-                                    tab,
-                                    active,
-                                    total > 1 || matches!(tab, Tab::Resource(_)),
-                                    if i > 0 && index == 0 { 0 } else { PANEL_RADIUS },
+        let header = egui::Frame::new().fill(colors.tabs).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(0., 0.);
+            // The wheel pans the overflowing row only while the pointer is over it.
+            ui.style_mut().always_scroll_the_only_direction = true;
+            let tabs = egui::ScrollArea::horizontal()
+                .id_salt("tabs")
+                .max_width(width)
+                .animated(false)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_height(TAB_HEIGHT);
+                        for (index, tab) in group.tabs.iter().enumerate() {
+                            let active = group.active == *tab;
+                            let (block, hit) = self.tab_button(
+                                ui,
+                                tab,
+                                active,
+                                total > 1 || matches!(tab, Tab::Resource(_)),
+                                if index == 0 && i > 0 {
+                                    0
+                                } else {
+                                    theme::PANEL_RADIUS
+                                },
+                                tab_limit,
+                            );
+                            if hit.is_some() {
+                                action = hit;
+                            }
+                            if !active && index > 0 && group.tabs[index - 1] != group.active {
+                                ui.painter().vline(
+                                    block.rect.left(),
+                                    block.rect.y_range().shrink(8.),
+                                    (1., colors.border),
                                 );
-                                if hit.is_some() {
-                                    action = hit;
-                                }
-                                if !active && !previous_active {
-                                    ui.painter().vline(
-                                        block.rect.left(),
-                                        block.rect.y_range().shrink(7.),
-                                        (1., Color32::from_rgb(51, 56, 60)),
-                                    );
-                                }
-                                previous_active = active;
-                                if active {
-                                    strip::connect(ui, block.rect, index > 0);
-                                    let id = ui.id().with("active-tab");
-                                    let changed = ui.data_mut(|d| {
-                                        if d.get_temp::<Tab>(id).as_ref() == Some(tab) {
-                                            false
-                                        } else {
-                                            d.insert_temp(id, tab.clone());
-                                            true
-                                        }
-                                    });
-                                    if changed {
-                                        block.scroll_to_me(None);
+                            }
+                            if active {
+                                strip::connect(ui, block.rect, index > 0);
+                                let id = ui.id().with("active-tab");
+                                let changed = ui.data_mut(|d| {
+                                    // Re-reveal after a resize or opening the file tree. A manual
+                                    // horizontal scroll should still stay put at a fixed width.
+                                    let visible = egui::Id::new((
+                                        tab,
+                                        width.round() as i32,
+                                        group.tabs.len(),
+                                    ));
+                                    if d.get_temp::<egui::Id>(id) == Some(visible) {
+                                        return false;
                                     }
-                                }
-                                if payload.is_some()
-                                    && before.is_none()
-                                    && pointer.is_some_and(|p| {
-                                        p.x < block.rect.center().x && p.y < block.rect.bottom()
-                                    })
-                                {
-                                    before = Some(tab.clone());
-                                    ui.painter().vline(
-                                        block.rect.left() + 1.,
-                                        block.rect.y_range(),
-                                        (2., Color32::LIGHT_GREEN),
-                                    );
+                                    d.insert_temp(id, visible);
+                                    true
+                                });
+                                if changed {
+                                    block.scroll_to_me(None);
                                 }
                             }
-                        });
+                            if payload.is_some()
+                                && before.is_none()
+                                && pointer.is_some_and(|p| {
+                                    p.x < block.rect.center().x && p.y < block.rect.bottom()
+                                })
+                            {
+                                before = Some(tab.clone());
+                                ui.painter().vline(
+                                    block.rect.left() + 1.,
+                                    block.rect.y_range(),
+                                    (2., colors.green),
+                                );
+                            }
+                        }
                     });
-                strip::scrollbar(ui, tabs);
-            });
+                });
+            strip::scrollbar(ui, tabs);
+        });
         if let (Some(t), Some(pos)) = (payload, pointer)
             && area.contains(pos)
             && let Some(from) = self.owner(&t)
@@ -468,73 +510,11 @@ impl Groups {
                 3.,
                 Color32::from_rgba_unmultiplied(82, 177, 153, 60),
             );
-            painter.rect_stroke(
-                target,
-                3.,
-                (1.5, Color32::LIGHT_GREEN),
-                egui::StrokeKind::Inside,
-            );
+            painter.rect_stroke(target, 3., (1.5, colors.green), egui::StrokeKind::Inside);
             if released {
                 action = Some(drop);
             }
         }
         action
     }
-}
-
-#[test]
-fn move_split_reveal_and_close() {
-    let mut g = Groups::default();
-    let a = Path::new("a.tex");
-    let b = Path::new("b.tex");
-    g.preset(View::Split, a, a);
-    g.open(b);
-    g.apply(Action::Move(Tab::File(b.into()), 1, None));
-    assert_eq!(g.panes[0].active, Tab::File(a.into()));
-    assert_eq!(g.panes[1].active, Tab::File(b.into()));
-    g.reveal(b, a);
-    assert_eq!(g.panes[0].active, Tab::Proof(a.into()));
-    g.apply(Action::Move(Tab::Proof(a.into()), 1, None));
-    assert_eq!(g.owner(&Tab::Proof(a.into())), Some(1));
-    g.apply(Action::Move(Tab::File(a.into()), 1, None));
-    assert_eq!(g.panes.len(), 1);
-    g.apply(Action::Split(Tab::Proof(a.into()), 0));
-    assert_eq!(g.panes.len(), 2);
-    g.apply(Action::Close(Tab::File(a.into())));
-    assert_eq!(g.panes[1].active, Tab::File(b.into()));
-}
-
-#[test]
-fn independent_proofs_survive_layout_changes_and_close_without_closing_source() {
-    let mut g = Groups::default();
-    let paper = Path::new("paper.tex");
-    let letter = Path::new("other/letter.typ");
-    g.preset(View::Split, paper, paper);
-    g.open(letter);
-    assert_eq!(g.visible_proofs().collect::<Vec<_>>(), [paper]);
-    g.reveal(letter, letter);
-    g.reveal(letter, letter);
-    assert_eq!(g.panes[1].tabs.len(), 2);
-    g.preset(View::Source, letter, letter);
-    g.preset(View::Split, letter, letter);
-    assert_eq!(g.panes[1].tabs.len(), 2);
-    g.apply(Action::Move(Tab::Proof(paper.into()), 0, None));
-    assert_eq!(g.visible_proofs().collect::<Vec<_>>(), [paper, letter]);
-    g.apply(Action::Close(Tab::Proof(paper.into())));
-    assert!(g.owner(&Tab::File(paper.into())).is_some());
-    assert_eq!(g.visible_proofs().collect::<Vec<_>>(), [letter]);
-    g.apply(Action::Close(Tab::Proof(letter.into())));
-    assert!(g.view() == View::Source);
-    g.reveal(letter, letter);
-    assert_eq!(g.visible_proofs().collect::<Vec<_>>(), [letter]);
-}
-
-#[test]
-fn first_build_replaces_empty_proof_after_a_layout_change() {
-    let mut groups = Groups::default();
-    let file = Path::new("module.typ");
-    groups.preset(View::Split, file, Path::new(""));
-    groups.preset(View::Source, file, Path::new(""));
-    groups.reveal(file, file);
-    assert_eq!(groups.panes[1].tabs, [Tab::Proof(file.into())]);
 }

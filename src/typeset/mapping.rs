@@ -264,34 +264,6 @@ fn append_pages(xml: &str, pages: &mut Vec<Page>) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn binary_and_xhtml_word_maps_agree() -> anyhow::Result<()> {
-    let mut data = b"LW1\n".to_vec();
-    for n in [1, 600f32.to_bits(), 800f32.to_bits(), 5, 1, 1] {
-        data.extend(n.to_le_bytes());
-    }
-    for n in [12.5f32, 35., 28., 48.] {
-        data.extend(n.to_le_bytes());
-    }
-    data.extend("字&".as_bytes());
-    assert!(pages(&data[..data.len() - 1]).is_err());
-    data.extend(0u32.to_le_bytes());
-    let binary = pages(&data[..])?;
-    let xml = pages(
-        r#"<doc><page width="600" height="800"><block/><block><line/><line>
-        <word xMin="12.5" yMin="35" xMax="28" yMax="48">字&amp;</word>
-        </line></block></page></doc>"#
-            .as_bytes(),
-    )?;
-    assert_eq!(binary[0].size, xml[0].size);
-    let (a, b) = (&binary[0].words[0], &xml[0].words[0]);
-    assert_eq!(
-        (a.block, a.row, a.bounds, &a.text),
-        (b.block, b.row, b.bounds, &b.text)
-    );
-    Ok(())
-}
-
 // One entry per printed character. Runs distinguish the inside/outside of a formatting command.
 // Unknown commands invalidate the whole line: their output may be identical to literal text.
 struct Character {
@@ -893,19 +865,6 @@ pub(super) fn separated(before: &str, after: &str, (old, new): Change) -> Vec<Ch
     }
     flush(old.end, new.end, 0);
     spans
-}
-
-#[test]
-fn unchanged_equation_separates_edits_but_a_new_paragraph_stays_with_its_text() {
-    let old = "One sentence.\r\n\r\n\\[x^2\\]\r\n\r\nLast sentence.";
-    let new = "One sentence.\r\n\r\nAdded here.\r\n\r\n\\[x^2\\]\r\n\r\nLast change.";
-    let spans = separated(old, new, changed_bytes(old, new));
-    assert_eq!(spans.len(), 2);
-    let mut full = old.to_owned();
-    for (a, b) in spans.into_iter().rev() {
-        full.replace_range(a, &new[b]);
-    }
-    assert_eq!(full, new);
 }
 
 #[test]

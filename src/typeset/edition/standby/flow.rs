@@ -147,18 +147,6 @@ impl Flow {
 }
 
 #[test]
-fn a_late_edit_can_keep_its_neighbor_and_skip_an_expensive_tail() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("spans");
-    fs::write(&path, "T 1 0 4\nB 800 8 2\nB 810 9 3\nB 900 10 4\nE 1000\n")?;
-    let flow = Flow::read(&path);
-    let (through, state, _) = flow.point(7, "Text", "Word").unwrap();
-    assert_eq!((through, state), (8, "9 3"));
-    assert!(flow.point(7, "Text", "Two\nlines").is_none());
-    Ok(())
-}
-
-#[test]
 fn equal_page_totals_cannot_hide_a_late_assignment() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("spans");

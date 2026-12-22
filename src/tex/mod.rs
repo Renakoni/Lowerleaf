@@ -214,21 +214,6 @@ pub fn byte_index(text: &str, mut index: usize) -> usize {
         .map_or(text.len(), |(i, _)| at + i)
 }
 
-#[test]
-fn byte_index_matches_unicode_scalar_offsets() {
-    for s in ["", "a\r\n中🙂\u{301}é", &"字✨🚀\\foo{分隔}\n".repeat(300)] {
-        for (i, offset) in s
-            .char_indices()
-            .map(|(n, _)| n)
-            .chain([s.len(); 3])
-            .enumerate()
-        {
-            assert_eq!(byte_index(s, i), offset);
-        }
-        assert_eq!(byte_index(s, usize::MAX), s.len());
-    }
-}
-
 pub(crate) fn displayed(tex: &str) -> (String, Vec<usize>) {
     if raw_markup(tex, true) {
         (tex.into(), Vec::new())

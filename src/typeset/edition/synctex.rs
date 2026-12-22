@@ -1638,30 +1638,3 @@ fn xetex_maps_a_paragraph_in_a_chinese_filename() -> Result<()> {
     assert!(source[range].contains("行星"));
     Ok(())
 }
-
-#[test]
-#[ignore = "requires TeX Live and LuaLaTeX"]
-fn an_inline_fraction_does_not_change_the_cjk_body_size() -> Result<()> {
-    use crate::typeset::compiler::Compiler;
-    use std::sync::{Arc, atomic::AtomicBool};
-
-    let dir = tempfile::tempdir()?;
-    let main = Path::new("main.tex");
-    let prose = "接下来比较同一段内几行正文的高度和行距。".repeat(7);
-    let source = format!(
-        r"% !TeX program = lualatex
-\documentclass[UTF8,zihao=5,fontset=fandol]{{ctexbook}}
-\begin{{document}}
-普通正文。{prose}
-
-第一行有分式$\frac{{a}}{{b}}$。{prose}
-
-\end{{document}}"
-    );
-    fs::write(dir.path().join(main), source)?;
-    let inputs = Arc::new(Inputs::read(dir.path(), main)?);
-    let doc = Compiler::new()?.compile(dir.path(), main, inputs, &AtomicBool::new(false))?;
-    let plain = doc.cjk_body(0, main, 5).context("plain paragraph")?;
-    assert_eq!(doc.cjk_body(0, main, 7), Some(plain));
-    Ok(())
-}

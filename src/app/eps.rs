@@ -62,14 +62,18 @@ impl Batch {
             return true;
         }
         let mut close = false;
-        let modal = egui::Modal::new("eps-figures".into()).show(ctx, |ui| {
+        let modal = crate::app::dialogs::dialog(ctx, "eps-figures").show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 52.).clamp(200., 420.));
             ui.heading(Text::BatchEps.get());
+            ui.add_space(7.);
             ui.label(Text::EpsSelection.get());
             ui.weak(Text::EpsOutput.get());
             ui.horizontal(|ui| {
                 for (label, value) in [(Text::SelectAll.get(), true), (Text::Clear.get(), false)] {
-                    if ui.button(label).clicked() {
+                    if ui
+                        .add(egui::Button::new(label).frame_when_inactive(false))
+                        .clicked()
+                    {
                         for (_, on) in &mut self.files {
                             *on = value;
                         }
@@ -78,7 +82,7 @@ impl Batch {
             });
             ui.separator();
             egui::ScrollArea::vertical()
-                .max_height((ctx.screen_rect().height() - 218.).clamp(64., 280.))
+                .max_height((ctx.screen_rect().height() - 274.).clamp(64., 280.))
                 .show(ui, |ui| {
                     for (path, on) in &mut self.files {
                         ui.checkbox(on, path.to_string_lossy().as_ref());
@@ -86,15 +90,20 @@ impl Batch {
                 });
             ui.separator();
             let count = self.files.iter().filter(|(_, on)| *on).count();
-            ui.horizontal(|ui| {
+            ui.add_space(8.);
+            super::theme::actions(ui, |ui| {
                 if ui
-                    .add_enabled(count > 0, egui::Button::new(i18n::convert_selected(count)))
-                    .clicked()
+                    .add_enabled_ui(count > 0, |ui| {
+                        super::theme::primary(ui, &i18n::convert_selected(count), 175.).clicked()
+                    })
+                    .inner
                 {
                     e.prepare_figures(self.selected());
                     close = true;
                 }
-                close |= ui.button(Text::Cancel.get()).clicked();
+                close |= ui
+                    .add_sized([86., 34.], egui::Button::new(Text::Cancel.get()))
+                    .clicked();
             });
         });
         close || modal.should_close()

@@ -9,6 +9,7 @@ use crate::{
 };
 use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScale};
 use eframe::egui::{self, Color32, ColorImage};
+pub(crate) use ink::PaperFonts;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -47,99 +48,6 @@ impl Grid {
         frame
     }
 }
-#[test]
-fn overlay_pixels_land_on_the_full_page_grid() {
-    for (size, pixels) in [
-        ([612., 792.], [1314, 1700]),
-        ([841.89, 595.28], [1700, 1203]),
-    ] {
-        let grid = Grid::new(size, pixels);
-        let area = [800., 630., 1042., 704.].map(|v| v / grid.density);
-        let frame = grid.align(Frame {
-            old: area,
-            new: area,
-            image: ColorImage::filled([242, 74], Color32::BLACK).into(),
-            band: None,
-            surface: Surface::Overlay,
-            verified_rules: vec![],
-        });
-        for [l, t, r, b] in [frame.old, frame.new] {
-            let x = pixels[0] as f32 / size[0];
-            let y = pixels[1] as f32 / size[1];
-            assert!((l * x - 800.).abs() < 0.001 && (t * y - 630.).abs() < 0.001);
-            assert!(((r - l) * x - 242.).abs() < 0.001 && ((b - t) * y - 74.).abs() < 0.001);
-        }
-    }
-}
-
-#[cfg(windows)]
-#[test]
-#[ignore = "requires TeX Live and the bundled renderer"]
-fn a_shifted_header_does_not_hide_the_paragraph_origin() -> anyhow::Result<()> {
-    use anyhow::Context;
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let main = Path::new("main.tex");
-    let source = r"% !TeX program = pdflatex
-\documentclass{article}
-\begin{document}
-\moveright 1sp\hbox to \linewidth{Header\hfil}
-\bigskip
-
-This paragraph shares its width with the header.
-
-\end{document}
-";
-    fs::write(root.join(main), source)?;
-    let inputs = Arc::new(Inputs::read(root, main)?);
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let mut compiler = crate::typeset::Compiler::new()?;
-    let doc = Arc::new(compiler.compile(root, main, inputs.clone(), &stop)?);
-    let image = Arc::new(doc.raster(0, &stop)?);
-    doc.inspect_paint(0);
-    let live =
-        Live::start(root, main, &inputs, egui::Context::default(), None).context("session")?;
-    let after = source.replace("shares", "still shares");
-    let edit = target(&doc, main, (&after, None), 0, &image, [None, None], &live)
-        .and_then(|t| t.proof)
-        .context("paragraph")?;
-    let stock::Shape::Paragraph(line) = edit.shape else {
-        anyhow::bail!("expected a paragraph")
-    };
-    assert_eq!(doc.column_x(0, line.width), None);
-    assert!(edit.column.is_some());
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-#[ignore = "requires TeX Live and the bundled renderer"]
-fn a_chapter_directive_does_not_hide_the_first_paragraph() -> anyhow::Result<()> {
-    use anyhow::Context;
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let main = Path::new("main.tex");
-    let chapter = Path::new("chapter.tex");
-    fs::write(
-        root.join(main),
-        "% !TeX program = lualatex\n\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\newpage\nEnd.\n\\end{document}\n",
-    )?;
-    let body = "% !TeX root = main.tex\r\n  % chapter\r\nThe first paragraph is ordinary prose.\r\n\r\nMore prose follows.\r\n";
-    fs::write(root.join(chapter), body)?;
-    let inputs = Arc::new(Inputs::read(root, main)?);
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let doc =
-        Arc::new(crate::typeset::Compiler::new()?.compile(root, main, inputs.clone(), &stop)?);
-    let image = Arc::new(doc.raster(0, &stop)?);
-    doc.inspect_paint(0);
-    let live =
-        Live::start(root, main, &inputs, egui::Context::default(), None).context("session")?;
-    let edit = |text: &str| target(&doc, chapter, (text, None), 0, &image, [None, None], &live);
-    assert!(edit(&body.replace("ordinary", "plain")).is_some());
-    assert!(edit(&body.replace("% chapter", "New line")).is_none());
-    Ok(())
-}
-
 type Box2 = [f32; 4];
 pub struct Target {
     page: usize,

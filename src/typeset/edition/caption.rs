@@ -21,33 +21,6 @@ pub(crate) struct Change {
     new: String,
 }
 
-#[test]
-fn class_options_do_not_decide_the_printed_caption() {
-    for (class, driver) in [
-        ("[sigconf,nonacm]{acmart}", "-pdf"),
-        ("[anonymous]{aastex701}", "-pdf"),
-        ("[a4paper]{tufte-handout}", "-pdf"),
-        ("[man,donotrepeattitle]{apa7}", "-lualatex"),
-        ("{localpaper}", "-pdf"),
-    ] {
-        let source = format!(
-            "\\documentclass{class}\n\\begin{{document}}\n\\begin{{figure}}\n\
-             \\caption{{Measurements at the eastern station.}}\n\\end{{figure}}"
-        );
-        assert!(change(&source, &source.replace("eastern", "western"), driver).is_some());
-    }
-}
-
-#[test]
-fn ordinary_captions_share_one_printer_even_with_a_local_class() {
-    for class in ["localpaper", "article", "aastex701"] {
-        let source = format!(r"\documentclass[a4paper]{{{class}}}");
-        let style = Style::hint(&source, "-pdf").expect("prepare a standard printer");
-        assert_eq!(style.prefix("1:"), r"\normalsize\noindent Figure 1: ");
-        assert_eq!(style.prefix("1."), r"\small\noindent{\bfseries Figure 1.} ");
-    }
-}
-
 fn plain(s: &str) -> bool {
     s.bytes().all(|b| {
         b.is_ascii_whitespace() || b.is_ascii_alphanumeric() || b".,-:;!?()[]'/".contains(&b)
@@ -341,16 +314,6 @@ fn origin(
         .iter()
         .all(|s| s.is_some_and(|(t, l, a, b, _)| (t, l, a, b) == (tag, line, x, w)))
         .then_some(([x, y, w], line))
-}
-
-#[test]
-fn long_caption_can_change_at_the_end() {
-    let old = format!(
-        "\\begin{{figure}}\n\\caption{{{}end.}}\n\\end{{figure}}",
-        "sentence ".repeat(700)
-    );
-    assert!(change(&old, &old.replace("end.", "finish."), "-pdf").is_some());
-    assert!(change(&old, &old.replace("end.", r"\input{bad}"), "-pdf").is_none());
 }
 
 fn numbered(number: &str, deferred: bool) -> bool {

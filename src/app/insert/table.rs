@@ -56,8 +56,10 @@ impl PaperTable {
         let mut done = false;
         let panel = ui.group(|ui| {
             ui.horizontal(|ui| {
-                ui.label(Text::Table.get());
-                done = ui.small_button(Text::Done.get()).clicked();
+                ui.label(crate::app::theme::title(Text::Table.get(), 14.));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    done = crate::app::theme::primary(ui, Text::Done.get(), 76.).clicked();
+                });
             });
             egui::ScrollArea::both()
                 .id_salt("current-table")
@@ -66,11 +68,14 @@ impl PaperTable {
                     egui::Grid::new(("paper-table", &e.root, &self.file, self.epoch, self.start))
                         .num_columns(self.cols)
                         .min_col_width(90.)
-                        .spacing([2., 2.])
+                        .spacing([4., 4.])
                         .show(ui, |ui| {
                             for (i, cell) in self.cells.iter_mut().enumerate() {
-                                let field =
-                                    ui.add(egui::TextEdit::singleline(cell).desired_width(90.));
+                                let field = ui.add(
+                                    egui::TextEdit::singleline(cell)
+                                        .desired_width(90.)
+                                        .margin(egui::Margin::symmetric(7, 6)),
+                                );
                                 if i == 0 && opening {
                                     field.request_focus();
                                 }

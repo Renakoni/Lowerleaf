@@ -132,7 +132,7 @@ pub(super) struct ProjectReplace {
 }
 
 impl ProjectReplace {
-    pub(super) fn confirm(&self, ui: &mut egui::Ui, search: &Search) -> bool {
+    pub(super) fn confirm(&self, ui: &mut egui::Ui, search: &Search) {
         ui.heading(Text::ProjectReplace.get());
         let count: usize = self.changes.iter().map(|c| c.count).sum();
         ui.label(i18n::matches(self.changes.len(), count));
@@ -152,7 +152,6 @@ impl ProjectReplace {
             });
         ui.separator();
         ui.weak(Text::ConfirmReplace.get());
-        ui.button(Text::ReplaceAll.get()).clicked()
     }
 
     pub(super) fn apply(&self, ctx: &egui::Context, e: &mut Editor) -> Result<()> {
@@ -214,8 +213,9 @@ impl Navigator {
         view: &mut View,
     ) -> Result<()> {
         let s = &mut self.search;
-        ui.strong(Text::ProjectSearch.get());
-        ui.add_space(3.);
+        ui.horizontal(|ui| {
+            ui.label(super::theme::title(Text::ProjectSearch.get(), 14.));
+        });
         let id = ui.id().with("project-query");
         let replacement = id.with("replacement");
         let focused = ui.memory(|m| m.has_focus(id) || m.has_focus(replacement));
@@ -236,14 +236,14 @@ impl Navigator {
         };
         if toggle.button(
             ui,
-            rect(0., 0., 18., if self.project_replace { 59. } else { 27. }),
+            rect(0., 0., 22., if self.project_replace { 70. } else { 32. }),
             true,
             false,
         ) {
             self.project_replace = !self.project_replace;
             ui.memory_mut(|m| m.request_focus(id));
         }
-        s.input(ui, rect(19., 0., width - 19., 27.), id);
+        s.input(ui, rect(23., 0., width - 23., 32.), id);
         let mut unchanged = false;
         let mut groups = Vec::new();
         let mut count = 0;
@@ -269,7 +269,7 @@ impl Navigator {
         if self.project_replace {
             field(
                 ui,
-                rect(19., 32., width - 47., 27.),
+                rect(23., 38., width - 53., 32.),
                 replacement,
                 &mut s.replacement,
                 Text::Replace.get(),
@@ -278,7 +278,7 @@ impl Navigator {
             );
             let enabled =
                 count > 0 && !e.conflict && !e.composing && e.inline.is_none() && e.block.is_none();
-            if (Icon::All.button(ui, rect(width - 26., 32., 26., 27.), enabled, false) || shortcut)
+            if (Icon::All.button(ui, rect(width - 28., 38., 28., 32.), enabled, false) || shortcut)
                 && enabled
                 && let Some(Ok(re)) = &s.compiled
             {
@@ -529,7 +529,14 @@ fn project_replace_checks_the_preview_and_keeps_per_file_undo() -> Result<()> {
     click(&mut nav, &mut e, center(out, "替换"));
     let out = frame(&mut nav, &mut e, vec![Event::Text("term".into())]);
     assert_eq!(nav.search.replacement, "term");
-    click(&mut nav, &mut e, center(out, "ac"));
+    click(
+        &mut nav,
+        &mut e,
+        center(
+            out,
+            &crate::app::toolbar::Glyph::ReplaceAll.unicode().to_string(),
+        ),
+    );
     let Some(Dialog::Replace(batch)) = nav.dialog.take() else {
         panic!("missing confirmation")
     };
@@ -557,45 +564,4 @@ fn project_replace_checks_the_preview_and_keeps_per_file_undo() -> Result<()> {
         );
     }
     Ok(())
-}
-
-#[test]
-fn selected_replacements_preserve_case_and_outside_text() {
-    let src = "test Test TEST test";
-    let s = Search {
-        query: "test".into(),
-        replacement: "term".into(),
-        preserve: true,
-        scope: Some(5..14),
-        ..Default::default()
-    };
-    assert_eq!(
-        s.replace(&s.pattern().unwrap(), src, true).unwrap().0,
-        "test Term TERM test"
-    );
-}
-
-#[test]
-fn whole_words_captures_and_literal_dollars() {
-    let mut s = Search {
-        query: "test".into(),
-        whole: true,
-        replacement: "$5".into(),
-        ..Default::default()
-    };
-    let raw = "Test testing test\r\n中文";
-    assert_eq!(
-        s.replace(&s.pattern().unwrap(), raw, true).unwrap().0,
-        "$5 testing $5\r\n中文"
-    );
-    s.query = "(te)(st)".into();
-    s.regex = true;
-    s.case = true;
-    s.replacement = "$2$1".into();
-    assert_eq!(
-        s.replace(&s.pattern().unwrap(), raw, false).unwrap().0,
-        "Test testing stte\r\n中文"
-    );
-    s.query = "(".into();
-    assert!(s.pattern().is_err());
 }

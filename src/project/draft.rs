@@ -11,8 +11,6 @@ use walkdir::WalkDir;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Template {
     Blank,
-    Article,
-    Notes,
     Typst,
 }
 
@@ -20,9 +18,7 @@ impl Template {
     pub fn source(self) -> std::borrow::Cow<'static, str> {
         let source = match self {
             Self::Typst => Text::TypstSource.get(),
-            Self::Blank => include_str!("../../templates/blank.tex"),
-            Self::Article => Text::ArticleSource.get(),
-            Self::Notes => Text::NotesSource.get(),
+            Self::Blank => include_str!("blank.tex"),
         };
         #[cfg(target_os = "linux")]
         if self != Self::Typst {
@@ -34,22 +30,6 @@ impl Template {
         }
         source.into()
     }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn new_documents_follow_the_installed_chinese_fonts() -> Result<()> {
-    for template in [Template::Blank, Template::Article, Template::Notes] {
-        let draft = Draft::new(template)?;
-        let source = fs::read_to_string(draft.entry)?;
-        assert_eq!(source, template.source());
-        assert!(source.contains("{ctex}") && !source.contains("fontset="));
-    }
-    if let Some(font) = crate::platform::linux::chinese_font() {
-        let source = Template::Typst.source();
-        assert!(source.contains(&serde_json::to_string(&font.family)?));
-    }
-    Ok(())
 }
 
 // The compiler can use a real directory before the author has named their document.
@@ -81,16 +61,41 @@ impl Draft {
     }
 
     pub fn from_archive(path: &Path) -> Result<Self> {
+        Self::read_archive(path, false)
+    }
+
+    pub(super) fn from_template(source: &Path, main: &Path, title: &str) -> Result<Self> {
         let storage = tempfile::tempdir()?;
-        unpack(path, storage.path())?;
+        let root = storage.path().canonicalize()?;
+        copy_tree(source, &root, true)?;
+        let entry = root.join(main).canonicalize()?;
+        ensure!(
+            entry.starts_with(&root) && entry.is_file(),
+            Text::NoManuscript.get()
+        );
+        Ok(Self {
+            _storage: storage,
+            root,
+            entry,
+            project_name: Some(super::overleaf::folder_name(title)),
+            blank: false,
+        })
+    }
+
+    pub(super) fn read_archive(path: &Path, overleaf: bool) -> Result<Self> {
+        let storage = tempfile::tempdir()?;
+        unpack(path, storage.path(), overleaf)?;
         let mut root = storage.path().canonicalize()?;
-        // Repositories and downloaded templates often wrap the entire project in a folder.
-        loop {
-            let entries = fs::read_dir(&root)?.collect::<io::Result<Vec<_>>>()?;
-            if entries.len() == 1 && entries[0].file_type()?.is_dir() {
-                root = entries[0].path();
-            } else {
-                break;
+        // Template repositories may wrap their contents. Overleaf paths are
+        // already relative to the project root, even for a single subfolder.
+        if !overleaf {
+            loop {
+                let entries = fs::read_dir(&root)?.collect::<io::Result<Vec<_>>>()?;
+                if entries.len() == 1 && entries[0].file_type()?.is_dir() {
+                    root = entries[0].path();
+                } else {
+                    break;
+                }
             }
         }
         let entry = choose_main(&root)?;
@@ -116,18 +121,33 @@ impl Draft {
             "请选择模板工作区以外的位置"
         );
         let staging = tempfile::tempdir_in(parent)?;
-        for e in WalkDir::new(&self.root).min_depth(1) {
-            let e = e?;
-            let dest = staging.path().join(e.path().strip_prefix(&self.root)?);
-            if e.file_type().is_dir() {
-                fs::create_dir(&dest)?;
-            } else if e.file_type().is_file() {
-                fs::copy(e.path(), dest)?;
-            }
-        }
+        copy_tree(&self.root, staging.path(), false)?;
         fs::rename(staging.path(), to).context("无法保存模板工程")?;
         Ok(to.join(self.entry.strip_prefix(&self.root)?))
     }
+}
+
+pub(super) fn copy_tree(root: &Path, dest: &Path, template: bool) -> Result<()> {
+    for entry in WalkDir::new(root)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|e| {
+            !template
+                || ![".lowerleaf", ".git"].iter().any(|name| {
+                    e.file_name()
+                        .eq_ignore_ascii_case(std::ffi::OsStr::new(name))
+                })
+        })
+    {
+        let entry = entry?;
+        let path = dest.join(entry.path().strip_prefix(root)?);
+        if entry.file_type().is_dir() {
+            fs::create_dir(&path)?;
+        } else if entry.file_type().is_file() {
+            fs::copy(entry.path(), path)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn export_project(root: &Path, main: &Path, target: &Path, archive: bool) -> Result<()> {
@@ -470,17 +490,35 @@ fn utf8_comments(data: &[u8]) -> Option<String> {
     Some(text.into_owned())
 }
 
-fn unpack(path: &Path, root: &Path) -> Result<()> {
+fn unpack(path: &Path, root: &Path, overleaf: bool) -> Result<()> {
     let mut archive = zip::ZipArchive::new(fs::File::open(path)?).context("无法读取 ZIP 模板")?;
+    if overleaf {
+        super::overleaf::check_size(&mut archive)?;
+    }
     #[cfg(windows)]
     let mut available = crate::platform::windows::free_space(root);
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
         let relative = entry.enclosed_name().context("ZIP 中含有不安全的路径")?;
+        // A plain ZIP never establishes authority to update a web project,
+        // even when a user zipped a previously linked folder by hand.
+        if relative
+            .file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case(std::ffi::OsStr::new(super::overleaf::MARKER)))
+            && relative
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|s| s.eq_ignore_ascii_case(std::ffi::OsStr::new(".lowerleaf")))
+        {
+            continue;
+        }
         if relative.components().any(|c| {
             c.as_os_str()
                 .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"))
                 || c.as_os_str() == "__MACOSX"
+                || overleaf
+                    && c.as_os_str()
+                        .eq_ignore_ascii_case(std::ffi::OsStr::new(".lowerleaf"))
         }) {
             continue;
         }
@@ -512,7 +550,9 @@ fn unpack(path: &Path, root: &Path) -> Result<()> {
         let written = io::copy(&mut entry.take(expected.saturating_add(1)), &mut out)?;
         ensure!(written == expected, "ZIP 中的文件长度与目录记录不符");
         drop(out);
-        if crate::project::is_tex(&target)
+        // Keep the original encoding of files that may be saved back to Overleaf.
+        if !overleaf
+            && crate::project::is_tex(&target)
             && let Some(text) = utf8_comments(&fs::read(&target)?)
         {
             fs::write(&target, text)?;

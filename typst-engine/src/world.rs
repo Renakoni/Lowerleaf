@@ -85,21 +85,24 @@ pub struct Project {
     network: Arc<Network>,
 }
 
+// Initializing a template and compiling it must resolve the same package,
+// including when the user has configured custom package directories.
+pub fn packages(downloader: impl Downloader) -> SystemPackages {
+    SystemPackages::from_parts(
+        std::env::var_os("TYPST_PACKAGE_PATH")
+            .map(FsPackages::new)
+            .or_else(FsPackages::system_data),
+        std::env::var_os("TYPST_PACKAGE_CACHE_PATH")
+            .map(FsPackages::new)
+            .or_else(FsPackages::system_cache),
+        UniversePackages::new(downloader),
+    )
+}
+
 impl Project {
     pub fn new(root: PathBuf, entry: &Path) -> Self {
         let network = Arc::new(Network::default());
-        let disk = SystemFiles::new(
-            FsRoot::new(root.clone()),
-            SystemPackages::from_parts(
-                std::env::var_os("TYPST_PACKAGE_PATH")
-                    .map(FsPackages::new)
-                    .or_else(FsPackages::system_data),
-                std::env::var_os("TYPST_PACKAGE_CACHE_PATH")
-                    .map(FsPackages::new)
-                    .or_else(FsPackages::system_cache),
-                UniversePackages::new(network.clone()),
-            ),
-        );
+        let disk = SystemFiles::new(FsRoot::new(root.clone()), packages(network.clone()));
         Self {
             entry: file_id(entry),
             library: LazyHash::new(Library::default()),

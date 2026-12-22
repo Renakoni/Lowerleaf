@@ -1,6 +1,7 @@
-param([string]$EngineDirectory)
+param([string]$EngineDirectory, [string]$LocalNotes)
 
 $ErrorActionPreference = 'Stop'
+if ($LocalNotes) { $LocalNotes = (Get-Item -LiteralPath $LocalNotes).FullName }
 $project = Split-Path -Parent $PSScriptRoot
 $stage = $null
 Push-Location -LiteralPath $project
@@ -12,6 +13,11 @@ try {
     $typst = Join-Path $meta.target_directory 'release/lowerleaf-typst.exe'
     $dist = Join-Path $project 'dist'
     $version = ($meta.packages | Where-Object name -eq 'lowerleaf').version
+    if ($LocalNotes) {
+        if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Local builds use x.y.z version numbers' }
+        $local = Join-Path $dist $version
+        if (Test-Path -LiteralPath $local) { throw "Build already exists: $local" }
+    }
     # A retry (especially without -EngineDirectory) must never ship files from an older build.
     $name = "Lowerleaf-$version-windows-x64"
     $stage = (New-Item -ItemType Directory -Path (Join-Path $dist ([System.IO.Path]::GetRandomFileName()))).FullName
@@ -35,6 +41,12 @@ try {
         Copy-Item -LiteralPath (Join-Path $pdf 'lookup/kpsewhich.exe') -Destination $lookup
         Get-ChildItem -LiteralPath $pdf -File | Where-Object Name -Match '^((COPYING3?|LICENSE|NOTICE)-[\w.-]+\.(txt|html)|README\.ijg)$' |
             Copy-Item -Destination $dest
+    }
+    if ($LocalNotes) {
+        Copy-Item -LiteralPath $LocalNotes -Destination (Join-Path $bundle 'README.md')
+        [IO.Directory]::Move($bundle, $local)
+        Write-Output $local
+        return
     }
     Compress-Archive -LiteralPath $bundle -DestinationPath "$bundle.zip"
     $archive = Join-Path $dist "$name.zip"

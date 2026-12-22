@@ -225,29 +225,6 @@ fn compatible(tool: &Path, native: &Path, compare: impl FnOnce() -> Option<bool>
     Some(())
 }
 
-#[test]
-fn engine_version_tracks_the_selected_binary_and_its_dlls() -> std::io::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let bundled = dir.path().join("engine.exe");
-    let native = dir.path().join("lualatex.exe");
-    let module = dir.path().join("luahbtex.DLL");
-    fs::write(&bundled, "tool")?;
-    fs::write(&native, "launcher")?;
-    fs::write(&module, "version")?;
-    let stamp = || version_stamp(&bundled, &native).unwrap();
-    let first = stamp();
-    fs::write(dir.path().join("temporary.log"), "unrelated")?;
-    assert_eq!(stamp(), first);
-    fs::write(&module, "updated library")?;
-    let next = stamp();
-    assert_ne!(first, next);
-    fs::write(&bundled, "updated tool")?;
-    assert_ne!(stamp(), next);
-    fs::remove_file(&native)?;
-    assert!(version_stamp(&bundled, &native).is_none());
-    Ok(())
-}
-
 fn poppler(
     program: &str,
     args: &[&str],

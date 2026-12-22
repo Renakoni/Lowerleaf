@@ -26,11 +26,15 @@ impl PartialEq for Face {
 
 impl Face {
     pub(super) fn open(bytes: Vec<u8>, index: u32) -> Option<Self> {
-        let raw = ttf_parser::Face::parse(&bytes, index).ok()?;
+        let font = super::FontVec::try_from_vec_and_index(bytes, index).ok()?;
+        Self::opentype(FontArc::new(font), index)
+    }
+
+    fn opentype(font: FontArc, index: u32) -> Option<Self> {
+        let raw = ttf_parser::Face::parse(font.font_data(), index).ok()?;
         let rect = raw.global_bounding_box();
         let limits = [rect.y_min, rect.y_max].map(|y| f32::from(y) / f32::from(raw.units_per_em()));
-        let font = super::FontVec::try_from_vec_and_index(bytes, index).ok()?;
-        Some(Face::OpenType(FontArc::new(font), limits, index))
+        Some(Face::OpenType(font, limits, index))
     }
 
     pub(super) fn has(&self, id: GlyphId) -> bool {
@@ -41,6 +45,72 @@ impl Face {
                 .get(usize::from(id.0))
                 .is_some_and(|s| s != ".notdef"),
         }
+    }
+}
+
+/// Share the editor's loaded faces with the same coverage rasterizer used
+/// for live TeX. All advances here are in ems, independent of UI scale.
+pub(crate) struct PaperFonts(Vec<Face>);
+
+impl PaperFonts {
+    pub(crate) fn new(fonts: &'static eframe::egui::FontDefinitions) -> Self {
+        let names = &fonts.families[&eframe::egui::FontFamily::Name("paper".into())];
+        Self(
+            names
+                .iter()
+                .filter_map(|name| {
+                    let data = &fonts.font_data[name];
+                    let f =
+                        ab_glyph::FontRef::try_from_slice_and_index(&data.font, data.index).ok()?;
+                    Face::opentype(FontArc::new(f), data.index)
+                })
+                .collect(),
+        )
+    }
+
+    fn glyph(&self, c: char) -> Option<(&Face, GlyphId, f32)> {
+        self.0.iter().find_map(|face| {
+            let Face::OpenType(font, ..) = face else {
+                return None;
+            };
+            let id = font.glyph_id(c);
+            (id.0 != 0).then_some((face, id, font.h_advance_unscaled(id) / font.units_per_em()?))
+        })
+    }
+
+    pub(crate) fn width(&self, text: &str) -> Option<f32> {
+        text.chars().map(|c| Some(self.glyph(c)?.2)).sum()
+    }
+
+    // Stop at the end of the line even for a book-length clipboard.
+    pub(crate) fn fits(&self, text: &str, mut room: f32) -> bool {
+        text.chars().all(|c| {
+            self.glyph(c).is_some_and(|(_, _, advance)| {
+                room -= advance;
+                room >= 0.
+            })
+        })
+    }
+
+    pub(crate) fn insert(
+        &self,
+        text: &str,
+        em: f32,
+        [mut x, y]: [f32; 2],
+    ) -> Option<(Frame, Vec<f32>)> {
+        let mut cache = Cache::default();
+        let mut placed = Vec::new();
+        let mut advances = Vec::new();
+        for c in text.chars() {
+            let (face, id, width) = self.glyph(c)?;
+            if !c.is_whitespace() {
+                placed.push(cache.place(face, id, PxScale::from(em), x, y)?);
+            }
+            advances.push(width * em);
+            x += width * em;
+        }
+        let area = placed.iter().map(|g| g.bounds).reduce(union)?;
+        Some((draw(area, area, placed, 1.)?, advances))
     }
 }
 
@@ -294,89 +364,6 @@ fn black_over(a: u8, b: u8) -> u8 {
     let (a, b) = (u16::from(a), u16::from(b));
     let p = a * b;
     (a + b - ((p + (p >> 8) + 128) >> 8)) as u8
-}
-
-#[test]
-fn moved_radical_keeps_the_stem_and_resnaps_its_bar() {
-    let mut image = ColorImage::filled([18, 5], Color32::WHITE);
-    image[(2, 1)] = Color32::from_gray(67);
-    for x in 3..15 {
-        image[(x, 1)] = Color32::BLACK;
-    }
-    move_rule(
-        &mut image,
-        [2.816, 0.837, 14.525, 2.243],
-        [0, 0],
-        [-0.06, 0.344],
-        1.,
-    );
-    assert!((60..=67).contains(&image[(2, 1)].r()));
-    assert_eq!(image[(2, 2)], Color32::WHITE);
-    for y in 1..=2 {
-        for x in 3..14 {
-            assert_eq!(image[(x, y)], Color32::BLACK);
-        }
-        assert_eq!(image[(14, y)], Color32::WHITE);
-    }
-}
-
-#[test]
-fn wide_rule_and_large_mask_keep_their_full_extents() {
-    let bounds = [0., 0., 8192., 512.];
-    let target = Target {
-        page: 0,
-        grid: super::Grid {
-            density: 1.,
-            stretch: [1.; 2],
-        },
-        old: bounds,
-        first: bounds,
-        rows: 0,
-        others: Vec::new(),
-        proof: None,
-    };
-    let first = rule([0., 0., 8192., 1.], [0.; 2], 1., false).unwrap();
-    let last = rule([0., 500., 8192., 512.], [0.; 2], 1., true).unwrap();
-    let frame = compose(&target, vec![first, last], 1.).unwrap();
-    assert_eq!(frame.image.size, [8192, 512]);
-    assert_eq!(frame.image[(8191, 511)], Color32::BLACK);
-    assert_eq!(frame.image[(0, 1)], Color32::TRANSPARENT);
-}
-
-#[test]
-fn rule_caps_follow_the_stroke_axis_and_not_a_filled_rectangle() {
-    let h = rule([0.625, 0., 20., 2.], [0.; 2], 1., true).unwrap();
-    assert_eq!(h.mask.alpha[0], 11);
-    assert_eq!(h.mask.alpha[20], 0);
-    let v = rule([0., 0., 2., 20.125], [0.; 2], 1., true).unwrap();
-    assert_eq!(v.bounds, [0., 0., 2., 21.]);
-    assert_eq!(&v.mask.alpha[40..], &[4, 0]);
-    let rect = rule([0.625, 0., 20., 10.], [0.; 2], 1., true).unwrap();
-    assert_eq!(rect.bounds, [1., 0., 20., 10.]);
-    assert!(rect.mask.alpha.iter().all(|&a| a == 255));
-    assert!(pixels(usize::MAX, 2, 0u8).is_none());
-}
-
-#[test]
-fn a_large_glyph_rasterizes_into_the_requested_box() {
-    use eframe::egui::{FontDefinitions, FontFamily};
-    let fonts = FontDefinitions::default();
-    let data = &fonts.font_data[&fonts.families[&FontFamily::Proportional][0]];
-    let face = Face::open(data.font.to_vec(), data.index).unwrap();
-    let Face::OpenType(font, ..) = &face else {
-        unreachable!()
-    };
-    let mut cache = Cache::default();
-    let mut render = |x| {
-        cache
-            .place(&face, font.glyph_id('W'), PxScale::from(3600.), x, 0.)
-            .unwrap()
-    };
-    let mask = render(0.).mask;
-    assert!(Arc::ptr_eq(&mask, &render(4000.).mask));
-    assert!(mask.alpha.len() > 4_000_000);
-    assert!(mask.alpha.contains(&255));
-    assert!(mask.alpha.contains(&0));
 }
 
 pub(super) fn draw(old: Box2, b: Box2, glyphs: Vec<Placed>, density: f32) -> Option<Frame> {

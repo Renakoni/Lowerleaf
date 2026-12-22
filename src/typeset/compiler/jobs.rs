@@ -292,8 +292,6 @@ impl Jobs {
             // changes the pass. The next preamble can start immediately.
             let prepare = single && rule.tool == Tool::Biber && old.is_none();
             ensure!(progress(prepare), "本次排版已被更新的稿件取代");
-            #[cfg(test)]
-            eprintln!("Lowerleaf tool {}", rule.control.display());
             match check_progress(cmd, stop, 120, None, || progress(false)) {
                 Ok(bytes) => peak = peak.max(bytes),
                 // BibTeX still writes a style-specific empty bibliography.

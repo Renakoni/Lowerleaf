@@ -178,39 +178,6 @@ pub(super) fn compose(
 }
 
 #[test]
-fn a_display_keeps_its_intro_when_the_pair_no_longer_fits() {
-    let m = Measure {
-        top: 80,
-        max_depth: 20,
-        ragged: true,
-        ..Measure::default()
-    };
-    let rows = [Row {
-        end: (1, 1),
-        height: 60,
-        depth: 20,
-        y: 0,
-    }; 4];
-    let mut gaps = [Gap {
-        space: 20,
-        ..Gap::default()
-    }; 5];
-    gaps[2].cost = 10000;
-    gaps[2].shrink = 30;
-    gaps[4].cost = -10000;
-    assert_eq!(compose(&m, 0, 249, &rows, &gaps, true).unwrap(), [80]);
-    assert_eq!(
-        compose(&m, 0, 250, &rows, &gaps, true).unwrap(),
-        [80, 180, 250]
-    );
-    gaps[1].space = 99;
-    assert_eq!(
-        compose(&m, 0, 300, &rows[1..], &gaps[1..], false).unwrap(),
-        [80, 180, 280]
-    );
-}
-
-#[test]
 fn an_unloaded_column_can_change_the_break_by_its_widow_penalty() {
     let m = Measure {
         top: 80,

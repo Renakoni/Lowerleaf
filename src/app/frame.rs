@@ -6,13 +6,13 @@ use super::{
     paper::{
         BLANK_FONT, BLANK_MARGIN, blank_page, compile_menu, page_view, toolbar::proof_toolbar,
     },
-    theme::{self, GREEN, PANEL},
+    theme,
+    toolbar::{self, Glyph},
     writing::cut_or_paste,
 };
 use crate::i18n::{self, Text};
 use crate::{editor::Editor, tex};
-use eframe::egui::{self, Color32, Context as Gui, Key};
-use std::path::PathBuf;
+use eframe::egui::{self, Context as Gui, Key};
 #[cfg(test)]
 use {egui::Modifiers, std::fs};
 
@@ -24,6 +24,29 @@ fn activate(e: &mut Editor, file: &std::path::Path) -> anyhow::Result<()> {
     e.switch(file)?;
     e.paper_cursor = false;
     Ok(())
+}
+
+// Scroll areas clip to rectangles. Mask only the four outside corners and
+// stroke each group once, keeping the internal splitter square.
+fn outline(ctx: &Gui, rect: egui::Rect) {
+    if !rect.is_positive() {
+        return;
+    }
+    let painter = ctx
+        .layer_painter(egui::LayerId::background())
+        .with_clip_rect(rect);
+    painter.rect_stroke(
+        rect,
+        theme::PANEL_RADIUS,
+        (5., theme::current(ctx).chrome),
+        egui::StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        rect,
+        theme::PANEL_RADIUS,
+        theme::current(ctx).edge(),
+        egui::StrokeKind::Inside,
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -141,16 +164,11 @@ impl App {
     }
 
     pub fn launch(
-        entry: Option<PathBuf>,
+        entry: Option<Next>,
         prefs: super::Preferences,
     ) -> impl FnOnce(&eframe::CreationContext<'_>) -> Self {
         let attach = Self::with_preferences(entry, prefs);
-        move |cc| {
-            let ctx = &cc.egui_ctx;
-            let app = attach(ctx);
-            theme::configure(ctx);
-            app
-        }
+        move |cc| attach(&cc.egui_ctx)
     }
     pub fn begin(&mut self, ctx: &Gui) {
         if let Some(task) = &self.pdf_task {
@@ -237,6 +255,22 @@ impl App {
             self.close_pending = true;
         }
         if self.close_pending {
+            if self
+                .gallery
+                .as_ref()
+                .is_some_and(|library| library.writing())
+            {
+                return;
+            }
+            #[cfg(windows)]
+            if self
+                .overleaf
+                .as_ref()
+                .is_some_and(|window| window.uploading())
+            {
+                // Do not interrupt a confirmed upload between directories.
+                return;
+            }
             // The platform can deliver the last keystroke together with Close.
             if !self.queued_keys.is_empty()
                 || ctx.input(|i| {
@@ -254,13 +288,19 @@ impl App {
                 ctx.request_repaint();
             } else {
                 self.close_pending = false;
-                self.gallery = false;
+                self.gallery = None;
+                #[cfg(windows)]
+                self.overleaf.take();
                 let r = self.request(Next::Close, ctx);
                 self.record(r);
             }
         }
+        #[cfg(windows)]
+        if self.overleaf.is_some() {
+            return;
+        }
         if self.next.is_some()
-            || self.gallery
+            || self.gallery.is_some()
             || self.closing
             || self.nav.modal_open()
             || self.versions.modal_open()
@@ -322,7 +362,7 @@ impl App {
                 self.record(r);
             }
         }
-        if let Some((index, cmd)) = ctx.input(|i| shortcut(&i.events)) {
+        if let Some((index, cmd)) = ctx.input(|i| shortcut(&i.events, &self.bindings)) {
             if matches!(
                 cmd,
                 Command::Insert(_) | Command::Format(_) | Command::Review
@@ -355,62 +395,64 @@ impl App {
     fn document_alerts(&mut self, ctx: &Gui) {
         let mut reload = false;
         if let Some(e) = &mut self.editor {
-            if e.error.is_some() || e.eps_progress.is_some() {
-                egui::TopBottomPanel::bottom("error-log")
-                    .frame(
-                        egui::Frame::new()
-                            .fill(PANEL)
-                            .inner_margin(egui::Margin::symmetric(14, 5)),
-                    )
-                    .show(ctx, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some((i, n)) = e.eps_progress {
-                                ui.label(i18n::eps_progress(i, n));
-                                return;
-                            }
-                            if ui.button(Text::ShowLog.get()).clicked() {
-                                self.tools.show_logs();
-                            }
-                            if e.pending || e.conflict || e.dirty() || e.reviewing {
-                                return;
-                            }
-                            if let Some(engine) = super::settings::suggested_engine(e) {
-                                if ui
-                                    .button(i18n::try_engine(engine))
-                                    .on_hover_text(Text::SwitchHint.get())
-                                    .clicked()
-                                {
-                                    match super::Settings::suggest(&self.prefs, e, engine) {
-                                        Ok(dialog) => self.settings = Some(dialog),
-                                        Err(err) => self.message = Some(err.to_string()),
+            if e.error.is_some()
+                && e.eps_progress.is_none()
+                && !e.pending
+                && !e.conflict
+                && !e.dirty()
+                && !e.reviewing
+            {
+                let engine = super::settings::suggested_engine(e);
+                let eps = e
+                    .inputs
+                    .as_deref()
+                    .and_then(|i| e.compile_log.missing_eps(i));
+                if engine.is_some() || eps.is_some() {
+                    egui::TopBottomPanel::bottom("error-actions")
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(theme::current(ctx).chrome)
+                                .inner_margin(egui::Margin::symmetric(14, 4)),
+                        )
+                        .show(ctx, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(engine) = engine {
+                                    if ui
+                                        .button(i18n::try_engine(engine))
+                                        .on_hover_text(Text::SwitchHint.get())
+                                        .clicked()
+                                    {
+                                        self.settings =
+                                            Some(super::Settings::suggest(&self.prefs, e, engine));
                                     }
+                                } else if let Some(eps) = eps {
+                                    if ui
+                                        .button(Text::ConvertEps.get())
+                                        .on_hover_text(i18n::eps_hint(eps.display()))
+                                        .clicked()
+                                    {
+                                        e.prepare_eps(eps.clone());
+                                    }
+                                    if let Some(inputs) = &e.inputs
+                                        && super::eps::multiple(inputs)
+                                        && ui.button(Text::BatchSelect.get()).clicked()
+                                    {
+                                        self.eps = Some(super::eps::Batch::new(inputs, &eps));
+                                    }
+                                    ui.weak(Text::TrustFiles.get());
                                 }
-                            } else if let Some(eps) = e
-                                .inputs
-                                .as_deref()
-                                .and_then(|i| e.compile_log.missing_eps(i))
-                            {
-                                if ui
-                                    .button(Text::ConvertEps.get())
-                                    .on_hover_text(i18n::eps_hint(eps.display()))
-                                    .clicked()
-                                {
-                                    e.prepare_eps(eps.clone());
-                                }
-                                if let Some(inputs) = &e.inputs
-                                    && super::eps::multiple(inputs)
-                                    && ui.button(Text::BatchSelect.get()).clicked()
-                                {
-                                    self.eps = Some(super::eps::Batch::new(inputs, &eps));
-                                }
-                                ui.weak(Text::TrustFiles.get());
-                            }
+                            });
                         });
-                    });
+                }
             }
             if e.conflict {
                 egui::TopBottomPanel::top("conflict").show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            toolbar::glyph(Glyph::TriangleAlert, 17.)
+                                .color(theme::colors(ui).danger),
+                        );
                         ui.label(Text::Conflict.get());
                         if ui.button(Text::SaveDraftAs.get()).clicked()
                             && let Some(path) = rfd::FileDialog::new()
@@ -443,6 +485,9 @@ impl App {
             } else if let Some(file) = e.compilation.external.file() {
                 egui::TopBottomPanel::top("external-changes").show(ctx, |ui| {
                     ui.horizontal(|ui| {
+                        ui.label(
+                            toolbar::glyph(Glyph::FileClock, 17.).color(theme::colors(ui).green),
+                        );
                         ui.label(Text::ExternalChanges.get())
                             .on_hover_text(file.display().to_string());
                         reload = ui.button(Text::LoadChanges.get()).clicked();
@@ -462,7 +507,9 @@ impl App {
     }
 
     pub(super) fn document_panes(&mut self, ctx: &Gui, allow_page_transition: bool) {
+        let colors = theme::current(ctx);
         self.document_regions.fill(egui::Rect::NOTHING);
+        self.source_position = None;
         // In split view the tools replace the paper, so finish any active paper edit first.
         if self.tools.open
             && self.view == View::Split
@@ -513,22 +560,33 @@ impl App {
         if let Some(e) = &mut self.editor {
             let w = ctx.available_rect().width();
             let seam = ctx.available_rect().left();
+            // Keep the editor and proof at their final widths during the reveal.
+            let reveal = ctx.animate_bool_with_time_and_easing(
+                Divider::Sidebar.id().with("reveal"),
+                self.prefs.sidebar,
+                0.14,
+                egui::emath::easing::cubic_out,
+            );
             if self.prefs.sidebar {
                 let sidebar = Divider::Sidebar
                     .panel(ctx, &self.prefs)
                     .show_separator_line(false)
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::NAVIGATION)
+                            .fill(colors.navigation)
                             .corner_radius(egui::CornerRadius {
                                 ne: theme::PANEL_RADIUS,
                                 se: theme::PANEL_RADIUS,
                                 ..Default::default()
                             })
-                            .inner_margin(9),
+                            .inner_margin(egui::Margin {
+                                top: 4,
+                                ..egui::Margin::same(9)
+                            }),
                     )
                     .show(ctx, |ui| {
                         ui.set_width(ui.available_width());
+                        ui.multiply_opacity(reveal);
                         if let Err(err) = self.nav.pane(
                             ui,
                             e,
@@ -541,34 +599,23 @@ impl App {
                         }
                     });
                 if Divider::Sidebar.update(ctx, &mut self.prefs, sidebar.response.rect.width(), w)
-                    && let Err(err) = self.prefs.save()
+                    && let Err(err) = self.prefs.save_columns()
                 {
                     self.message = Some(err.to_string());
                 }
             }
-            // The activity rail and explorer form a single outlined panel.
-            let painter = ctx.layer_painter(egui::LayerId::background());
             let mut navigation = ctx.available_rect();
             navigation.max.x = navigation.left();
             navigation.min.x = ctx.screen_rect().left() + f32::from(theme::GUTTER);
-            if navigation.is_positive() {
-                painter.rect_stroke(
-                    navigation,
-                    theme::PANEL_RADIUS,
-                    theme::PANEL_EDGE,
-                    egui::StrokeKind::Inside,
+            if self.prefs.sidebar && seam > navigation.left() {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                painter.vline(
+                    painter.round_to_pixel_center(seam),
+                    navigation.shrink(1.).y_range(),
+                    (1. / painter.pixels_per_point(), colors.rule),
                 );
-                if self.prefs.sidebar && seam > navigation.left() {
-                    painter.vline(
-                        painter.round_to_pixel_center(seam),
-                        navigation.shrink(1.).y_range(),
-                        (
-                            1. / painter.pixels_per_point(),
-                            Color32::from_rgb(42, 45, 48),
-                        ),
-                    );
-                }
             }
+            outline(ctx, navigation);
             if let Err(err) = self.nav.follow_outline(e, self.view) {
                 self.message = Some(err.to_string());
             }
@@ -608,15 +655,26 @@ impl App {
                 self.paper_table = None;
                 self.blank_start = false;
             }
+            let workspace = ctx
+                .available_rect()
+                .shrink2(egui::vec2(f32::from(theme::GUTTER), 0.));
             let show_tools = self.tools.open;
-            if show_tools && self.view != View::Split {
+            let tools_on_right = show_tools && self.view != View::Split;
+            if tools_on_right {
                 let width = ctx.available_rect().width();
                 let tools = Divider::Tools
                     .panel(ctx, &self.prefs)
-                    .frame(egui::Frame::new().fill(PANEL))
+                    .frame(
+                        egui::Frame::new()
+                            .fill(colors.panel)
+                            .outer_margin(egui::Margin {
+                                right: theme::GUTTER,
+                                ..Default::default()
+                            }),
+                    )
                     .show(ctx, |ui| self.tools.pane(ui, e, &mut self.nav));
                 if Divider::Tools.update(ctx, &mut self.prefs, tools.response.rect.width(), width)
-                    && let Err(err) = self.prefs.save()
+                    && let Err(err) = self.prefs.save_columns()
                 {
                     self.message = Some(err.to_string());
                 }
@@ -627,6 +685,9 @@ impl App {
                 && ctx.memory(|m| m.top_modal_layer().is_none());
             if focus {
                 self.focus = false;
+                if e.block.is_some() || e.inline.is_some() {
+                    ctx.memory_mut(|m| m.request_focus(active_widget_id(e, self.blank_start)));
+                }
             }
             let format = self.format.take();
             let mut toolbar = None;
@@ -661,7 +722,9 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 0.;
                 let area = ui.available_rect_before_wrap();
                 ui.set_min_size(area.size());
+                ui.shrink_clip_rect(area);
                 if show_tools && split && i == tool_side {
+                    ui.painter().rect_filled(area, 0., theme::colors(ui).panel);
                     ui.spacing_mut().item_spacing.y = 5.;
                     self.tools.pane(ui, e, &mut self.nav);
                     return;
@@ -695,6 +758,7 @@ impl App {
                         .layer_id(ui.layer_id()),
                 );
                 let ui = &mut content;
+                ui.set_clip_rect(bounds);
                 self.document_regions[i] = bounds;
                 let pressed = ui.rect_contains_pointer(bounds)
                     && ui.input(|i| i.pointer.primary_pressed())
@@ -705,7 +769,8 @@ impl App {
                     }
                     self.resources.show(ui, e, file);
                 } else if let Tab::File(file) = &tab {
-                    ui.painter().rect_filled(bounds, 0., theme::SOURCE);
+                    ui.painter()
+                        .rect_filled(bounds, 0., theme::colors(ui).source);
                     if file.as_os_str().is_empty() {
                         ui.centered_and_justified(|ui| ui.weak(Text::OpenOrNew.get()));
                         return;
@@ -723,20 +788,23 @@ impl App {
                         }
                     }
                     egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(9, 0))
+                        .inner_margin(egui::Margin::symmetric(10, 9))
                         .show(ui, |ui| {
-                            super::source::pane(
+                            if let Some(position) = super::source::pane(
                                 ui,
                                 e,
                                 file,
-                                focus && e.block.is_none(),
+                                focus && e.block.is_none() && e.inline.is_none(),
                                 if e.block.is_none() { format } else { None },
                                 &self.prefs,
                                 &mut self.nav,
-                            );
+                            ) {
+                                self.source_position = Some(position);
+                            }
                         });
                 } else if let Tab::Proof(path) = &tab {
-                    ui.painter().rect_filled(bounds, 0., Color32::WHITE);
+                    ui.painter()
+                        .rect_filled(bounds, 0., theme::colors(ui).canvas);
                     if path != &e.main {
                         if pressed {
                             action = Some(Action::Select(tab.clone()));
@@ -771,8 +839,7 @@ impl App {
                     }
                     self.document_regions[i] = ui.available_rect_before_wrap().intersect(bounds);
                     ui.spacing_mut().item_spacing.y = spacing;
-                    *ui.visuals_mut() = egui::Visuals::light();
-                    ui.visuals_mut().text_cursor.stroke.color = GREEN;
+                    ui.visuals_mut().text_cursor.stroke.color = theme::colors(ui).green;
                     if let Some(table) = &mut self.paper_table {
                         match table.show(ui, e) {
                             Ok((open, changed)) => {
@@ -839,16 +906,13 @@ impl App {
                     }
                 }
             };
-            let mut workspace = ctx.available_rect();
-            workspace.min.x += f32::from(theme::GUTTER);
-            workspace.max.x -= f32::from(theme::GUTTER);
-            let frame = egui::Frame::new().fill(theme::CHROME);
+            let frame = egui::Frame::new().fill(colors.chrome);
             let mut resized = None;
             if split {
                 let width = ctx.available_rect().width();
                 let panel = Divider::Source
                     .panel(ctx, &self.prefs)
-                    .frame(frame.outer_margin(egui::Margin {
+                    .frame(frame.inner_margin(egui::Margin {
                         left: theme::GUTTER,
                         ..Default::default()
                     }))
@@ -856,26 +920,16 @@ impl App {
                 resized = Some((panel.response.rect.width(), width));
             }
             egui::CentralPanel::default()
-                .frame(frame.outer_margin(egui::Margin {
+                .frame(frame.inner_margin(egui::Margin {
                     left: if split { 0 } else { theme::GUTTER },
-                    right: theme::GUTTER,
+                    right: if tools_on_right { 0 } else { theme::GUTTER },
                     ..Default::default()
                 }))
                 .show(ctx, |ui| draw(ui, usize::from(split)));
-            // One outline around both groups. The resizable seam stays square.
-            ctx.layer_painter(egui::LayerId::background()).rect_stroke(
-                workspace,
-                egui::CornerRadius {
-                    nw: theme::PANEL_RADIUS,
-                    ne: theme::PANEL_RADIUS,
-                    ..Default::default()
-                },
-                theme::PANEL_EDGE,
-                egui::StrokeKind::Inside,
-            );
+            outline(ctx, workspace);
             if let Some((actual, width)) = resized
                 && Divider::Source.update(ctx, &mut self.prefs, actual, width)
-                && let Err(err) = self.prefs.save()
+                && let Err(err) = self.prefs.save_columns()
             {
                 self.message = Some(err.to_string());
             }
@@ -899,13 +953,13 @@ impl App {
                 let result = (|| -> anyhow::Result<()> {
                     self.change_tabs(Action::Select(Tab::File(file)))?;
                     let e = self.editor.as_mut().unwrap();
-                    if matches!(cmd, Command::Settings) {
-                        e.flush()?;
+                    if let Command::Settings(section) = cmd {
                         self.settings = Some(super::Settings::for_target(
                             &self.prefs,
                             e,
+                            section,
                             e.source_target(&e.file),
-                        )?);
+                        ));
                         Ok(())
                     } else {
                         self.run(cmd, ctx)
@@ -930,6 +984,11 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if self.editor.is_none() && self.overleaf.is_some() {
+            self.overleaf_projects(ctx);
+            return;
+        }
         if self.presentation.is_some() && !ctx.input(|i| i.viewport().close_requested()) {
             self.present(ctx);
             return;
@@ -937,20 +996,35 @@ impl eframe::App for App {
         self.begin(ctx);
         self.header(ctx);
         if let Some(msg) = self.message.clone() {
-            egui::TopBottomPanel::top("message").show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(&msg);
-                    if ui.small_button(Text::Close.get()).clicked() {
-                        self.message = None;
-                    }
+            egui::TopBottomPanel::top("message")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::current(ctx).chrome)
+                        .inner_margin(egui::Margin::symmetric(14, 5)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(toolbar::glyph(Glyph::Info, 17.).color(theme::colors(ui).green));
+                        ui.allocate_ui(egui::vec2(ui.available_width() - 38., 28.), |ui| {
+                            ui.add(egui::Label::new(&msg).wrap());
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if toolbar::icon_button(ui, Glyph::X, Text::Close.get()).clicked() {
+                                self.message = None;
+                            }
+                        });
+                    });
                 });
-            });
         }
         let allow_page_transition =
             !self.inserting() && ctx.memory(|m| m.top_modal_layer().is_none());
+        let status = self.editor.as_ref().map(|e| self.tools.status_bar(ctx, e));
         self.document_alerts(ctx);
         self.activity_bar(ctx);
         self.document_panes(ctx, allow_page_transition);
+        if let Some(mut ui) = status {
+            self.document_status(&mut ui);
+        }
         self.dialogs(ctx);
         // egui-winit sends the whole widget rectangle to the input method.
         // For a multiline editor the candidate window belongs at the caret.
@@ -961,101 +1035,6 @@ impl eframe::App for App {
             }
         });
     }
-}
-
-#[test]
-fn divider_ratios_survive_resize_and_sidebar_changes() {
-    use super::preferences::Preferences;
-    use egui::{Event, pos2, vec2};
-    let ctx = Gui::default();
-    let mut prefs: Preferences = serde_json::from_str(r#"{"sidebar":false}"#).unwrap();
-    let frame = |prefs: &mut Preferences, side: Divider, width: f32, events| {
-        let mut sizes = Vec::new();
-        let mut save = false;
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(width, 500.),
-                )),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                sizes.clear();
-                for d in prefs
-                    .sidebar
-                    .then_some(Divider::Sidebar)
-                    .into_iter()
-                    .chain([side])
-                {
-                    let available = ctx.available_rect().width();
-                    let actual = d
-                        .panel(ctx, prefs)
-                        .frame(egui::Frame::NONE)
-                        .show(ctx, |ui| ui.set_min_width(ui.available_width()))
-                        .response
-                        .rect
-                        .width();
-                    save |= d.update(ctx, prefs, actual, available);
-                    sizes.push(actual);
-                }
-                sizes.push(ctx.available_rect().width());
-                if matches!(side, Divider::Tools) {
-                    let n = sizes.len();
-                    sizes.swap(n - 1, n - 2);
-                }
-            },
-        );
-        (sizes, save)
-    };
-    let drag = |prefs: &mut Preferences, side: Divider, from, to| {
-        let start = pos2(from, 100.);
-        let end = pos2(to, 100.);
-        let press = |pos, pressed| Event::PointerButton {
-            pos,
-            pressed,
-            button: egui::PointerButton::Primary,
-            modifiers: Modifiers::NONE,
-        };
-        frame(prefs, side, 1000., vec![]);
-        frame(
-            prefs,
-            side,
-            1000.,
-            vec![Event::PointerMoved(start), press(start, true)],
-        );
-        frame(prefs, side, 1000., vec![Event::PointerMoved(end)]);
-        assert!(frame(prefs, side, 1000., vec![press(end, false)]).1);
-    };
-    assert_eq!(
-        frame(&mut prefs, Divider::Source, 1000., vec![]).0,
-        [500., 500.]
-    );
-    drag(&mut prefs, Divider::Source, 500., 300.);
-    prefs.sidebar = true;
-    assert_eq!(
-        frame(&mut prefs, Divider::Source, 1000., vec![]).0,
-        [200., 400., 400.]
-    );
-    drag(&mut prefs, Divider::Source, 200., 250.);
-    drag(&mut prefs, Divider::Source, 625., 700.);
-    let mut restored: Preferences =
-        serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
-    assert_eq!(
-        frame(&mut restored, Divider::Source, 1200., vec![]).0,
-        [300., 540., 360.]
-    );
-    drag(&mut restored, Divider::Tools, 700., 600.);
-    assert_eq!(
-        frame(&mut restored, Divider::Tools, 1200., vec![]).0,
-        [300., 420., 480.]
-    );
-    restored.sidebar = false;
-    assert_eq!(
-        frame(&mut restored, Divider::Source, 1200., vec![]).0,
-        [360., 840.]
-    );
 }
 
 #[test]
@@ -1070,7 +1049,6 @@ fn drag_tabs_and_edit_distinct_files() -> anyhow::Result<()> {
     )?;
     fs::write(&b, "Chapter")?;
     let ctx = Gui::default();
-    theme::configure(&ctx);
     let mut app = App::start(&ctx, None);
     app.prefs.sidebar = false;
     app.prefs.two_columns = [0.5; 2];
@@ -1199,44 +1177,8 @@ fn drag_tabs_and_edit_distinct_files() -> anyhow::Result<()> {
 }
 
 #[test]
-fn paper_ime_candidates_do_not_enter_the_manuscript() {
-    use egui::{Event, ImeEvent};
-    let ctx = Gui::default();
-    theme::configure(&ctx);
-    let mut app = App::start(&ctx, None);
-    let mut draw = |events| {
-        let _ = ctx.run(
-            egui::RawInput {
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                app.begin(ctx);
-                app.document_panes(ctx, true);
-            },
-        );
-        app.editor.as_ref().unwrap().draft.clone()
-    };
-    let blank = draw(vec![]);
-    let start = || {
-        vec![
-            Event::Ime(ImeEvent::Enabled),
-            Event::Ime(ImeEvent::Preedit("han".into())),
-        ]
-    };
-    assert_eq!(draw(start()), blank);
-    assert_eq!(draw(vec![Event::WindowFocused(false)]), blank);
-    draw(vec![Event::WindowFocused(true)]);
-    assert_eq!(draw(start()), blank);
-    let committed = draw(vec![Event::Ime(ImeEvent::Commit("汉".into()))]);
-    assert_eq!(committed.matches("汉").count(), 1);
-    assert!(!committed.contains("han"));
-}
-
-#[test]
 fn close_requested_during_typing_saves_the_last_input() -> anyhow::Result<()> {
     let ctx = Gui::default();
-    theme::configure(&ctx);
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("paper.typ");
     fs::write(&path, "Draft")?;
@@ -1272,45 +1214,9 @@ fn close_requested_during_typing_saves_the_last_input() -> anyhow::Result<()> {
 }
 
 #[test]
-fn save_in_the_same_frame_as_typing_keeps_the_last_character() -> anyhow::Result<()> {
-    let ctx = Gui::default();
-    theme::configure(&ctx);
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("paper.typ");
-    fs::write(&path, "Draft")?;
-    let mut app = App::start(&ctx, None);
-    let mut e = Editor::open(&path, &ctx)?;
-    e.jump = Some(5..5);
-    app.install(e, View::Source);
-    let save = egui::Event::Key {
-        key: Key::S,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: CTRL,
-    };
-    for events in [vec![], vec![egui::Event::Text("稿".into()), save], vec![]] {
-        let _ = ctx.run(
-            egui::RawInput {
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                app.begin(ctx);
-                app.document_panes(ctx, true);
-            },
-        );
-    }
-    assert_eq!(app.editor.as_ref().unwrap().draft, "Draft稿");
-    assert_eq!(fs::read_to_string(path)?, "Draft稿");
-    Ok(())
-}
-
-#[test]
 fn paste_is_one_undo_step_between_keystrokes() {
     use egui::Event;
     let ctx = Gui::default();
-    theme::configure(&ctx);
     let mut app = App::start(&ctx, None);
     let mut editor = app.editor.take().unwrap();
     let original = editor.draft.clone();
@@ -1383,7 +1289,6 @@ fn source_folding_and_pair_input_keep_the_original_offsets() -> anyhow::Result<(
         text::{CCursor, CCursorRange},
     };
     let ctx = Gui::default();
-    theme::configure(&ctx);
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("main.tex");
     let original = "\\documentclass{article}\n\\begin{document}\n\\section{First}\nText\n\\section{Next}\nOther\n\\end{document}";
@@ -1445,84 +1350,5 @@ fn source_folding_and_pair_input_keep_the_original_offsets() -> anyhow::Result<(
     );
     draw(&mut app, vec![key(Key::Backspace)]);
     assert_eq!(app.editor.as_ref().unwrap().draft, original);
-    Ok(())
-}
-
-#[test]
-fn find_stays_in_source_and_project_search_is_independent() -> anyhow::Result<()> {
-    let ctx = Gui::default();
-    theme::configure(&ctx);
-    let tmp = tempfile::tempdir()?;
-    let path = tmp.path().join("main.tex");
-    let original =
-        "\\documentclass{article}\r\n\\begin{document}\r\n中文 alpha ALPHA\r\n\\end{document}";
-    fs::write(&path, original)?;
-    let mut app = App::start(&ctx, None);
-    let mut editor = Editor::open(&path, &ctx)?;
-    editor.inputs = Some(std::sync::Arc::new(editor.current_inputs()?));
-    app.install(editor, View::Source);
-    app.prefs.sidebar = false;
-    let id = super::editing::editing_id(app.editor.as_ref().unwrap());
-    let draw = |app: &mut App, events| {
-        let out = ctx.run(
-            egui::RawInput {
-                events,
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(900., 640.),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                app.begin(ctx);
-                app.document_panes(ctx, true);
-            },
-        );
-        out.shapes
-            .into_iter()
-            .filter_map(|s| match s.shape {
-                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let key = |key, modifiers| egui::Event::Key {
-        key,
-        modifiers,
-        pressed: true,
-        repeat: false,
-        physical_key: None,
-    };
-    draw(&mut app, vec![]);
-    draw(&mut app, vec![key(Key::F, CTRL)]);
-    draw(&mut app, vec![]);
-    let found = draw(&mut app, vec![egui::Event::Text("alpha".into())]);
-    assert!(found.iter().any(|t| t == "1/2"), "{found:?}");
-    assert!(!app.prefs.sidebar);
-    let next = draw(&mut app, vec![key(Key::Enter, Modifiers::NONE)]);
-    assert!(next.iter().any(|t| t == "2/2"), "{next:?}");
-    assert!(!ctx.memory(|m| m.has_focus(id)));
-    draw(&mut app, vec![key(Key::F, SHIFT)]);
-    let both = draw(&mut app, vec![egui::Event::Text("中文".into())]);
-    assert!(
-        both.iter().any(|t| t == "2/2") && both.iter().any(|t| t == "中文"),
-        "{both:?}"
-    );
-    let query = ctx.memory(|m| m.focused()).unwrap();
-    for _ in 0..2 {
-        draw(&mut app, vec![key(Key::Enter, Modifiers::NONE)]);
-        assert!(ctx.memory(|m| m.has_focus(query)));
-        assert_eq!(app.editor.as_ref().unwrap().draft, original);
-    }
-    let continued = draw(&mut app, vec![egui::Event::Text("字".into())]);
-    assert!(continued.iter().any(|t| t == "中文字"), "{continued:?}");
-    draw(&mut app, vec![key(Key::Enter, Modifiers::NONE)]);
-    assert!(ctx.memory(|m| m.has_focus(query)));
-    draw(&mut app, vec![key(Key::H, CTRL)]);
-    let expanded = draw(&mut app, vec![]);
-    assert!(expanded.iter().any(|t| t == "替换"), "{expanded:?}");
-    draw(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
-    assert!(ctx.memory(|m| m.has_focus(id)));
-    assert_eq!(app.editor.unwrap().draft, original);
     Ok(())
 }

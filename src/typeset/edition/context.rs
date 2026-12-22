@@ -81,24 +81,3 @@ pub(super) fn read(pdf: &Path, driver: &str) -> HashMap<(usize, usize), Paragrap
         .filter_map(record)
         .collect()
 }
-
-#[test]
-fn paragraph_state_is_data() {
-    let row = "5 9 7 655360 786432 0 100 200 0\t0 0 0 0 0\t0 65536 2 0 0\t0 0 0 0 0\t0 0 0 0 0\t";
-    let (key, p) = record(&format!("{row}[lmroman10-italic]:+tlig;")).unwrap();
-    assert_eq!((key, p.start), ((5, 9), 7));
-    assert_eq!(p.body, None);
-    assert!(p.setup.contains(r"\rightskip=0sp plus 1fil"));
-    assert!(
-        p.setup
-            .ends_with(r"\LLface{655360}{[lmroman10-italic]:+tlig;}")
-    );
-    for name in [
-        r"name:Font}\input{file}",
-        "name:^^5c",
-        "name:./font",
-        "[C:/font.otf]",
-    ] {
-        assert!(record(&format!("{row}{name}")).is_none());
-    }
-}

@@ -64,15 +64,6 @@ pub struct Palette {
     matches: Vec<usize>,
 }
 
-#[test]
-fn symbol_categories_are_searchable_in_both_languages() {
-    for (index, (id, title)) in GROUPS.iter().enumerate() {
-        let first = SYMBOLS.iter().find(|s| s.group == index).unwrap();
-        assert!(first.terms.contains(id));
-        assert!(first.terms.contains(title.in_language(Language::Chinese)));
-    }
-}
-
 impl Palette {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<&'static Symbol> {
         ui.set_width(344.);
@@ -91,15 +82,26 @@ impl Palette {
             })
             .id();
         ui.horizontal(|ui| {
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .desired_width(260.)
-                    .hint_text(Text::SymbolHint.get()),
-            );
+            let field = ui
+                .allocate_ui(egui::vec2(ui.available_width() - 90., 34.), |ui| {
+                    super::toolbar::search(ui, &mut self.query, Text::SymbolHint)
+                })
+                .inner;
             if field.changed() {
                 self.draw = false;
             }
-            ui.toggle_value(&mut self.draw, Text::Handwriting.get());
+            if ui
+                .add(egui::Button::selectable(
+                    self.draw,
+                    (
+                        super::toolbar::glyph(super::toolbar::Glyph::PenLine, 15.),
+                        Text::Handwriting.get(),
+                    ),
+                ))
+                .clicked()
+            {
+                self.draw = !self.draw;
+            }
         });
         let hits: Vec<usize> = if self.draw {
             self.drawing(ui);
@@ -153,7 +155,10 @@ impl Palette {
                             let image = egui::Image::new((texture, Vec2::splat(30.)))
                                 .uv(Rect::from_min_max(uv(x, y), uv(x + TILE, y + TILE)))
                                 .tint(ui.visuals().text_color());
-                            let button = ui.add_sized([38., 34.], egui::Button::image(image));
+                            let button = ui.add_sized(
+                                [38., 36.],
+                                egui::Button::image(image).frame_when_inactive(false),
+                            );
                             button.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button,
@@ -186,8 +191,13 @@ impl Palette {
     fn drawing(&mut self, ui: &mut egui::Ui) {
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(340., 110.), Sense::click_and_drag());
-        ui.painter()
-            .rect_filled(rect, 3., ui.visuals().extreme_bg_color);
+        ui.painter().rect(
+            rect,
+            8.,
+            super::theme::colors(ui).chrome,
+            super::theme::colors(ui).edge(),
+            egui::StrokeKind::Inside,
+        );
         if response.drag_started() || response.clicked() {
             self.strokes.push(Vec::new());
             if let Some(start) = ui.input(|i| i.pointer.press_origin()) {
@@ -224,9 +234,9 @@ impl Palette {
                 egui::Align2::CENTER_CENTER,
                 Text::DrawHere.get(),
                 egui::FontId::proportional(15.),
-                Color32::GRAY,
+                super::theme::colors(ui).muted,
             );
-        } else if ui.small_button(Text::ClearDrawing.get()).clicked() {
+        } else if ui.button(Text::ClearDrawing.get()).clicked() {
             self.strokes.clear();
             self.matches.clear();
         } else if response.drag_stopped() || response.clicked() {

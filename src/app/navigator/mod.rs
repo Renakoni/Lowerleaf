@@ -5,7 +5,12 @@ mod search;
 
 use crate::i18n::Text;
 use crate::{
-    app::{editing::View, theme, versions::Versions},
+    app::{
+        editing::View,
+        theme,
+        toolbar::{self, Glyph},
+        versions::Versions,
+    },
     editor::Editor,
     project::{self, Inputs},
     tex::tex_group,
@@ -29,48 +34,6 @@ enum Tab {
     Review,
 }
 
-impl Tab {
-    fn icon(self, painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
-        let p = |x, y| center + egui::vec2(x, y);
-        let stroke = egui::Stroke::new(1.6_f32, color);
-        let line = |points: &[egui::Pos2]| painter.add(egui::Shape::line(points.to_vec(), stroke));
-        match self {
-            Self::Files => {
-                line(&[p(-6., -6.), p(-8., -6.), p(-8., 8.), p(3., 8.)]);
-                line(&[
-                    p(-4., -9.),
-                    p(3., -9.),
-                    p(8., -4.),
-                    p(8., 5.),
-                    p(-4., 5.),
-                    p(-4., -9.),
-                ]);
-                line(&[p(3., -9.), p(3., -4.), p(8., -4.)]);
-            }
-            Self::Search => {
-                painter.circle_stroke(p(-2., -2.), 6.2, stroke);
-                painter.line_segment([p(2.5, 2.5), p(8., 8.)], stroke);
-            }
-            Self::History => {
-                painter.circle_stroke(center, 8., stroke);
-                line(&[p(0., -5.), center, p(4., 2.5)]);
-            }
-            Self::Review => {
-                line(&[
-                    p(-8., -7.),
-                    p(8., -7.),
-                    p(8., 4.),
-                    p(-1., 4.),
-                    p(-6., 8.),
-                    p(-6., 4.),
-                    p(-8., 4.),
-                    p(-8., -7.),
-                ]);
-                painter.line_segment([p(-4., -2.), p(4., -2.)], stroke);
-            }
-        }
-    }
-}
 #[derive(Default)]
 struct Folder {
     dirs: BTreeMap<String, Folder>,
@@ -99,63 +62,66 @@ impl Folder {
         parent: &Path,
         open: &mut Option<PathBuf>,
     ) {
+        let colors = theme::colors(ui);
         for (name, dir) in &self.dirs {
             let p = parent.join(name);
-            egui::CollapsingHeader::new(name)
+            // CollapsingHeader normally expands to fit the full directory name.
+            let room = ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x;
+            egui::CollapsingHeader::new(toolbar::file_label(ui, name, room))
                 .id_salt((&e.root, &p))
                 .default_open(true)
-                .show(ui, |ui| dir.show(ui, e, selected, &p, open));
+                .icon(|ui, open, response| {
+                    outline::chevron(
+                        ui,
+                        response.rect.center(),
+                        open,
+                        ui.style().interact(response).text_color(),
+                    );
+                })
+                .show(ui, |ui| dir.show(ui, e, selected, &p, open))
+                .header_response
+                .on_hover_text(p.display().to_string());
         }
         for path in &self.files {
             let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.), egui::Sense::click());
             let chosen = path == selected;
-            if chosen || resp.hovered() {
-                ui.painter().rect_filled(
+            if chosen || resp.hovered() || resp.has_focus() {
+                ui.painter().rect(
                     rect,
-                    3.,
-                    if chosen {
-                        ui.visuals().selection.bg_fill
+                    6.,
+                    if chosen { colors.tint } else { colors.hover },
+                    if resp.has_focus() {
+                        egui::Stroke::new(1_f32, colors.green)
                     } else {
-                        ui.visuals().widgets.hovered.bg_fill
+                        egui::Stroke::NONE
                     },
+                    egui::StrokeKind::Inside,
                 );
             }
-            let icon = egui::Rect::from_center_size(
-                egui::pos2(rect.left() + 11., rect.center().y),
-                egui::vec2(9., 12.),
-            );
-            let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
-            let color = match ext {
-                "bib" => egui::Color32::from_rgb(219, 184, 128),
-                "cls" | "sty" => egui::Color32::from_rgb(184, 163, 216),
-                _ if project::asset(path) => egui::Color32::from_rgb(149, 204, 177),
-                _ => egui::Color32::from_rgb(152, 191, 224),
-            };
-            ui.painter().rect_stroke(
-                icon,
-                1.,
-                egui::Stroke::new(1_f32, color),
-                egui::StrokeKind::Inside,
-            );
-            ui.painter().line_segment(
-                [
-                    icon.left_top() + egui::vec2(2., 4.),
-                    icon.right_top() + egui::vec2(-2., 4.),
-                ],
-                egui::Stroke::new(1_f32, color),
+            let (file, color) = toolbar::file_icon(ui, path);
+            toolbar::paint(
+                ui,
+                file,
+                rect.left_center() + egui::vec2(16., 0.),
+                16.,
+                color,
             );
             let text = path.file_name().unwrap_or_default().to_string_lossy();
-            ui.painter()
-                .with_clip_rect(rect.intersect(ui.clip_rect()))
-                .text(
-                    egui::pos2(icon.right() + 7., rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    text,
-                    egui::FontId::proportional(14.),
-                    ui.visuals().text_color(),
-                );
-            if resp.on_hover_text(path.display().to_string()).clicked() {
+            let ink = if chosen { colors.green } else { colors.ink };
+            let name = toolbar::file_label(ui, &text, rect.width() - 39.);
+            ui.painter().galley(
+                rect.left_center() + egui::vec2(31., -name.size().y / 2.),
+                name,
+                ink,
+            );
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, chosen, &*text)
+            });
+            if resp
+                .on_hover_text(path.to_string_lossy().as_ref())
+                .clicked()
+            {
                 *open = Some(path.clone());
             }
         }
@@ -196,6 +162,13 @@ pub struct Navigator {
     last_text: String,
 }
 
+pub(super) enum RailAction {
+    Sidebar(bool),
+    Templates,
+    Tools,
+    Settings,
+}
+
 impl Navigator {
     pub fn focus_panel(&mut self) {
         self.search.focus = self.tab == Tab::Search;
@@ -205,12 +178,14 @@ impl Navigator {
         &mut self,
         ctx: &egui::Context,
         expanded: bool,
-        tools: &mut super::tools::Tools,
-    ) -> Option<bool> {
+        tools_open: bool,
+        templates_open: bool,
+    ) -> Option<RailAction> {
+        let colors = theme::current(ctx);
         let right = if expanded { 0 } else { theme::PANEL_RADIUS };
         let painter = ctx.layer_painter(egui::LayerId::background());
         let mut rail = ctx.available_rect();
-        painter.rect_filled(rail, 0., theme::CHROME);
+        painter.rect_filled(rail, 0., colors.chrome);
         // SidePanel clips frame outer margins at its fixed width. Keep the
         // gutter inside the layout so the rail meets the explorer exactly.
         rail.min.x += f32::from(theme::GUTTER);
@@ -223,95 +198,82 @@ impl Navigator {
                 ne: right,
                 se: right,
             },
-            theme::NAVIGATION,
+            colors.rail,
         );
         egui::SidePanel::left("activity-bar")
             .show_separator_line(false)
             .exact_width(theme::RAIL_WIDTH + f32::from(theme::GUTTER))
             .resizable(false)
             .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                left: 4 + theme::GUTTER,
-                ..egui::Margin::symmetric(4, 5)
+                left: 7 + theme::GUTTER,
+                top: 5,
+                ..egui::Margin::symmetric(7, 7)
             }))
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 3.;
-                let button = |ui: &mut egui::Ui, label: &str, selected: bool| {
+                ui.spacing_mut().item_spacing.y = 5.;
+                let button = |ui: &mut egui::Ui, icon, label: &str, selected| {
                     let (rect, response) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 34.),
+                        egui::vec2(ui.available_width(), 38.),
                         egui::Sense::click(),
                     );
                     response.widget_info(|| {
                         egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
                     });
-                    let visuals = ui.style().interact(&response);
-                    if selected || response.hovered() || response.has_focus() {
-                        ui.painter().rect_filled(
+                    let hovered = response.hovered() || response.has_focus();
+                    let color = if selected {
+                        colors.green
+                    } else if hovered {
+                        colors.ink
+                    } else {
+                        colors.muted
+                    };
+                    if selected || hovered {
+                        ui.painter().rect(
                             rect,
-                            5.,
-                            if selected {
-                                ui.visuals().selection.bg_fill
+                            9.,
+                            if selected { colors.tint } else { colors.hover },
+                            if response.has_focus() {
+                                egui::Stroke::new(1_f32, colors.green)
                             } else {
-                                visuals.weak_bg_fill
+                                egui::Stroke::NONE
                             },
-                        );
-                    }
-                    if response.has_focus() {
-                        ui.painter().rect_stroke(
-                            rect.shrink(0.5),
-                            5.,
-                            visuals.fg_stroke,
                             egui::StrokeKind::Inside,
                         );
                     }
-                    let color = if selected {
-                        ui.visuals().hyperlink_color
-                    } else if response.hovered() || response.has_focus() {
-                        visuals.fg_stroke.color
-                    } else {
-                        ui.visuals().weak_text_color()
-                    };
-                    (
-                        rect.center(),
-                        color,
-                        response.on_hover_text(label).clicked(),
-                    )
+                    toolbar::paint(ui, icon, rect.center(), 20., color);
+                    response.on_hover_text(label).clicked()
                 };
-                let mut visibility = None;
-                for (tab, label) in [
-                    (Tab::Files, Text::ProjectFiles.get()),
-                    (Tab::Search, Text::ProjectSearchHint.get()),
-                    (Tab::History, Text::History.get()),
-                    (Tab::Review, Text::Comment.get()),
+                let mut action = None;
+                for (tab, icon, label) in [
+                    (Tab::Files, Glyph::Files, Text::ProjectFiles),
+                    (Tab::Search, Glyph::Search, Text::ProjectSearchHint),
+                    (Tab::History, Glyph::History, Text::History),
+                    (Tab::Review, Glyph::MessagesSquare, Text::Comment),
                 ] {
                     let selected = expanded && self.tab == tab;
-                    let (center, color, clicked) = button(ui, label, selected);
-                    tab.icon(ui.painter(), center, color);
-                    if clicked {
+                    if button(ui, icon, label.get(), selected) {
                         self.tab = tab;
-                        visibility = Some(!selected);
+                        action = Some(RailAction::Sidebar(!selected));
                     }
                 }
-                ui.add_space(5.);
-                ui.separator();
-                ui.add_space(5.);
-                let (center, color, clicked) = button(ui, Text::InfoLogs.get(), tools.open);
-                for x in [-4.5, 4.5] {
-                    for y in [-4.5, 4.5] {
-                        ui.painter().rect_stroke(
-                            egui::Rect::from_center_size(
-                                center + egui::vec2(x, y),
-                                egui::Vec2::splat(7.),
-                            ),
-                            1.5,
-                            (1.4, color),
-                            egui::StrokeKind::Inside,
-                        );
+                ui.add_space(12.);
+                if button(
+                    ui,
+                    Glyph::LayoutGrid,
+                    &super::menus::TEMPLATES.tooltip(ctx),
+                    templates_open,
+                ) {
+                    action = Some(RailAction::Templates);
+                }
+                if button(ui, Glyph::Info, Text::InfoLogs.get(), tools_open) {
+                    action = Some(RailAction::Tools);
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    if button(ui, Glyph::Settings, Text::Settings.get(), false) {
+                        action = Some(RailAction::Settings);
                     }
-                }
-                if clicked {
-                    tools.open = !tools.open;
-                }
-                visibility
+                });
+                action
             })
             .inner
     }
@@ -520,13 +482,16 @@ impl Navigator {
         self.update(e);
         match self.tab {
             Tab::Review => self.reviews.pane(ui, e, view)?,
-            Tab::History => versions.pane(ui, e)?,
+            Tab::History => versions.pane(ui, e, prefs.history_limit)?,
             Tab::Search => self.find(ui, e, view)?,
             Tab::Files => {
                 ui.horizontal(|ui| {
-                    ui.strong(Text::ProjectFiles.get());
+                    ui.label(theme::title(Text::ProjectFiles.get(), 14.));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button("＋", |ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(5., 4.);
+                        ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                        ui.menu_button(toolbar::glyph(Glyph::Plus, 16.), |ui| {
                             if ui.button(Text::NewFileMenu.get()).clicked() {
                                 self.new_file();
                                 ui.close_kind(egui::UiKind::Menu);
@@ -560,9 +525,18 @@ impl Navigator {
                     .id_salt(("files", &e.root))
                     .auto_shrink([false, false])
                     .show(&mut files, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        let over_tree = ui.rect_contains_pointer(ui.clip_rect());
+                        let guides = ui.ctx().animate_bool_with_time(
+                            ui.id().with("guides"),
+                            over_tree,
+                            0.12,
+                        );
+                        ui.visuals_mut().widgets.noninteractive.bg_stroke.color =
+                            theme::colors(ui).border.gamma_multiply(guides);
                         if self.snapshot.is_none() {
                             if e.has_target() {
-                                ui.label(e.main.display().to_string());
+                                ui.label(e.main.to_string_lossy().as_ref());
                             }
                         } else {
                             self.tree.show(

@@ -2682,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "lowerleaf"
-version = "0.9.0"
+version = "0.9.7"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2693,6 +2693,7 @@ dependencies = [
  "harfrust",
  "image",
  "lopdf",
+ "lucide-icons",
  "png",
  "regex",
  "resvg 0.51.0",
@@ -2718,7 +2719,7 @@ dependencies = [
 
 [[package]]
 name = "lowerleaf-typst"
-version = "0.9.0"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "comemo",
@@ -2734,6 +2735,12 @@ dependencies = [
  "typst-pdf",
  "typst-render",
 ]
+
+[[package]]
+name = "lucide-icons"
+version = "1.94.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34c6198ef3098e91a81859ff19ec4d2b8c30d0792f0840b83066ce5a60419adf"
 
 [[package]]
 name = "md-5"

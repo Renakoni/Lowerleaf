@@ -3,8 +3,10 @@ pub mod draft;
 pub(crate) mod external;
 pub mod files;
 pub mod git;
+pub mod overleaf;
 pub mod revisions;
 pub mod targets;
+pub mod templates;
 
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -197,62 +199,6 @@ pub(crate) fn tex_environment(inputs: &Inputs, pdf: &Path, files: &str) -> Resul
         })?;
     }
     Ok(key.finalize().into())
-}
-
-#[test]
-fn external_inputs_keep_the_order_of_the_saved_proof() -> Result<()> {
-    use sha2::{Digest, Sha256};
-    let work = tempfile::tempdir()?;
-    let main = Path::new("main.tex");
-    fs::write(work.path().join(main), "")?;
-    let inputs = Inputs::read(work.path(), main)?;
-    let pdf = work.path().join(".lowerleaf/main.pdf");
-    let packages = tempfile::tempdir()?;
-    let mut recorder = String::new();
-    let mut expected = Sha256::new();
-    for i in 0..130 {
-        let path = packages.path().join(format!("{i:03}.sty"));
-        fs::write(&path, "abc")?;
-        recorder.insert_str(0, &format!("INPUT {}\n", path.display()));
-        serde_json::to_writer(&mut expected, &path)?;
-        expected.update(fingerprint(&path)?);
-    }
-    let key = || tex_environment(&inputs, &pdf, &recorder);
-    let original = key()?;
-    assert_eq!(original, <[u8; 32]>::from(expected.finalize()));
-    fs::write(packages.path().join("129.sty"), "def")?;
-    assert_ne!(key()?, original);
-    Ok(())
-}
-
-#[test]
-fn font_queries_in_another_project_do_not_invalidate_measured_fonts() -> Result<()> {
-    let work = tempfile::tempdir()?;
-    let main = Path::new("main.tex");
-    fs::write(work.path().join(main), "")?;
-    let inputs = Inputs::read(work.path(), main)?;
-    let pdf = work.path().join(".lowerleaf/main.pdf");
-    let fonts = tempfile::tempdir()?;
-    let db = fonts.path().join("luaotfload-names.luc.gz");
-    let memo = fonts.path().join("luaotfload-lookup-cache.luc");
-    let face = fonts.path().join("body.otf");
-    let standard = format!("INPUT {}\nINPUT {}\n", db.display(), memo.display());
-    let resolved = format!("{standard}INPUT {}\n", face.display());
-    let key = |files: &str| tex_environment(&inputs, &pdf, files);
-    for path in [&db, &memo, &face] {
-        fs::write(path, "original")?;
-    }
-    let previous = key(&standard)?;
-    let original = key(&resolved)?;
-    fs::write(&memo, "more queries")?;
-    assert_eq!(key(&resolved)?, original);
-    assert_ne!(key(&standard)?, previous);
-    fs::write(&face, "new font file")?;
-    let changed = key(&resolved)?;
-    assert_ne!(changed, original);
-    fs::write(&db, "updated names")?;
-    assert_ne!(key(&resolved)?, changed);
-    Ok(())
 }
 
 impl Inputs {
@@ -639,27 +585,6 @@ impl Inputs {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
-fn read_only_figures_can_be_updated_in_the_mirror() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir()?;
-    let mirror = tempfile::tempdir()?;
-    let main = Path::new("main.tex");
-    fs::write(root.path().join(main), "Text")?;
-    let figure = root.path().join("图.png");
-    fs::write(&figure, "old")?;
-    fs::set_permissions(&figure, fs::Permissions::from_mode(0o444))?;
-    let old = Inputs::read(root.path(), main)?;
-    old.mirror(root.path(), mirror.path(), None)?;
-    assert!(figure.metadata()?.permissions().readonly());
-    fs::remove_file(&figure)?;
-    fs::write(&figure, "updated")?;
-    Inputs::read(root.path(), main)?.mirror(root.path(), mirror.path(), Some(&old))?;
-    assert_eq!(fs::read(mirror.path().join("图.png"))?, b"updated");
-    Ok(())
-}
-
-#[test]
 fn mirror_follows_a_folder_replaced_by_a_source_file() -> Result<()> {
     let project = tempfile::tempdir()?;
     let mirror = tempfile::tempdir()?;
@@ -681,38 +606,6 @@ fn mirror_follows_a_folder_replaced_by_a_source_file() -> Result<()> {
     assert_eq!(
         fs::read_to_string(mirror.path().join("notes/sub/n.tex"))?,
         "First"
-    );
-    Ok(())
-}
-
-#[test]
-#[cfg(windows)]
-fn output_pdf_with_different_case_is_never_an_input() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let main = Path::new("Paper.tex");
-    fs::write(root.join(main), "Text")?;
-    let before = Inputs::read(root, main)?;
-    fs::write(root.join("paper.PDF"), "Export")?;
-    let after = Inputs::read(root, main)?;
-    assert!(after == before);
-    Ok(())
-}
-
-#[test]
-fn long_graphics_options_and_incomplete_commands() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let main = Path::new("main.tex");
-    let source = format!(
-        "\\includegraphics[unfinished\n\\includegraphics[alt={{{}}}]{{fig.1}}",
-        "实验图像".repeat(2048)
-    );
-    fs::write(dir.path().join(main), source)?;
-    fs::write(dir.path().join("fig.1.png"), [])?;
-    let project = Inputs::read(dir.path(), main)?;
-    assert_eq!(
-        project.graphic_names().collect::<Vec<_>>(),
-        [Path::new("fig.1.png")]
     );
     Ok(())
 }

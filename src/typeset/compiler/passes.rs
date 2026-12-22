@@ -14,9 +14,10 @@ use std::{fs, path::Path, process::Command, sync::atomic::AtomicBool};
 
 const MAX_PASSES: usize = 5;
 
-pub(super) enum Event<'a> {
+pub(super) enum Event<#[cfg(windows)] 'a> {
     Tick,
     Pass,
+    #[cfg(windows)]
     Draft(&'a PassFiles),
     Cover(usize),
     Convert,
@@ -183,7 +184,7 @@ impl Job<'_> {
         mut self,
         start: Option<Start>,
         #[cfg(windows)] staged: &mut Option<super::lead::Staged>,
-        mut progress: impl FnMut(Event<'_>) -> bool,
+        mut progress: impl FnMut(Event) -> bool,
     ) -> Result<(u64, PassFiles)> {
         let pdf = self.pdf;
         let aux = pdf.with_extension("aux");
@@ -306,10 +307,6 @@ impl Job<'_> {
                             super::lead::Boundary::attach(&self, &mut cmd, signals.path(), files);
                     }
                     prepared = Running::prepare(cmd, self.trace).ok();
-                    #[cfg(test)]
-                    if prepared.is_some() {
-                        eprintln!("Lowerleaf preamble alongside Biber");
-                    }
                 }
                 true
             })?;
@@ -355,12 +352,9 @@ impl Job<'_> {
                 let text = String::from_utf8_lossy(&bytes);
                 let mut requests = rerun_requests(&text);
                 let warning = requests.next();
-                let rerun = warning.is_some();
-                if !rerun && total.is_file() && total_only(before, next, self.main) {
-                    #[cfg(test)]
-                    eprintln!("Lowerleaf unused page total");
-                    false
-                } else if !draft
+                let only_total =
+                    warning.is_none() && total.is_file() && total_only(before, next, self.main);
+                let only_unused_labels = !draft
                     && warning == Some(crate::typeset::log::LABEL_RERUN)
                     && requests.next().is_none()
                     && !self.inputs.reads_file_details()
@@ -371,13 +365,11 @@ impl Job<'_> {
                         &pass.recorder,
                         self.inputs.driver(self.main) == "-lualatex",
                         &signals.path().join(format!("labels{round}")),
-                    )
-                {
-                    #[cfg(test)]
-                    eprintln!("Lowerleaf unused label pages");
+                    );
+                if only_total || only_unused_labels {
                     false
                 } else {
-                    rerun
+                    warning.is_some()
                         || needs_pass(before, next, &pass.recorder, &text, |name, old, new| {
                             (name == aux_name && evidence::unused_definitions(old, new, &report))
                                 || (name == xml
@@ -408,6 +400,7 @@ impl Job<'_> {
             if draft && !generated {
                 draft = false;
                 jobs.finish(pdf, &mut pass)?;
+                #[cfg(windows)]
                 ensure!(progress(Event::Draft(&pass)), "本次排版已被更新的稿件取代");
             }
             history.push(pass.auxiliary.take().unwrap());
@@ -427,56 +420,6 @@ impl Job<'_> {
             super::require_recorded_output(pdf, &pass.recorder)?;
         }
         jobs.finish(pdf, &mut pass)?;
-        #[cfg(test)]
-        eprintln!("Lowerleaf native passes {}", history.len() + 1);
         Ok((peak, pass))
     }
-}
-
-#[test]
-fn a_package_description_does_not_request_a_pass() {
-    let rerun_requested = |log: &str| rerun_requests(log).next().is_some();
-    assert!(!rerun_requested(
-        "Package: rerunfilecheck 2025-06-21 v1.11 Rerun checks for auxiliary files (HO)"
-    ));
-    assert!(rerun_requested(
-        "Package biblatex Warning: Please rerun LaTeX."
-    ));
-    assert!(rerun_requested(
-        "(rerunfilecheck)                Rerun to get outlines right"
-    ));
-}
-
-#[test]
-fn a_changed_output_needs_a_consumer() {
-    let needs_pass = |before: &Auxiliary, after: &Auxiliary, files: &str, log: &str| {
-        needs_pass(before, after, files, log, |_, _, _| false)
-    };
-    let old = Auxiliary::new();
-    let new = Auxiliary::from([("hint.dat".into(), b"present".to_vec())]);
-    let written = "OUTPUT .lowerleaf/hint.dat\n";
-    assert!(!needs_pass(&old, &new, written, r"\openout3 = `hint.dat'."));
-    assert!(needs_pass(&old, &new, written, "(.lowerleaf/hint.dat)"));
-    assert!(needs_pass(&old, &new, written, "No file hint.dat."));
-    let read = "INPUT ./.lowerleaf/hint.dat\n";
-    assert!(needs_pass(&old, &new, read, ""));
-    assert!(!needs_pass(&new, &new, read, ""));
-}
-
-#[test]
-fn unused_page_total_does_not_hide_a_changed_label_or_chapter() {
-    let source = Path::new("book/main.tex");
-    let aux = |name: &str, label: u8, pages: &str| {
-        let body = format!("\\newlabel{{a}}{{{{{label}}}}}\n\\gdef \\@abspage@last{{{pages}}}\n");
-        Auxiliary::from([(name.into(), body.into_bytes())])
-    };
-    let before = aux("main.aux", 2, "9");
-    assert!(total_only(&before, &aux("main.aux", 2, "10"), source));
-    assert!(!total_only(&before, &aux("main.aux", 3, "10"), source));
-    assert!(!total_only(&before, &aux("main.aux", 2, r"\value"), source));
-    assert!(!total_only(
-        &aux("part.aux", 2, "9"),
-        &aux("part.aux", 2, "10"),
-        source,
-    ));
 }

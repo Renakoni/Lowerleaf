@@ -1,11 +1,13 @@
 use crate::editor::Editor;
 use eframe::egui;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum View {
     Source,
-    Split,
     Proof,
+    #[default]
+    #[serde(other)]
+    Split,
 }
 
 pub fn editing_id(e: &Editor) -> egui::Id {

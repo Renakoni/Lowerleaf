@@ -8,7 +8,7 @@ mod tests;
 use super::{groups::Tab, theme};
 use crate::editor::Editor;
 use anyhow::Result;
-use eframe::egui::{self, Color32, Ui, vec2};
+use eframe::egui::{self, Ui, vec2};
 use load::{Document, Source};
 use std::{
     collections::HashMap,
@@ -97,7 +97,7 @@ impl Viewer {
         let pane = self.tabs.entry(file.to_owned()).or_default();
         let area = ui.available_rect_before_wrap();
         ui.set_clip_rect(area);
-        ui.painter().rect_filled(area, 0., theme::SOURCE);
+        ui.painter().rect_filled(area, 0., theme::colors(ui).source);
         ui.spacing_mut().item_spacing = vec2(6., 4.);
         if pane
             .checked
@@ -220,24 +220,17 @@ impl Pane {
 
 fn warning(ui: &mut Ui, message: &str) {
     let area = ui.available_rect_before_wrap();
-    let color = Color32::from_rgb(219, 185, 65);
     ui.vertical_centered(|ui| {
         ui.add_space((area.height() * 0.5 - 42.).max(0.));
-        let (rect, _) = ui.allocate_exact_size(vec2(52., 48.), egui::Sense::hover());
-        let c = rect.center();
-        let stroke = egui::Stroke::new(3_f32, color);
-        ui.painter().add(egui::Shape::closed_line(
-            vec![c + vec2(0., -21.), c + vec2(-23., 20.), c + vec2(23., 20.)],
-            stroke,
-        ));
-        ui.painter()
-            .line_segment([c - vec2(0., 6.), c + vec2(0., 6.)], stroke);
-        ui.painter().circle_filled(c + vec2(0., 12.), 2., color);
+        ui.label(
+            super::toolbar::glyph(super::toolbar::Glyph::TriangleAlert, 37.)
+                .color(ui.visuals().warn_fg_color),
+        );
         ui.add_space(10.);
         ui.label(
             egui::RichText::new(message)
                 .size(15.)
-                .color(Color32::from_gray(195)),
+                .color(crate::app::theme::colors(ui).muted),
         );
     });
 }

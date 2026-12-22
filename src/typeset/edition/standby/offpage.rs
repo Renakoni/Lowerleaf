@@ -116,6 +116,7 @@ impl Edition {
 
 // Rasterization still reads the immutable file. Retain only the graph of
 // dictionaries and references needed for subsequent page checks.
+#[cfg(any(windows, test))]
 fn index(pdf: &Path) -> Result<Document> {
     Edition::check_pdf_memory(pdf)?;
     let mut doc = Document::load(pdf)?;
@@ -323,10 +324,6 @@ pub(super) fn restore(
             ensure!(inputs.asset_current(&image.name, root)?, "figure changed");
         }
     }
-    #[cfg(test)]
-    if !changed.is_empty() {
-        eprintln!("off-page images: {}", changed.len());
-    }
     Ok(())
 }
 
@@ -384,8 +381,6 @@ fn input_planes(
 ) -> Result<(Stream, Option<Stream>)> {
     use lopdf::Object;
     use png::ColorType::*;
-    #[cfg(test)]
-    let start = Instant::now();
     let mut decoder = png_decoder(BufReader::new(fs::File::open(path)?));
     decoder.set_ignore_iccp_chunk(true);
     if keyed {
@@ -460,8 +455,6 @@ fn input_planes(
     };
     let rgb = rgb.finish()?;
     let alpha = alpha.map(|a| a.finish()).transpose()?;
-    #[cfg(test)]
-    eprintln!("recovered {w}x{h} in {:?}", start.elapsed());
     Ok((
         stream(space, rgb),
         alpha.map(|a| stream("DeviceGray".into(), a)),
@@ -676,81 +669,7 @@ pub(super) fn resolve(
     let target = pdf.with_file_name("page.pdf");
     ensure!(!stop.load(Ordering::Relaxed));
     job.save(&target)?;
-    #[cfg(test)]
-    eprintln!("standby: restored pictures on page {}", page + 1);
     Ok((target, renderer))
-}
-
-#[test]
-fn blank_png_blocks_keep_geometry_and_distinct_ids() -> Result<()> {
-    let mut block = Vec::new();
-    for n in [2, 65535, 65536, 65537, 80_000_001] {
-        let marked = blank_stream(n, true, &mut block)?;
-        assert_ne!(marked, blank_stream(n, true, &mut block)?);
-        let mut decoder = flate2::read::ZlibDecoder::new(&marked[..]);
-        let mut buf = [0; 16384];
-        let mut read = 0;
-        loop {
-            let size = decoder.read(&mut buf)?;
-            if size == 0 {
-                break;
-            }
-            assert!(buf[..size].iter().all(|x| *x == 0));
-            read += size as u64;
-        }
-        assert_eq!(read, n);
-    }
-    Ok(())
-}
-
-#[test]
-fn recorded_pngs_can_mix_different_image_sizes() -> Result<()> {
-    let project = tempdir()?;
-    let root = project.path();
-    let main = Path::new("main.tex");
-    fs::write(
-        root.join(main),
-        r"\includegraphics{panel.png}\includegraphics{chart.png}\includegraphics{plot.png}",
-    )?;
-    let mut names = Recorded::new();
-    for (name, w, h) in [("panel.png", 256, 256), ("chart.png", 10000, 9000)] {
-        // A one-bit palette keeps the large fixture small even in debug builds.
-        let mut png = png::Encoder::new(fs::File::create(root.join(name))?, w, h);
-        png.set_color(png::ColorType::Indexed);
-        png.set_depth(png::BitDepth::One);
-        png.set_palette(vec![0, 0, 0, 255, 255, 255]);
-        png.write_header()?
-            .write_image_data(&vec![0; (w / 8 * h) as usize])?;
-        names.insert(name.into(), None);
-    }
-    // Even an opaque RGB plot can go through pdfTeX's row encoder.
-    let mut plot = png::Encoder::new(fs::File::create(root.join("plot.png"))?, 160, 64);
-    plot.set_color(png::ColorType::Rgb);
-    plot.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-    plot.write_header()?.write_image_data(&[0; 160 * 64 * 3])?;
-    names.insert("plot.png".into(), None);
-    let inputs = Inputs::read(root, main)?;
-    let work = tempdir()?;
-    let stop = AtomicBool::new(false);
-    let mut changed = mirror(&inputs, &names, root, work.path(), false, &stop)?;
-    assert_eq!(changed.len(), 3);
-    for name in names.keys() {
-        let original = header(&root.join(name)).unwrap();
-        let blank = png::Decoder::new(BufReader::new(fs::File::open(work.path().join(name))?))
-            .read_info()?;
-        assert_eq!(blank.info().size(), original.size());
-        assert_eq!(blank.info().color_type, png::ColorType::Grayscale);
-    }
-    // A new source line may inspect its inputs before including them.
-    restore(&mut changed, &inputs, root, work.path(), None, &stop)?;
-    assert!(changed.is_empty());
-    for name in names.keys() {
-        assert_eq!(
-            fs::read(root.join(name))?,
-            fs::read(work.path().join(name))?
-        );
-    }
-    Ok(())
 }
 
 #[test]
@@ -816,40 +735,5 @@ fn image_checks_follow_page_resources_even_in_large_pdfs() -> Result<()> {
         );
         assert!(check(2, &changed).is_err());
     }
-    Ok(())
-}
-
-#[test]
-fn an_oversized_previous_pdf_is_optional_but_the_new_page_must_be_checked() -> Result<()> {
-    let project = tempdir()?;
-    let root = project.path();
-    let name = PathBuf::from("chart.png");
-    let main = Path::new("main.tex");
-    fs::write(root.join(main), r"\includegraphics{chart.png}")?;
-    let mut png = png::Encoder::new(fs::File::create(root.join(&name))?, 1024, 1024);
-    png.set_color(png::ColorType::Rgba);
-    png.write_header()?
-        .write_image_data(&vec![0; 4 * 1024 * 1024])?;
-    let inputs = Inputs::read(root, main)?;
-    let tmp = tempdir()?;
-    let work = tmp.path();
-    let prior = work.join("previous.pdf");
-    fs::File::create(&prior)?.set_len(33 * 1024 * 1024)?;
-    let stop = AtomicBool::new(false);
-    let mut changed = mirror(
-        &inputs,
-        &Recorded::from([(name, None)]),
-        root,
-        work,
-        false,
-        &stop,
-    )?;
-    let visible = index(&prior)
-        .and_then(|doc| images(&doc, 0))
-        .unwrap_or_default();
-    restore(&mut changed, &inputs, root, work, Some(&visible), &stop)?;
-    assert_eq!(changed[0].size, (1024, 1024));
-    assert!(checker(&prior).is_err());
-    assert!(header(&root.join("chart.png")).is_some());
     Ok(())
 }

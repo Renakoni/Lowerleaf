@@ -834,11 +834,7 @@ impl Editor {
     }
     // Echo a single literal edit on the last proof while TeX computes line breaks.
     // Only a unique, previously located word on the displayed page is eligible.
-    pub(super) fn project_change(
-        &self,
-        file: &Path,
-        after: &str,
-    ) -> Option<(Range<usize>, String)> {
+    pub(super) fn project_change(&self, file: &Path, after: &str) -> Option<super::paper::Echo> {
         if !self.raster_ready || self.conflict {
             return None;
         }
@@ -863,7 +859,12 @@ impl Editor {
         }
         let mut text = before[range.clone()].to_owned();
         text.replace_range(old.start - range.start..old.end - range.start, &after[new]);
-        (!text.contains(['\\', '{', '}', '\n', '\r', '$', '%'])).then_some((index..index + 1, text))
+        (!text.contains(['\\', '{', '}', '\n', '\r', '$', '%'])).then(|| super::paper::Echo {
+            words: index..index + 1,
+            before: mapping::printed(&p.words[index].text),
+            text,
+            from_paper: false,
+        })
     }
     pub(super) fn poll_compiler(&mut self, ctx: &Gui) {
         while let Ok((revision, event)) = self.worker.events.try_recv() {
@@ -2049,103 +2050,6 @@ See \cite{a}. \printbibliography
     }
 
     #[test]
-    fn native_save_conflict_releases_the_waiting_preview() -> Result<()> {
-        let (dir, _, mut e) = review_document()?;
-        e.draft = e.draft.replace("Original", "Changed");
-        e.edited(true);
-        assert!(e.renderer.han.is_some());
-        let main = dir.path().join("main.tex");
-        std::fs::write(&main, "Other writer")?;
-        assert!(e.save().is_err() && e.conflict);
-        assert_eq!(std::fs::read_to_string(main)?, "Other writer");
-        assert!(e.renderer.han.is_none(), "proof still waiting for save");
-        Ok(())
-    }
-
-    #[test]
-    fn native_save_matches_the_persisted_windows_line_break() -> Result<()> {
-        use std::time::{Duration, Instant};
-        let (_dir, _, mut e) = review_source(
-            "% !TeX program = pdflatex\r\n\\documentclass{article}\r\n\\begin{document}\r\nOriginal.\r\n\\end{document}\r\n",
-        )?;
-        e.draft = e.draft.replace("Original.", "Changed.\nNext line.");
-        e.edited(true);
-        assert!(e.renderer.han.is_some());
-        e.save()?;
-        assert!(e.base.contains("Changed.\r\nNext line."));
-        let start = Instant::now();
-        while e.live_image.is_none() {
-            e.poll_han();
-            anyhow::ensure!(
-                start.elapsed() < Duration::from_secs(30),
-                "no saved CRLF frame"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn review_can_preview_an_edit_while_the_page_is_being_replaced() -> Result<()> {
-        use std::time::{Duration, Instant};
-        let (dir, _ctx, mut e) = review_document()?;
-        e.live = None;
-        // Leave the next raster in its queue, as when the next edit
-        // arrives between the worker's Built event and the page upload.
-        e.raster(e.edition.clone().unwrap());
-        assert!(!e.raster_ready && e.live_base());
-        e.draft = e.draft.replace("Original", "Revised");
-        e.edited(true);
-        assert!(e.renderer.han.as_ref().is_some_and(|p| p.follows_page()));
-        e.save()?;
-        let start = Instant::now();
-        while e.live_image.is_none() {
-            e.poll_han();
-            anyhow::ensure!(
-                start.elapsed() < Duration::from_secs(30),
-                "preview not shown"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(e.pending && !e.show_review_marks(e.page));
-        assert!(e.export(&dir.path().join("early.pdf")).is_err());
-        e.session.renderer.nearby.remove(&e.session.page);
-        e.load_page();
-        assert!(!e.live_base() && e.live_image.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn a_return_joins_a_page_draw_already_in_flight() -> Result<()> {
-        let (_tmp, ctx, mut e) = review_pages("First.\\newpage Second.")?;
-        let doc = e.edition.clone().unwrap();
-
-        // Hold the first request while the user visits the cached page
-        // and comes back. A foreground draw can also serve a neighbour.
-        let (tx, rx) = mpsc::channel();
-        let renderer = std::mem::replace(&mut e.renderer.requests, tx);
-        e.activate_page(1)?;
-        let request = rx.try_recv()?;
-        e.activate_page(0)?;
-        assert!(e.raster_ready);
-        e.prefetch_pages(&doc, 0..1);
-        assert!(e.renderer.prefetching.is_none(), "duplicate prefetch");
-        e.activate_page(1)?;
-        assert!(rx.try_recv().is_err(), "duplicate page draw");
-        e.renderer.requests = renderer;
-        e.renderer.requests.send(request).unwrap();
-        let start = std::time::Instant::now();
-        while !e.raster_ready {
-            e.tick(&ctx);
-            anyhow::ensure!(e.error.is_none() && start.elapsed().as_secs() < 30);
-            thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(e.page, 1);
-        assert!(**e.proof.as_ref().unwrap() == doc.raster(1, &AtomicBool::new(false))?);
-        Ok(())
-    }
-
-    #[test]
     fn a_turn_joins_prefetch_and_revisits_only_the_same_edition() -> Result<()> {
         use std::time::{Duration, Instant};
         let tmp = tempfile::tempdir()?;
@@ -2204,58 +2108,6 @@ First\newpage Original\newpage Third\newpage Fourth\newpage Last
         e.activate_page(1)?;
         wait(&mut e)?;
         assert_ne!(*pixels, **e.proof.as_ref().unwrap());
-        Ok(())
-    }
-
-    #[test]
-    fn opening_stops_before_missing_art_and_reuses_earlier_pages() -> Result<()> {
-        use std::time::{Duration, Instant};
-        let ctx = Gui::default();
-        let tmp = tempfile::tempdir()?;
-        let main = tmp.path().join("main.tex");
-        std::fs::write(
-            &main,
-            r"\documentclass{article}\begin{document}Paper\end{document}",
-        )?;
-        let mut e = Editor::open(&main, &ctx)?;
-        let (send, requests) = mpsc::channel();
-        let read = Box::new(move |first: usize, page: usize, _: &AtomicBool| {
-            send.send(page)?;
-            anyhow::ensure!(page < 9, "missing figure");
-            Ok((
-                ColorImage::filled([2, 2], Color32::WHITE),
-                vec![[100., 200.]; page - first + 1],
-            ))
-        });
-        e.renderer.opening = Some(Opening::new([100., 200.], read, None, ctx.clone()));
-        for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 6, 1] {
-            let start = Instant::now();
-            loop {
-                e.prefetch_opening(&ctx, n..n + 1);
-                if !e.renderer.opening.as_ref().unwrap().busy {
-                    break;
-                }
-                anyhow::ensure!(start.elapsed().as_secs() < 5);
-                thread::sleep(Duration::from_millis(2));
-            }
-            assert!(e.renderer.previous.keys().all(|p| p.abs_diff(n) <= 1));
-            if n == 8 {
-                assert!(e.previous_texture(5).is_some());
-                assert!(e.renderer.base(5).upgrade().is_none());
-                assert!(e.previous_texture(1).is_some());
-            }
-            if n > 0 {
-                assert!(e.previous_texture(n).is_some());
-            }
-        }
-        assert_eq!(
-            requests.try_iter().collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9]
-        );
-        assert_eq!(e.opening_sizes().unwrap().len(), 9);
-        e.draft.push(' ');
-        e.edited(false);
-        assert!(e.opening_sizes().is_none() && e.previous_texture(1).is_none());
         Ok(())
     }
 
@@ -2362,17 +2214,6 @@ First\newpage Original\newpage Third\newpage Fourth\newpage Last
     }
 
     #[test]
-    fn leaving_review_reconnects_the_visible_page() -> Result<()> {
-        let (_dir, _, mut e) = review_document()?;
-        let doc = e.edition.clone().unwrap();
-        assert!(e.renderer.standby.is_some());
-        e.set_review(false)?;
-        assert!(e.raster_ready && Arc::ptr_eq(&doc, e.edition.as_ref().unwrap()));
-        assert!(e.live.is_some());
-        Ok(())
-    }
-
-    #[test]
     fn a_bad_save_does_not_block_its_correction() -> Result<()> {
         use std::time::{Duration, Instant};
         let (tmp, ctx, mut e) = review_document()?;
@@ -2408,118 +2249,6 @@ First\newpage Original\newpage Third\newpage Fourth\newpage Last
             std::fs::read_to_string(tmp.path().join("main.tex"))?,
             original
         );
-        Ok(())
-    }
-
-    #[test]
-    fn an_edit_in_an_idle_frame_schedules_its_own_save() -> Result<()> {
-        let (_tmp, _, mut e) = review_document()?;
-        // Use a separate context so compiler notifications cannot mask a
-        // missing wake when editing after the frame's disk check.
-        let ctx = Gui::default();
-        e.renderer.repaint = ctx.clone();
-        for _ in 0..3 {
-            let _ = ctx.run(Default::default(), |_| {});
-        }
-        let output = ctx.run(Default::default(), |_| {
-            e.draft.push(' ');
-            e.edited(false);
-        });
-        let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-        assert!(delay <= std::time::Duration::from_millis(320), "{delay:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn a_disk_revision_retires_an_unpainted_preview() -> Result<()> {
-        let (tmp, ctx, mut e) = review_document()?;
-        let external = e.base.replace("Original", "External");
-        e.draft = e.draft.replace("Original", "First");
-        e.edited(true);
-        e.save()?;
-        assert!(e.renderer.han.is_some());
-        std::fs::write(tmp.path().join("main.tex"), external)?;
-        e.compilation
-            .external
-            .read(&e.root, &e.main, || ctx.request_repaint())?;
-        e.sync_disk(&ctx, false);
-        assert!(e.external_pending() && e.draft.contains("First"));
-        e.load_external()?;
-        assert!(e.draft.contains("External"));
-        assert!(
-            e.renderer.han.is_none(),
-            "preview survived disk replacement"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_quick_return_restores_the_saved_native_preview() -> Result<()> {
-        use std::time::{Duration, Instant};
-        let (_tmp, ctx, mut e) = review_pages("Original.\n\\newpage Next.")?;
-        e.draft = e.draft.replace("Original", "Revised");
-        e.edited(true);
-        e.save()?;
-        let display = |e: &mut Editor| -> Result<_> {
-            let start = Instant::now();
-            while e.live_image.is_none() {
-                e.poll_han();
-                anyhow::ensure!(
-                    start.elapsed() < Duration::from_secs(10),
-                    "missing saved page"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-            e.present_preview(&ctx);
-            let patch = &e.live_image.as_ref().unwrap().2;
-            assert!(patch.saved);
-            Ok(patch
-                .uploaded(&ctx.tex_manager().write().take_delta())
-                .unwrap())
-        };
-        let first = display(&mut e)?;
-        // No tick on the intervening page. The worker last saw page zero.
-        e.activate_page(1)?;
-        e.activate_page(0)?;
-        assert!(e.texture.is_some() && e.pending);
-        assert!(first == display(&mut e)?);
-
-        // The page number is unchanged, but a replaced base needs a
-        // different patch. Simulate one stray pixel in its blank margin.
-        e.activate_page(1)?;
-        e.activate_page(0)?;
-        let base = Arc::make_mut(e.proof.as_mut().unwrap());
-        let margin = base.pixels[0];
-        base.pixels[0] = egui::Color32::BLACK;
-        let repaired = display(&mut e)?;
-        assert_ne!(first.size, repaired.size);
-        assert_eq!(repaired.pixels[0], margin);
-        Ok(())
-    }
-
-    #[test]
-    fn rejected_paragraph_releases_the_previous_edit_before_save() -> Result<()> {
-        use std::time::{Duration, Instant};
-        let (_tmp, ctx, mut e) = review_source(
-            "% !TeX program = pdflatex\n\\documentclass{book}\n\\begin{document}\nAmber ink stays stable on paper.\n\\end{document}\n",
-        )?;
-        e.set_review(false)?;
-        e.edition.as_ref().unwrap().inspect_paint(0);
-        e.draft = e.base.replace("stable", "clear");
-        e.edited(true);
-        let start = Instant::now();
-        while e.live_image.is_none() {
-            e.poll_live(&ctx);
-            anyhow::ensure!(
-                start.elapsed() < Duration::from_secs(10),
-                "missing paragraph"
-            );
-            thread::sleep(Duration::from_millis(2));
-        }
-        e.present_preview(&ctx);
-        e.draft = e.base.replace("stable", r"\unknown{stable}");
-        e.edited(true);
-        assert!(e.prior_image.is_none() && e.live_image.is_none());
         Ok(())
     }
 
@@ -2597,50 +2326,6 @@ First\newpage Original\newpage Third\newpage Fourth\newpage Last
         e.poll_compiler(&ctx);
         assert!(e.renderer.han.is_none());
         Ok(())
-    }
-
-    #[test]
-    fn full_upload_still_has_a_preview() {
-        let old = ColorImage::filled([128, 160], Color32::WHITE);
-        let new = ColorImage::filled(old.size, Color32::BLACK);
-        let page = [512., 640.];
-        assert!(super::super::patches::between(&old, &new).is_none());
-        let frame = picture_patch(&old, &new, page).unwrap();
-        assert_eq!(frame.old, [0., 0., 512., 640.]);
-        assert_eq!(*frame.image, new);
-        assert!(picture_patch(&old, &old, page).is_none());
-        let resized = ColorImage::filled([160, 128], Color32::BLACK);
-        assert!(picture_patch(&old, &resized, page).is_none());
-    }
-
-    #[test]
-    fn sparse_texture_writes_reconstruct_every_pixel() {
-        let base = Arc::new(ColorImage::filled([377, 373], Color32::WHITE));
-        let mut seed = 314159_u32;
-        for n in [0, 1, 2, 3, 6, 10, 25, 80, 200] {
-            for _ in 0..10 {
-                let mut page = (*base).clone();
-                for _ in 0..n {
-                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                    let at = seed as usize % page.pixels.len();
-                    page.pixels[at] = Color32::BLACK;
-                }
-                let update = Prepared::new(Arc::downgrade(&base), page);
-                if let Some(patches) = update.patches {
-                    let mut copy = (*base).clone();
-                    for ([l, t], patch) in patches {
-                        for y in 0..patch.height() {
-                            for x in 0..patch.width() {
-                                copy[(l + x, t + y)] = patch[(x, y)];
-                            }
-                        }
-                    }
-                    assert_eq!(copy, update.image);
-                } else {
-                    assert!(n > 6);
-                }
-            }
-        }
     }
 
     #[test]

@@ -1,5 +1,9 @@
 use super::load::{Graphic, Source};
-use crate::app::{preferences::Zoom, theme};
+use crate::app::{
+    preferences::Zoom,
+    theme,
+    toolbar::{self, Glyph},
+};
 use crate::i18n::Text;
 use eframe::egui::{self, Color32, Rect, TextureHandle, Ui, Vec2, pos2, vec2};
 use std::collections::BTreeMap;
@@ -42,7 +46,7 @@ impl Canvas {
             1.
         };
         egui::Frame::new()
-            .fill(theme::PANEL)
+            .fill(theme::colors(ui).panel)
             .inner_margin(6)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -70,22 +74,25 @@ impl Canvas {
                             .on_hover_text(Text::SvgSource.get());
                     }
                     if !self.xml {
-                        if ui.button("−").on_hover_text(Text::ZoomOut.get()).clicked() {
+                        if toolbar::icon_button(ui, Glyph::Minus, Text::ZoomOut.get()).clicked() {
                             step = 0.8;
                         }
                         let percent = (self.scale / native * 100.).round().max(1.) as u32;
                         if ui
-                            .button(if self.scale > 0. {
-                                format!("{percent}%")
-                            } else {
-                                "100%".into()
-                            })
+                            .add(
+                                egui::Button::new(if self.scale > 0. {
+                                    format!("{percent}%")
+                                } else {
+                                    "100%".into()
+                                })
+                                .frame_when_inactive(false),
+                            )
                             .on_hover_text(Text::ActualSize.get())
                             .clicked()
                         {
                             *zoom = Zoom::Scale(native);
                         }
-                        if ui.button("＋").on_hover_text(Text::ZoomIn.get()).clicked() {
+                        if toolbar::icon_button(ui, Glyph::Plus, Text::ZoomIn.get()).clicked() {
                             step = 1.25;
                         }
                         if ui
