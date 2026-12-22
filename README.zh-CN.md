@@ -4,7 +4,7 @@
 
 **在本地写 LaTeX 和 Typst，边写边看排版。**
 
-[下载 Windows x64 版](https://github.com/Renakoni/Lowerleaf/releases/latest) · [English](README.md) · [反馈问题](https://github.com/Renakoni/Lowerleaf/issues)
+[Windows x64 版](https://github.com/Renakoni/Lowerleaf/releases/latest) · [macOS 预览版](https://github.com/Renakoni/Lowerleaf/releases/tag/v0.9.7-macos.1) · [English](README.md) · [反馈问题](https://github.com/Renakoni/Lowerleaf/issues)
 
 </div>
 
@@ -56,7 +56,9 @@
 
 **Linux x86_64** 目前从源码运行，见 [Ubuntu 构建和启动步骤](LINUX.md)。
 
-界面默认使用简体中文。按 <kbd>Ctrl</kbd> + <kbd>,</kbd> 打开偏好设置，切换中英文。
+**macOS（Apple 芯片）** 可下载 [DMG 或 ZIP 预览版](https://github.com/Renakoni/Lowerleaf/releases/tag/v0.9.7-macos.1)。应用使用临时签名，未经 Apple 公证，首次启动可能被系统拦截。已内置 Typst，使用 LaTeX 需另装 TeX Live 和 Poppler。详见 [安装、字体和打包步骤](MACOS.md)。
+
+界面默认使用简体中文。按 <kbd>Ctrl</kbd> + <kbd>,</kbd> 打开偏好设置，切换中英文。Mac 上使用 <kbd>⌘</kbd> + <kbd>,</kbd>。
 
 在当前 Windows 源码版中，可以连续滚动浏览设置，或点击左侧分类跳转。按 <kbd>F1</kbd> 查看和添加快捷键，默认按键仍然可用。在「关于 Lowerleaf」中可手动检查更新。
 

@@ -4,7 +4,7 @@
 
 **Write LaTeX and Typst on your desktop. See the page change as you type.**
 
-[Download for Windows x64](https://github.com/Renakoni/Lowerleaf/releases/latest) · [简体中文](README.zh-CN.md) · [Report an issue](https://github.com/Renakoni/Lowerleaf/issues)
+[Windows x64](https://github.com/Renakoni/Lowerleaf/releases/latest) · [macOS preview](https://github.com/Renakoni/Lowerleaf/releases/tag/v0.9.7-macos.1) · [简体中文](README.zh-CN.md) · [Report an issue](https://github.com/Renakoni/Lowerleaf/issues)
 
 </div>
 
@@ -56,7 +56,9 @@ The current release is for **Windows x64**. LaTeX uses your local TeX Live insta
 
 **Linux x86_64** is available from source. See [building and running on Ubuntu](LINUX.md).
 
-The interface starts in Simplified Chinese. Press <kbd>Ctrl</kbd> + <kbd>,</kbd> and choose **Language → English**.
+**macOS on Apple silicon** is available as a [DMG or ZIP preview](https://github.com/Renakoni/Lowerleaf/releases/tag/v0.9.7-macos.1). The app is ad-hoc signed and has no Apple notarization. macOS may block the first launch. Typst is included. For LaTeX, install TeX Live and Poppler. See [installation, fonts and building from source](MACOS.md).
+
+The interface starts in Simplified Chinese. Press <kbd>Ctrl</kbd> + <kbd>,</kbd> (<kbd>⌘</kbd> + <kbd>,</kbd> on Mac) and choose **Language → English**.
 
 In the current Windows source build, scroll through Preferences or select a section on the left. Press <kbd>F1</kbd> to look up shortcuts or add a second key combination. Check for updates in **About Lowerleaf**.
 

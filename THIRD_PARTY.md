@@ -10,6 +10,7 @@ Choose the [release](https://github.com/Renakoni/Lowerleaf/releases) that matche
 
 - **Editor and Typst worker.** The Git tag contains the editor, the worker in `typst-engine`, and one `Cargo.lock` for both. The archives include `THIRD-PARTY.txt` with the Rust package versions, source links and notices. It also lists build dependencies.
 - **Linux preview.** The editor uses system TeX Live, Poppler, Fontconfig and OpenGL. The bundled Typst worker links to the system OpenSSL libraries. The Windows tools described below are distributed separately.
+- **macOS preview.** The application uses AppKit, Core Text and system TeX Live and Poppler installations. The editor and Typst worker are in `Lowerleaf.app/Contents/MacOS`. Licenses, font credits, Typst notices and the Rust library copyright file are in `Contents/Resources`.
 - **Optional Windows tools.** The separate `Lowerleaf-<version>-native-source.zip` attachment for that version contains the source, patches, build scripts, notices and a `BUILD.md` for the programs in `engine/pdf`. GitHub’s automatic source archives contain the Git repository alone.
 - **Your environment.** TeX Live supplies formats, packages, fonts and command-line tools. Git integration uses your local Git. A project can also use system fonts and Typst packages. These installations and your projects remain separate from Lowerleaf.
 

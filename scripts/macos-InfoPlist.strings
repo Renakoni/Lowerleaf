@@ -1,0 +1,3 @@
+"NSDesktopFolderUsageDescription" = "Lowerleaf 需要读取桌面上所选工程中的章节、图片和参考文献，并保存你的修改。";
+"NSDocumentsFolderUsageDescription" = "Lowerleaf 需要读取“文稿”中所选工程的章节、图片和参考文献，并保存你的修改。";
+"NSDownloadsFolderUsageDescription" = "Lowerleaf 需要读取“下载”中所选工程的章节、图片和参考文献，并保存你的修改。";

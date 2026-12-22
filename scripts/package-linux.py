@@ -1,54 +1,15 @@
 """Build a portable Linux preview with the editor and its Typst worker."""
 import hashlib
-import json
 import os
 from pathlib import Path
-import re
 import shutil
-import subprocess
 import tarfile
 import tempfile
 
+from package_workspace import build_release, notices
+
 
 TARGET = "x86_64-unknown-linux-gnu"
-# Embedded assets and borrowed code with separate terms, as in notices.ps1.
-EXTRA = {
-    "epaint_default_fonts": "fonts/*.txt",
-    "hayro-cmap": "assets/LICENSE.txt",
-    "hayro-interpret": "assets/LICENSE_FOXIT",
-    "hayro-jpeg2000": "assets/LICENSE.txt",
-    "krilla": "icc/LICENSE",
-    "regex-syntax": "src/unicode_tables/LICENSE-UNICODE",
-    "rustybuzz": "scripts/ms-use/COPYING",
-    "tracing-core": "src/spin/LICENSE",
-    "ureq": "src/chunked/LICENSE-*",
-}
-
-
-def notices(packages, bundle):
-    pattern = re.compile(
-        r"^(COPYING|LICEN[CS]E|NOTICE|AUTHORS|COPYRIGHT|UNLICENSE|THIRD[_-]PARTY|PATENTS|FTL|OFL)",
-        re.I,
-    )
-    bodies = {}
-    with (bundle / "THIRD-PARTY.txt").open("w", encoding="utf-8") as out:
-        print("Lowerleaf | Rust dependencies and licenses\n", file=out)
-        for pkg in sorted(packages, key=lambda p: (p["name"], p["version"])):
-            name, version = pkg["name"], pkg["version"]
-            source = pkg["source"]
-            if not source:
-                continue
-            url = source[4:] if source.startswith("git+") else f"https://crates.io/crates/{name}/{version}"
-            print(f"{name} {version}  {pkg['license']}  {url}", file=out)
-            root = Path(pkg["manifest_path"]).parent
-            files = [f for f in root.iterdir() if f.is_file() and pattern.match(f.name)]
-            if name in EXTRA:
-                files.extend(root.glob(EXTRA[name]))
-            for path in sorted(files):
-                text = path.read_text(encoding="utf-8-sig").strip()
-                bodies.setdefault(text, []).append(f"{name} {version} / {path.relative_to(root)}")
-        for text, labels in bodies.items():
-            print("", "-" * 60, *labels, "", text, sep="\n", file=out)
 
 
 def portable(member):
@@ -60,27 +21,7 @@ def portable(member):
 
 def main():
     os.chdir(Path(__file__).resolve().parents[1])
-    if subprocess.check_output(["rustc", "--print", "host-tuple"], text=True).strip() != TARGET:
-        raise SystemExit(f"Build on {TARGET}")
-    # Use this build's artifacts, including fresh ones from Cargo's cache.
-    log = subprocess.check_output([
-        "cargo", "build", "--workspace", "--release", "--locked",
-        "--message-format=json-render-diagnostics",
-    ])
-    built = set()
-    binaries = {}
-    for line in log.splitlines():
-        msg = json.loads(line)
-        if msg["reason"] == "compiler-artifact":
-            built.add(msg["package_id"])
-            if msg["executable"]:
-                binaries[msg["target"]["name"]] = Path(msg["executable"])
-    meta = json.loads(subprocess.check_output([
-        "cargo", "metadata", "--locked", "--offline", "--format-version", "1",
-        "--filter-platform", TARGET,
-    ]))
-    packages = {p["id"]: p for p in meta["packages"]}
-    version = next(p["version"] for p in packages.values() if p["name"] == "lowerleaf")
+    version, binaries, packages = build_release(TARGET)
     name = f"Lowerleaf-{version}-linux-x86_64-preview"
     dist = Path("dist")
     dist.mkdir(exist_ok=True)
@@ -97,13 +38,9 @@ def main():
             shutil.copyfile(path, folder / binary).chmod(0o755)
         shutil.copyfile("LINUX.md", bundle / "README.md")
         shutil.copyfile("THIRD_PARTY.md", bundle / "CREDITS.md")
-        for path in ["LICENSE", "assets/fontdone/Attribution.txt"]:
-            shutil.copy(path, bundle)
         for path in ["assets/LICENSE-typst.txt", "assets/NOTICE-typst.txt"]:
             shutil.copy(path, engine)
-        notices((packages[key] for key in built), bundle)
-        sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
-        shutil.copyfile(sysroot / "share/doc/rust/COPYRIGHT-library.html", bundle / "COPYRIGHT-rust.html")
+        notices(packages, bundle)
         archive = Path(tmp) / f"{name}.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(bundle, arcname=name, filter=portable)

@@ -56,7 +56,8 @@ LaTeX 行内编辑保留未改动的 PDF 字形，新增文字复用[局部预�
 | 窗口、输入法、缩放 | [main](src/main.rs)、[frame](src/app/frame.rs) 和 [theme](src/app/theme.rs) 处理窗口及字体接入。预编辑、提交、撤销的语义保持一致。 |
 | 配置、缓存、磁盘和字体发现 | 由 [platform](src/platform/mod.rs) 提供系统能力。特有实现放在 [windows](src/platform/windows.rs) 或 [linux](src/platform/linux.rs)。模板应用发现的字体，不改写用户已有工程。 |
 | 进程和排版工具 | [process](src/typeset/process.rs) 负责工具生命周期，系统决定如何等待、取消和回收进程。[texlive](src/typeset/texlive.rs) 管理 Windows 特有的 TeX 工具启动。编译策略由排版模块决定。 |
-| 依赖和构建 | [Cargo.toml](Cargo.toml) 声明目标平台依赖，工作区共用锁文件。用 `cargo build --workspace --release --locked` 同时构建两个程序。[Windows](scripts/package.ps1) 和 [Linux](scripts/package-linux.py) 分开处理分发格式。 |
+| macOS | [AppKit](src/platform/macos.m) 接受访达事件、管理原生菜单与输入上下文，窗口和事件循环由 winit 持有。[平台入口](src/platform/macos.rs) 把文稿和命令交给[现有工作区](src/app/mac_menu.rs)。[Core Text 字体选择](src/platform/mac_font.rs) 由编辑器与 Typst 工作进程共用。 |
+| 依赖和构建 | [Cargo.toml](Cargo.toml) 声明目标平台依赖，工作区共用锁文件。用 `cargo build --workspace --release --locked` 同时构建两个程序。[Windows](scripts/package.ps1)、[Linux](scripts/package-linux.py) 和 [macOS](scripts/package-macos.sh) 分开处理打包。 |
 
 新增平台时，先复用已有入口，再为实际有差异的系统能力增加实现。以 macOS 为例，先核对字体、配置目录、菜单快捷键、输入法、子进程和应用内资源路径。保持一套编辑器、两条排版路径，避免把操作系统条件扩散到草稿、修订和导出规则中。
 
